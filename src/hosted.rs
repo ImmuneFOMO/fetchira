@@ -29,6 +29,7 @@ use crate::{auth, cli, config, mcp::Fetchira, router::Router, usage::Store};
 
 mod oauth;
 pub(crate) mod research;
+pub(crate) mod settings;
 
 pub const PROTOCOL_VERSION: &str = "1";
 
@@ -40,6 +41,7 @@ struct HostedAssets;
 #[derive(Clone)]
 struct HostedState {
     oauth: Option<Arc<oauth::OAuthState>>,
+    settings: Arc<tokio::sync::Mutex<settings::Records>>,
     setup_token: Arc<tokio::sync::Mutex<Option<String>>>,
     login: Arc<PasswordLogin>,
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
@@ -222,6 +224,7 @@ async fn run_inner(
         None
     };
     let state = HostedState {
+        settings: Default::default(),
         setup_token: Arc::new(tokio::sync::Mutex::new(setup_token)),
         login: Default::default(),
         oauth,
@@ -274,6 +277,7 @@ async fn run_inner(
     let version = env!("CARGO_PKG_VERSION");
     let app = AxumRouter::new()
         .merge(oauth::routes(state.oauth.is_some()))
+        .merge(settings::routes())
         .route("/", get(|| async {
             axum::response::Redirect::temporary("/admin")
         }))
@@ -863,6 +867,10 @@ async fn admin_provider_key(
     {
         return *response;
     }
+    save_provider_key(&st, req, false).await
+}
+
+async fn save_provider_key(st: &HostedState, req: ProviderKeyRequest, replace: bool) -> Response {
     if req.provider.is_web() {
         return (
             StatusCode::BAD_REQUEST,
@@ -880,13 +888,65 @@ async fn admin_provider_key(
         Ok(key) => key,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    if replace {
+        let mut cfg = match config::load_hosted(&st.home.join("fetchira.toml")) {
+            Ok(cfg) => cfg,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    "Provider configuration unavailable.",
+                )
+                    .into_response()
+            }
+        };
+        if let Err(e) = cli::check_duplicate_key(
+            &cfg,
+            req.provider,
+            key.as_deref(),
+            req.label.as_deref().unwrap_or(""),
+        ) {
+            return (StatusCode::BAD_REQUEST, e.to_string()).into_response();
+        }
+        if let Some(account) = cfg
+            .accounts
+            .iter_mut()
+            .find(|account| req.label.as_deref() == Some(account.label.as_str()))
+        {
+            if account.provider != req.provider {
+                return (StatusCode::BAD_REQUEST, "Provider does not match account.")
+                    .into_response();
+            }
+            account.api_key = key;
+            let label = account.label.clone();
+            if config::save(&cfg, &st.home.join("fetchira.toml")).is_err() {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to save credentials.",
+                )
+                    .into_response();
+            }
+            if st.store.clear_credential_cooldowns(&label).await.is_err() {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Unable to reset credentials.",
+                )
+                    .into_response();
+            }
+            rebuild_router(st).await;
+            let _ = st
+                .store
+                .log_audit("admin", "provider.replace", req.label.as_deref(), None)
+                .await;
+            return Json(json!({"ok":true})).into_response();
+        }
+    }
     match cli::add_account(&st.home, req.provider, req.label.as_deref(), key, req.proxy) {
         Ok(label) => {
             if let Err(e) = config::load_hosted(&st.home.join("fetchira.toml")) {
                 let _ = cli::remove_account(&st.home, &label).await;
                 return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
             }
-            rebuild_router(&st).await;
+            rebuild_router(st).await;
             let _ = st
                 .store
                 .log_audit("admin", "provider.add", Some(&label), None)
@@ -2042,6 +2102,7 @@ async fn authenticate(
     let api = path.starts_with("/mcp")
         || path.starts_with("/admin/")
         || path.starts_with("/login-challenges/")
+        || path.starts_with("/settings")
         || path.starts_with("/oauth/")
         || path == "/usage"
         || path == "/auth/check"
@@ -2142,6 +2203,10 @@ async fn authenticate(
     };
     req.extensions_mut().insert(cancellation.clone());
     req.extensions_mut().insert(charged);
+    req.extensions_mut().insert(settings::Context::new(
+        state.clone(),
+        auth::has_scope(&key.scopes, auth::Scope::AccountsManage),
+    ));
     let key_sem = {
         let mut active = state.key_active.lock().await;
         active
@@ -2362,7 +2427,7 @@ mod tests {
         }
     }
 
-    async fn fresh_store(name: &str) -> Store {
+    pub(super) async fn fresh_store(name: &str) -> Store {
         let path = std::env::temp_dir().join(format!(
             "fetchira_hosted_{name}_{}_{}.db",
             std::process::id(),
@@ -2377,9 +2442,10 @@ mod tests {
             .expect("open store")
     }
 
-    fn test_state(store: Store) -> HostedState {
+    pub(super) fn test_state(store: Store) -> HostedState {
         HostedState {
             oauth: None,
+            settings: Default::default(),
             setup_token: Default::default(),
             login: Default::default(),
             router: Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(
@@ -3402,6 +3468,7 @@ mod tests {
         let store = fresh_store("admin_setup").await;
         let state = HostedState {
             oauth: None,
+            settings: Default::default(),
             setup_token: Default::default(),
             login: Default::default(),
             router: Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(

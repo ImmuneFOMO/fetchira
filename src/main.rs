@@ -5,7 +5,7 @@ use std::time::{Duration, SystemTime};
 use rmcp::transport::stdio;
 use rmcp::ServiceExt;
 use tokio::sync::RwLock;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::{prelude::*, EnvFilter};
 
 use fetchira::cli;
 use fetchira::config;
@@ -105,11 +105,12 @@ async fn main() -> anyhow::Result<()> {
     // Logs → stderr (stdout is the MCP protocol channel on the serve path). RUST_LOG overrides;
     // default `info`. Initialising here — before the command match — means `ui`/`login` finally
     // surface the browser-capture diagnostics that used to be swallowed.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
+    tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(tracing_subscriber::filter::filter_fn(
+            fetchira::log_event_enabled,
+        ))
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 
     use std::io::IsTerminal;

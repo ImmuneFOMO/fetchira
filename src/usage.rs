@@ -1304,6 +1304,19 @@ impl Store {
         Ok(())
     }
 
+    pub async fn clear_credential_cooldowns(&self, label: &str) -> Result<()> {
+        sqlx::query("DELETE FROM provider_cooldown WHERE label = ? OR label IN (?, ?, ?, ?, ?)")
+            .bind(label)
+            .bind(format!("{label}#rejected"))
+            .bind(format!("{label}#search"))
+            .bind(format!("{label}#read"))
+            .bind(format!("{label}#dr"))
+            .bind(format!("{label}#image"))
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn cooldown_remaining(&self, label: &str) -> Result<Option<Duration>> {
         let now = Utc::now().timestamp_millis();
         let until =

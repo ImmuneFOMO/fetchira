@@ -62,6 +62,7 @@ impl Server {
             store.clone(),
         ))));
         let state = HostedState {
+            settings: Default::default(),
             setup_token: Default::default(),
             login: Default::default(),
             oauth: enabled.then(|| Arc::new(OAuthState::new(url.clone()))),

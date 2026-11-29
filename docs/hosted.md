@@ -361,3 +361,16 @@ docker compose --env-file .env.hosted -f docker-compose.hosted.yml config
 ```
 
 The smoke test performs no provider calls and creates no keys: it verifies health/version, unauthenticated rejection, login cookie separation, CSRF enforcement and authenticated inventory access.
+
+## One-time provider settings links
+
+With `FETCHIRA_PUBLIC_URL` configured, the hosted HTTP `setup` tool returns a
+`/settings#token` link valid for five minutes. Only owner keys (`*`) or callers with
+`accounts:manage` may create links. Pass an optional API-key `provider` to restrict
+the form. Open the link in the browser, click Open settings, and enter the key
+there; never paste keys into chat. An existing account label replaces that account's key; a new or empty
+label adds an account. The browser session permits one save and grants no admin
+access. Links and sessions are held as hashes in process memory; a restart
+invalidates them (fails closed). Each tenant must run one worker process. Loading another settings
+page leaves the session intact; exchanging another link replaces the shared
+browser session. Local stdio keeps the CLI setup flow. The OpenAI HTTP profile hides this tool.

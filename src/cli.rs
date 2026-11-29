@@ -437,6 +437,32 @@ pub async fn add(home: &Path, mut args: impl Iterator<Item = String>) -> anyhow:
     Ok(())
 }
 
+pub(crate) fn check_duplicate_key(
+    cfg: &Config,
+    kind: ProviderKind,
+    key: Option<&str>,
+    label: &str,
+) -> anyhow::Result<()> {
+    if let Some(nk) = key.and_then(|k| config::resolve_secret(k).ok()) {
+        if let Some(dup) = cfg.accounts.iter().find(|a| {
+            a.label != label
+                && a.provider == kind
+                && a.api_key
+                    .as_deref()
+                    .and_then(|k| config::resolve_secret(k).ok())
+                    .as_deref()
+                    == Some(nk.as_str())
+        }) {
+            bail!(
+                "that {} key is already used by '{}'",
+                kind.as_str(),
+                dup.label
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Write a new account to the config (non-interactive). Shared by the CLI and the web UI.
 /// Returns the resolved label.
 pub fn add_account(
@@ -460,23 +486,7 @@ pub fn add_account(
     if kind.needs_key() && key.is_none() {
         bail!("{} needs an API key", kind.as_str());
     }
-    // Reject re-adding the same API key under a new label — it's the same account/quota pool.
-    if let Some(nk) = key.as_deref().and_then(|k| config::resolve_secret(k).ok()) {
-        if let Some(dup) = cfg.accounts.iter().find(|a| {
-            a.provider == kind
-                && a.api_key
-                    .as_deref()
-                    .and_then(|k| config::resolve_secret(k).ok())
-                    .as_deref()
-                    == Some(nk.as_str())
-        }) {
-            bail!(
-                "that {} key is already used by '{}'",
-                kind.as_str(),
-                dup.label
-            );
-        }
-    }
+    check_duplicate_key(&cfg, kind, key.as_deref(), &label)?;
     cfg.accounts.push(Account {
         provider: kind,
         label: label.clone(),

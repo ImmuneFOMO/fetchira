@@ -154,6 +154,12 @@ pub struct UsageArgs {
     pub provider: Option<ProviderKind>,
 }
 
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct SetupArgs {
+    /// API-key provider to configure; omit to choose in the browser.
+    pub provider: Option<ProviderKind>,
+}
+
 pub struct Fetchira {
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
     tool_router: ToolRouter<Self>,
@@ -317,6 +323,37 @@ fn search_input(args: SearchArgs, session: Option<String>) -> Input {
 
 #[tool_router]
 impl Fetchira {
+    #[tool(
+        title = "Provider settings",
+        description = "Create a one-time browser settings link for the instance owner to add or replace provider credentials. Enter credentials only in the browser.",
+        annotations(
+            title = "Provider settings",
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    pub async fn setup(
+        &self,
+        Parameters(args): Parameters<SetupArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let settings = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<crate::hosted::settings::Context>())
+            .ok_or_else(|| {
+                ErrorData::invalid_params(
+                    "Settings links are available over hosted HTTP. Use fetchira setup locally.",
+                    None,
+                )
+            })?;
+        match settings.create(args.provider).await {
+            Ok(url) => Ok(CallToolResult::success(vec![Content::text(format!("Open {url} within five minutes to add or replace provider credentials. Ask the instance owner to enter the key in the browser; never send keys in chat."))])),
+            Err(message) => Ok(CallToolResult::error(vec![Content::text(message)])),
+        }
+    }
+
     #[tool(
         title = "Web search",
         description = "Web search across quota-aware providers. API providers return ranked title/url/snippet results; web providers (gemini_web, grok_web, chatgpt_web) return a synthesized answer with sources and a `session` token for follow-up turns. For chatgpt_web this is a full chat turn with web search on by default — `mode=\"chat\"` answers from the model alone. Local stdio supports attachments in `file`. Niche knobs: `topic`, `recency`, `domains`. Provider-specific extras (scholar/patents/places, structured extract…) are documented by usage(provider=…).",
@@ -709,10 +746,9 @@ fn setup_tools(tools: Vec<Tool>, web: &[ProviderKind]) -> Vec<Tool> {
                 .and_then(|d| d.pointer_mut("/ProviderKind/enum"))
                 .and_then(serde_json::Value::as_array_mut)
             {
-                for p in ProviderKind::all()
-                    .iter()
-                    .filter(|p| p.is_web() && !web.contains(p))
-                {
+                for p in ProviderKind::all().iter().filter(|p| {
+                    (p.is_web() && !web.contains(p)) || (t.name == "setup" && !p.takes_key())
+                }) {
                     kinds.retain(|k| *k != p.as_str());
                 }
             }
@@ -824,7 +860,8 @@ fn neutral_http_text(reply: &mut CallToolResult, name: &str) {
 fn client_tools(tools: Vec<Tool>, http: bool, openai: bool, images: bool) -> Vec<Tool> {
     let read = tools.iter().any(|t| t.name == "read");
     tools.into_iter().filter(|t| {
-        (t.name != "fetch" || (http && openai && read))
+        (t.name != "setup" || (http && !openai))
+            && (t.name != "fetch" || (http && openai && read))
             && (t.name != "create_image" || !http || images)
     }).map(|mut t| {
         if http {
@@ -986,9 +1023,10 @@ impl ServerHandler for Fetchira {
         let is_http = http.is_some();
         let openai = openai_client(&context);
         let name = request.name.clone();
-        if (name == "create_image"
-            && is_http
-            && (!http_images_allowed() || claude_client(&context)))
+        if (name == "setup" && (!is_http || openai))
+            || (name == "create_image"
+                && is_http
+                && (!http_images_allowed() || claude_client(&context)))
             || (name == "fetch" && (!openai || switched_off("read")))
         {
             return Err(ErrorData::invalid_params(
@@ -1191,7 +1229,9 @@ mod tests {
         for tool in setup_tools(Fetchira::tool_router().list_all(), &[]) {
             let ann = tool.annotations.unwrap();
             assert!(
-                ann.read_only_hint == Some(true) || ann.destructive_hint == Some(true),
+                ann.read_only_hint == Some(true)
+                    || ann.destructive_hint == Some(true)
+                    || tool.name == "setup",
                 "{}",
                 tool.name
             );
@@ -1655,6 +1695,26 @@ mod tests {
     }
 
     #[test]
+    fn setup_is_hosted_and_excluded_from_openai_profile() {
+        let tools = setup_tools(Fetchira::tool_router().list_all(), ProviderKind::all());
+        let setup = tools.iter().find(|tool| tool.name == "setup").unwrap();
+        let kinds = setup.input_schema["$defs"]["ProviderKind"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(ProviderKind::all().iter().all(|provider| kinds
+            .contains(&serde_json::json!(provider.as_str()))
+            == provider.takes_key()));
+        for (http, openai, expected) in [
+            (false, false, false),
+            (true, false, true),
+            (true, true, false),
+        ] {
+            let tools = client_tools(Fetchira::tool_router().list_all(), http, openai, false);
+            assert_eq!(tools.iter().any(|tool| tool.name == "setup"), expected);
+        }
+    }
+
+    #[test]
     fn hosted_research_always_advertises_poll_sessions() {
         let tools = || setup_tools(Fetchira::tool_router().list_all(), &[]);
         let local = client_tools(tools(), false, false, false);
@@ -1689,7 +1749,12 @@ mod tests {
             .filter(|t| t.input_schema.contains_key("$defs"))
         {
             let kinds = t.input_schema["$defs"]["ProviderKind"]["enum"].to_string();
-            assert!(kinds.contains("\"grok_web\""), "{}", t.name);
+            assert_eq!(
+                kinds.contains("\"grok_web\""),
+                t.name != "setup",
+                "{}",
+                t.name
+            );
             assert!(!kinds.contains("chatgpt_web") && !kinds.contains("gemini_web"));
             assert!(kinds.contains("\"tavily\""));
         }
@@ -1699,8 +1764,15 @@ mod tests {
             ProviderKind::ChatgptWeb,
         ];
         assert_eq!(
-            setup_tools(Fetchira::tool_router().list_all(), &all),
-            Fetchira::tool_router().list_all()
+            setup_tools(Fetchira::tool_router().list_all(), &all)
+                .into_iter()
+                .filter(|tool| tool.name != "setup")
+                .collect::<Vec<_>>(),
+            Fetchira::tool_router()
+                .list_all()
+                .into_iter()
+                .filter(|tool| tool.name != "setup")
+                .collect::<Vec<_>>()
         );
     }
 

@@ -20,3 +20,8 @@ pub mod usage;
 pub mod web;
 
 pub use error::{Error, Result};
+
+pub fn log_event_enabled(metadata: &tracing::Metadata<'_>) -> bool {
+    !(metadata.target() == "rmcp" || metadata.target().starts_with("rmcp::"))
+        || *metadata.level() <= tracing::Level::INFO
+}
