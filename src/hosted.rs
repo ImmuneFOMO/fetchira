@@ -40,6 +40,7 @@ struct HostedAssets;
 
 #[derive(Clone)]
 struct HostedState {
+    identity: Option<Arc<crate::gateway::identity::Identity>>,
     oauth: Option<Arc<oauth::OAuthState>>,
     settings: Arc<tokio::sync::Mutex<settings::Records>>,
     setup_token: Arc<tokio::sync::Mutex<Option<String>>>,
@@ -200,6 +201,23 @@ async fn run_inner(
 ) -> anyhow::Result<()> {
     updates.validate_startup().await?;
     let public_url = config::public_url()?;
+    let identity = if config::gateway_mode() {
+        anyhow::ensure!(
+            std::env::var("FETCHIRA_HOSTED_WORKER").as_deref() != Ok("1"),
+            "gateway cannot be a hosted worker"
+        );
+        Some(
+            crate::gateway::identity::Identity::open(
+                &home.join("identity.db"),
+                public_url
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("gateway requires FETCHIRA_PUBLIC_URL"))?,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let oauth = public_url
         .as_ref()
         .map(|url| Arc::new(oauth::OAuthState::new(url.origin().ascii_serialization())));
@@ -214,7 +232,7 @@ async fn run_inner(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     updates.startup_complete().await?;
     let shared_router = Arc::new(tokio::sync::RwLock::new(router.clone()));
-    let setup_token = if oauth.is_some() && admin_hash(home).is_none() {
+    let setup_token = if identity.is_none() && oauth.is_some() && admin_hash(home).is_none() {
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
@@ -224,6 +242,7 @@ async fn run_inner(
         None
     };
     let state = HostedState {
+        identity,
         settings: Default::default(),
         setup_token: Arc::new(tokio::sync::Mutex::new(setup_token)),
         login: Default::default(),
@@ -255,6 +274,9 @@ async fn run_inner(
                 interval.tick().await;
                 background_work(&state, async {
                     let _ = state.store.cleanup_research_jobs().await;
+                    if let Some(identity) = &state.identity {
+                        let _ = identity.cleanup().await;
+                    }
                     if state.oauth.is_some() {
                         let _ = oauth::cleanup(&state.store).await;
                     }
@@ -277,6 +299,7 @@ async fn run_inner(
     let version = env!("CARGO_PKG_VERSION");
     let app = AxumRouter::new()
         .merge(oauth::routes(state.oauth.is_some()))
+        .merge(crate::gateway::routes(state.identity.clone()))
         .merge(settings::routes())
         .route("/", get(|| async {
             axum::response::Redirect::temporary("/admin")
@@ -1645,6 +1668,9 @@ async fn admin_setup(
     headers: axum::http::HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Response {
+    if st.identity.is_some() {
+        return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
+    }
     if admin_hash(&st.home).is_some() {
         return (StatusCode::CONFLICT, "admin password already set").into_response();
     }
@@ -1687,6 +1713,9 @@ async fn admin_setup(
 }
 
 async fn admin_login(State(st): State<HostedState>, Json(req): Json<LoginRequest>) -> Response {
+    if st.identity.is_some() {
+        return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
+    }
     let Some(expected) = admin_hash(&st.home) else {
         return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
     };
@@ -1698,6 +1727,9 @@ async fn admin_login(State(st): State<HostedState>, Json(req): Json<LoginRequest
     issue_admin_session(&st, "login", req.remember).await
 }
 async fn require_admin(st: &HostedState, headers: &axum::http::HeaderMap) -> bool {
+    if st.identity.is_some() {
+        return false;
+    }
     let Some(t) = admin_token(headers) else {
         return false;
     };
@@ -2462,6 +2494,7 @@ mod tests {
 
     pub(super) fn test_state(store: Store) -> HostedState {
         HostedState {
+            identity: None,
             oauth: None,
             settings: Default::default(),
             setup_token: Default::default(),
@@ -3607,6 +3640,7 @@ mod tests {
         let home = unique_home("admin_setup");
         let store = fresh_store("admin_setup").await;
         let state = HostedState {
+            identity: None,
             oauth: None,
             settings: Default::default(),
             setup_token: Default::default(),

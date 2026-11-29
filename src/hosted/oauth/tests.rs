@@ -62,6 +62,7 @@ impl Server {
             store.clone(),
         ))));
         let state = HostedState {
+            identity: None,
             settings: Default::default(),
             setup_token: Default::default(),
             login: Default::default(),
@@ -1144,6 +1145,39 @@ async fn oauth_quota_and_session_bound_consent() {
 }
 
 #[tokio::test]
+async fn consent_limits_grants_per_subject() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let _ = server.tokens(&id).await;
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<19) INSERT INTO oauth_grant SELECT 'extra-'||i,client_id,subject,resource,scope,created_at,expires_at FROM oauth_grant,n WHERE id NOT LIKE 'extra-%'").execute(server.store.pool()).await.unwrap();
+    sqlx::query("INSERT INTO api_key(id,name,secret_hash,scopes,created_at) SELECT id,id,id,'mcp',datetime('now') FROM oauth_grant WHERE id LIKE 'extra-%'").execute(server.store.pool()).await.unwrap();
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    let response = server
+        .post(
+            "/oauth/authorize",
+            &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    sqlx::query("UPDATE api_key SET revoked=1 WHERE id='extra-1'")
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    let response = server
+        .post(
+            "/oauth/authorize",
+            &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+}
+
+#[tokio::test]
 async fn registration_cap_and_unused_pruning() {
     let server = Server::new(true).await;
     let now = Utc::now().timestamp();
@@ -1268,11 +1302,42 @@ async fn shared_login_backoff_and_fifth_attempt_consent() {
 }
 
 #[tokio::test]
+async fn pending_consent_is_bounded_across_subject_sessions() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let _ = server.tokens(&id).await;
+    for index in 0..15 {
+        let token = random();
+        server
+            .store
+            .save_admin_session(
+                &auth::hash_key(&token),
+                &(Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            )
+            .await
+            .unwrap();
+        server.cookies.insert("fetchira_admin".into(), token);
+        let _ = server.begin(&id, "mcp").await;
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM oauth_pending WHERE subject='owner'"
+            )
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+            (index + 1).min(10)
+        );
+    }
+}
+
+#[tokio::test]
 async fn pending_flood_preserves_authenticated_consent() {
     let mut server = Server::new(true).await;
     let id = server.register().await;
     let _ = server.tokens(&id).await;
-    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    for _ in 0..10 {
+        let _ = server.begin(&id, "mcp").await;
+    }
     sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<999) INSERT INTO oauth_pending (id,request,browser_hash,csrf_hash,expires_at) SELECT CAST(i AS TEXT),'{}','','',? FROM n")
         .bind(Utc::now().timestamp()+600).execute(server.store.pool()).await.unwrap();
     let challenge = auth::hash_key(VERIFIER);
@@ -1302,6 +1367,16 @@ async fn pending_flood_preserves_authenticated_consent() {
             .unwrap(),
         1000
     );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM oauth_pending WHERE session_hash IS NOT NULL"
+        )
+        .fetch_one(server.store.pool())
+        .await
+        .unwrap(),
+        1
+    );
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
     assert_eq!(
         server
             .post(
@@ -1622,4 +1697,402 @@ async fn refresh_rate_and_expired_family_cleanup() {
             .unwrap(),
         0
     );
+}
+
+#[tokio::test]
+async fn gateway_authorization_requires_passkey_session() {
+    use tower::ServiceExt;
+    use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
+    let server = Server::new(true).await;
+    let mut st = server.state.clone();
+    let origin: reqwest::Url = "https://gateway.example".parse().unwrap();
+    let identity =
+        crate::gateway::identity::Identity::open(&server.home.join("identity.db"), &origin)
+            .await
+            .unwrap();
+    st.identity = Some(identity.clone());
+    st.oauth = Some(Arc::new(OAuthState::new(
+        origin.origin().ascii_serialization(),
+    )));
+    let client = Client {
+        client_id: "gateway-client".into(),
+        client_name: "Client".into(),
+        redirect_uris: vec![CALLBACK.into()],
+        token_endpoint_auth_method: None,
+        grant_types: None,
+        response_types: None,
+    };
+    sqlx::query("INSERT INTO oauth_client(id,metadata,created_at,last_used_at) VALUES (?,?,?,?)")
+        .bind(&client.client_id)
+        .bind(serde_json::to_string(&client).unwrap())
+        .bind(Utc::now().timestamp())
+        .bind(Utc::now().timestamp())
+        .execute(st.store.pool())
+        .await
+        .unwrap();
+    let admin = super::super::admin_login(
+        State(st.clone()),
+        Json(super::super::LoginRequest {
+            password: PASSWORD.into(),
+            remember: false,
+        }),
+    )
+    .await;
+    assert_eq!(admin.status(), StatusCode::UNAUTHORIZED);
+    let old = super::super::issue_admin_session(&st, "test", false).await;
+    let admin_cookie = old
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .find_map(|h| {
+            h.to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .filter(|c| c.starts_with("fetchira_admin="))
+        })
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert("cookie", admin_cookie.parse().unwrap());
+    assert!(!super::super::require_admin(&st, &headers).await);
+    let app = routes(true)
+        .merge(crate::gateway::routes(Some(identity.clone())))
+        .with_state(st.clone());
+    let query = encoded(&[
+        ("client_id", &client.client_id),
+        ("redirect_uri", CALLBACK),
+        ("response_type", "code"),
+        ("code_challenge", &auth::hash_key(VERIFIER)),
+        ("code_challenge_method", "S256"),
+        ("scope", "mcp"),
+        ("resource", "https://gateway.example/mcp/directory/openai"),
+    ]);
+    let uri = format!("/oauth/authorize?{query}");
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(response.headers()["location"]
+        .to_str()
+        .unwrap()
+        .starts_with("https://gateway.example/identity/login?next="));
+    let link = identity.mint_voucher("tenant").await.unwrap();
+    let voucher = link.split_once('#').unwrap().1;
+    let (id, options) = identity
+        .register_start("browser", Some(voucher), None)
+        .await
+        .unwrap();
+    let credential = SoftPasskey::new(true)
+        .do_registration(origin, options)
+        .unwrap();
+    let (subject, token) = identity
+        .register_finish("browser", &id, Some(voucher), &credential)
+        .await
+        .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header("cookie", format!("__Host-fetchira_session={token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let browser = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!html.contains("Admin password"));
+    assert!(html.contains("Approve"));
+    let ticket = hidden(&html, "ticket");
+    let csrf = hidden(&html, "csrf");
+    let mut code = String::new();
+    for (origin, action, expected) in [
+        ("https://wrong.example", "approve", StatusCode::FORBIDDEN),
+        ("https://gateway.example", "login", StatusCode::FORBIDDEN),
+        ("https://gateway.example", "approve", StatusCode::SEE_OTHER),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/oauth/authorize")
+                    .header("origin", origin)
+                    .header(
+                        "cookie",
+                        format!("{browser}; __Host-fetchira_session={token}"),
+                    )
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(encoded(&[
+                        ("ticket", &ticket),
+                        ("csrf", &csrf),
+                        ("action", action),
+                        ("password", PASSWORD),
+                    ])))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+        if expected == StatusCode::SEE_OTHER {
+            code = reqwest::Url::parse(response.headers()["location"].to_str().unwrap())
+                .unwrap()
+                .query_pairs()
+                .find(|(key, _)| key == "code")
+                .unwrap()
+                .1
+                .into_owned();
+        }
+    }
+    let bound: String = sqlx::query_scalar("SELECT subject FROM oauth_grant")
+        .fetch_one(st.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(bound, subject);
+    let mut refresh = String::new();
+    for grant_type in ["authorization_code", "refresh_token"] {
+        let secret = if grant_type == "authorization_code" {
+            code.clone()
+        } else {
+            refresh.clone()
+        };
+        for (column, value) in [
+            ("subject", OWNER),
+            ("subject", "unknown"),
+            (
+                "resource",
+                "https://gateway.example/mcp/directory/anthropic",
+            ),
+            ("subject", subject.as_str()),
+        ] {
+            if column == "subject" {
+                sqlx::query("UPDATE oauth_grant SET subject=?")
+                    .bind(value)
+                    .execute(st.store.pool())
+                    .await
+                    .unwrap();
+            } else {
+                sqlx::query("UPDATE oauth_grant SET subject=?")
+                    .bind(&subject)
+                    .execute(st.store.pool())
+                    .await
+                    .unwrap();
+                sqlx::query("UPDATE oauth_grant SET resource=?")
+                    .bind(value)
+                    .execute(st.store.pool())
+                    .await
+                    .unwrap();
+            }
+            if value == subject {
+                sqlx::query("UPDATE oauth_grant SET resource='https://gateway.example/mcp/directory/openai'").execute(st.store.pool()).await.unwrap();
+            }
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/oauth/token")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from(encoded(&[
+                            ("grant_type", grant_type),
+                            ("client_id", &client.client_id),
+                            ("code", &secret),
+                            ("refresh_token", &secret),
+                            ("code_verifier", VERIFIER),
+                            ("redirect_uri", CALLBACK),
+                            ("resource", "https://gateway.example/mcp/directory/openai"),
+                        ])))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                if value == subject {
+                    StatusCode::OK
+                } else {
+                    StatusCode::BAD_REQUEST
+                }
+            );
+            if value == subject {
+                let tokens: serde_json::Value = serde_json::from_slice(
+                    &axum::body::to_bytes(response.into_body(), 65536)
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                refresh = tokens["refresh_token"].as_str().unwrap().into();
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "authorization",
+                    format!("Bearer {}", tokens["access_token"].as_str().unwrap())
+                        .parse()
+                        .unwrap(),
+                );
+                assert!(resolve_caller_for_resource(
+                    &st,
+                    &headers,
+                    auth::Scope::Mcp,
+                    "/mcp/directory/openai"
+                )
+                .await
+                .is_ok());
+                assert!(resolve_caller_for_resource(
+                    &st,
+                    &headers,
+                    auth::Scope::Mcp,
+                    "/mcp/directory/anthropic"
+                )
+                .await
+                .is_err());
+                for invalid in [OWNER, "unknown"] {
+                    sqlx::query("UPDATE oauth_grant SET subject=?")
+                        .bind(invalid)
+                        .execute(st.store.pool())
+                        .await
+                        .unwrap();
+                    assert!(resolve_caller_for_resource(
+                        &st,
+                        &headers,
+                        auth::Scope::Mcp,
+                        "/mcp/directory/openai"
+                    )
+                    .await
+                    .is_err());
+                }
+                sqlx::query("UPDATE oauth_grant SET subject=?")
+                    .bind(&subject)
+                    .execute(st.store.pool())
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    let codes = identity.recovery_codes(&token).await.unwrap();
+    let (_, recovery) = identity.recover(&codes[0]).await.unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!("__Host-fetchira_session={recovery}")
+            .parse()
+            .unwrap(),
+    );
+    assert!(browser_session(&st, &headers).await.is_none());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&uri)
+                .header("cookie", format!("__Host-fetchira_session={token}"))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let pending_cookie = response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let html = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize")
+                .header("origin", "https://gateway.example")
+                .header(
+                    "cookie",
+                    format!("{pending_cookie}; __Host-fetchira_session={recovery}"),
+                )
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(encoded(&[
+                    ("ticket", &hidden(&html, "ticket")),
+                    ("csrf", &hidden(&html, "csrf")),
+                    ("action", "approve"),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let csrf = crate::gateway::identity::random();
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/identity/logout")
+                .header("origin", "https://gateway.example")
+                .header("x-csrf-token", &csrf)
+                .header(
+                    "cookie",
+                    format!("__Host-fetchira_session={token}; __Host-fetchira_csrf={csrf}"),
+                )
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()["set-cookie"]
+        .to_str()
+        .unwrap()
+        .ends_with("Max-Age=0"));
+    assert!(identity.subject(&token).await.unwrap().is_none());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/authorize")
+                .header("origin", "https://gateway.example")
+                .header(
+                    "cookie",
+                    format!("{pending_cookie}; __Host-fetchira_session={token}"),
+                )
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(encoded(&[
+                    ("ticket", &hidden(&html, "ticket")),
+                    ("csrf", &hidden(&html, "csrf")),
+                    ("action", "approve"),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    headers.insert(
+        "cookie",
+        format!("__Host-fetchira_session={token}").parse().unwrap(),
+    );
+    assert!(browser_session(&st, &headers).await.is_none());
 }

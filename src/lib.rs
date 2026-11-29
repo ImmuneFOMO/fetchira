@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod gateway;
 pub mod hosted;
 pub mod hosted_update;
 pub mod httptrace;

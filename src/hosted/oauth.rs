@@ -101,6 +101,12 @@ async fn endpoint_headers(req: Request<axum::body::Body>, next: Next) -> Respons
         return error(StatusCode::URI_TOO_LONG, "invalid_request");
     }
     let public = req.uri().path() != "/oauth/authorize";
+    if !public
+        && req.method() == axum::http::Method::POST
+        && req.headers().get_all("origin").iter().count() > 1
+    {
+        return error(StatusCode::FORBIDDEN, "invalid_request");
+    }
     let mut response = no_store(next.run(req).await);
     if public {
         for (name, value) in [
@@ -120,6 +126,16 @@ async fn endpoint_headers(req: Request<axum::body::Body>, next: Next) -> Respons
 }
 
 fn no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        "referrer-policy",
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response.headers_mut().insert(
+        "content-security-policy",
+        axum::http::HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        ),
+    );
     response.headers_mut().insert(
         "cache-control",
         axum::http::HeaderValue::from_static("no-store"),
@@ -606,6 +622,7 @@ fn form(
     client: &Client,
     req: &Authorization,
     logged_in: bool,
+    account: &str,
 ) -> Response {
     let callback = reqwest::Url::parse(&req.redirect_uri).ok();
     let host = callback
@@ -638,12 +655,17 @@ fn form(
     } else {
         ""
     };
+    let account = if account.is_empty() {
+        String::new()
+    } else {
+        format!("<p>{}</p>", escape(account))
+    };
     let fields = if logged_in {
         "<button name=\"action\" value=\"approve\">Approve</button> <button name=\"action\" value=\"deny\">Deny</button>"
     } else {
         "<label>Admin password <input name=\"password\" type=\"password\" required autocomplete=\"current-password\" maxlength=\"1024\"></label> <button name=\"action\" value=\"login\">Sign in</button>"
     };
-    page(StatusCode::OK,format!("<p>Authorize <strong>{}</strong> to access this server.</p>{source}<p>Callback: {}</p>{warning}<p>Permissions: {}</p>{elevated}<p>Grant lifetime: 30 days. Access tokens last at most one hour.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"ticket\" value=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">{fields}</form>",escape(name),escape(host),escape(req.scope.as_deref().unwrap_or_default()),escape(ticket),escape(csrf)))
+    page(StatusCode::OK,format!("<p>Authorize <strong>{}</strong> to access this server.</p>{source}{account}<p>Callback: {}</p>{warning}<p>Permissions: {}</p>{elevated}<p>Grant lifetime: 30 days. Access tokens last at most one hour.</p><form method=\"post\" action=\"/oauth/authorize\"><input type=\"hidden\" name=\"ticket\" value=\"{}\"><input type=\"hidden\" name=\"csrf\" value=\"{}\">{fields}</form>",escape(name),escape(host),escape(req.scope.as_deref().unwrap_or_default()),escape(ticket),escape(csrf)))
 }
 
 fn pkce_verifier(raw: &str) -> bool {
@@ -653,8 +675,29 @@ fn pkce_verifier(raw: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
 }
 
+async fn browser_session(st: &HostedState, headers: &HeaderMap) -> Option<(String, String)> {
+    if let Some(identity) = &st.identity {
+        let token = crate::gateway::session(headers)?;
+        let subject = identity.subject(&token).await.ok()??;
+        return Some((auth::hash_key(&token), subject));
+    }
+    if require_admin(st, headers).await {
+        return Some((auth::hash_key(&admin_token(headers)?), OWNER.into()));
+    }
+    None
+}
+
+async fn valid_subject(st: &HostedState, subject: &str) -> bool {
+    if let Some(identity) = &st.identity {
+        identity.has_subject(subject).await
+    } else {
+        subject == OWNER
+    }
+}
+
 async fn authorize(
     State(st): State<HostedState>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     input: Result<Query<Authorization>, axum::extract::rejection::QueryRejection>,
 ) -> Response {
@@ -719,28 +762,52 @@ async fn authorize(
             .collect::<Vec<_>>()
             .join(" "),
     );
+    if st.identity.is_some() && browser_session(&st, &headers).await.is_none() {
+        let Ok(mut login) = reqwest::Url::parse(&format!("{}/identity/login", oauth.public)) else {
+            return internal("invalid origin");
+        };
+        login
+            .query_pairs_mut()
+            .append_pair("next", &uri.to_string());
+        return no_store(Redirect::to(login.as_str()).into_response());
+    }
     let browser = cookie_value(&headers, "fetchira_oauth")
         .filter(|cookie| cookie.len() == 43)
         .unwrap_or_else(random);
     let ticket = random();
     let csrf = random();
-    let session = if require_admin(&st, &headers).await {
-        admin_token(&headers).map(|token| auth::hash_key(&token))
+    let current = browser_session(&st, &headers).await;
+    let account = if let Some((_, subject)) = &current {
+        if let Some(identity) = &st.identity {
+            let tenant: Option<String> =
+                sqlx::query_scalar("SELECT tenant FROM subject WHERE id=?")
+                    .bind(subject)
+                    .fetch_optional(&identity.pool)
+                    .await
+                    .unwrap_or(None);
+            format!("Account: {subject}; tenant: {}", tenant.unwrap_or_default())
+        } else {
+            format!("Account: {subject}")
+        }
     } else {
-        None
+        String::new()
     };
+    let subject = current.as_ref().map(|(_, subject)| subject.clone());
+    let session = current.map(|(hash, _)| hash);
     let result = async {
         let mut tx = st.store.pool().begin().await?;
+        sqlx::query("DELETE FROM oauth_pending WHERE session_hash=?").bind(&session).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM oauth_pending WHERE id IN (SELECT id FROM oauth_pending WHERE subject=? ORDER BY expires_at,rowid LIMIT MAX((SELECT COUNT(*) FROM oauth_pending WHERE subject=?)-9,0))").bind(&subject).bind(&subject).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM oauth_pending WHERE expires_at<=?").bind(Utc::now().timestamp()).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM oauth_pending WHERE id IN (SELECT id FROM oauth_pending WHERE session_hash IS NULL ORDER BY expires_at,rowid LIMIT MAX((SELECT COUNT(*) FROM oauth_pending)-999,0))").execute(&mut *tx).await?;
-        let inserted = sqlx::query("INSERT INTO oauth_pending (id,request,client_snapshot,browser_hash,csrf_hash,session_hash,expires_at) SELECT ?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM oauth_pending)<1000")
-            .bind(auth::hash_key(&ticket)).bind(serde_json::to_string(&req).map_err(|e|sqlx::Error::Protocol(e.to_string()))?).bind(serde_json::to_string(&client).map_err(|e|sqlx::Error::Protocol(e.to_string()))?).bind(auth::hash_key(&browser)).bind(auth::hash_key(&csrf)).bind(&session).bind(Utc::now().timestamp()+600).execute(&mut *tx).await?;
+        let inserted = sqlx::query("INSERT INTO oauth_pending (id,request,client_snapshot,browser_hash,csrf_hash,session_hash,subject,expires_at) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM oauth_pending)<1000")
+            .bind(auth::hash_key(&ticket)).bind(serde_json::to_string(&req).map_err(|e|sqlx::Error::Protocol(e.to_string()))?).bind(serde_json::to_string(&client).map_err(|e|sqlx::Error::Protocol(e.to_string()))?).bind(auth::hash_key(&browser)).bind(auth::hash_key(&csrf)).bind(&session).bind(&subject).bind(Utc::now().timestamp()+600).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(inserted)
     }.await;
     match result {
         Ok(inserted) if inserted.rows_affected() == 1 => {
-            let mut response = form(&ticket, &csrf, &client, &req, session.is_some());
+            let mut response = form(&ticket, &csrf, &client, &req, session.is_some(), &account);
             let secure = if oauth.public.starts_with("https://") {
                 "; Secure"
             } else {
@@ -828,7 +895,15 @@ async fn consent_inner(
             })?,
     )
     .map_err(internal)?;
+    if st.identity.is_some()
+        && headers.get("origin").and_then(|h| h.to_str().ok()) != Some(oauth.public.as_str())
+    {
+        return Err(Box::new(error(StatusCode::FORBIDDEN, "invalid_request")));
+    }
     if input.action == "login" {
+        if st.identity.is_some() {
+            return Err(Box::new(error(StatusCode::FORBIDDEN, "invalid_request")));
+        }
         let Some(password) = input.password.filter(|password| password.len() <= 1024) else {
             return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
         };
@@ -871,26 +946,25 @@ async fn consent_inner(
         }
         let csrf = random();
         let mut tx = st.store.pool().begin().await.map_err(internal)?;
+        sqlx::query("DELETE FROM oauth_pending WHERE id IN (SELECT id FROM oauth_pending WHERE subject='owner' ORDER BY expires_at,rowid LIMIT MAX((SELECT COUNT(*) FROM oauth_pending WHERE subject='owner')-9,0))").execute(&mut *tx).await.map_err(internal)?;
         let updated = sqlx::query("UPDATE oauth_pending SET session_hash=?,csrf_hash=?,subject='owner',attempts=0 WHERE id=? AND session_hash IS NULL")
             .bind(auth::hash_key(token)).bind(auth::hash_key(&csrf)).bind(&ticket).execute(&mut *tx).await.map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         if updated.rows_affected() != 1 {
             return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
         }
-        let mut response = form(&input.ticket, &csrf, &client, &req, true);
+        let mut response = form(&input.ticket, &csrf, &client, &req, true, "Account: owner");
         for cookie in login.headers().get_all("set-cookie") {
             response.headers_mut().append("set-cookie", cookie.clone());
         }
         return Ok(response);
     }
     let session: Option<String> = row.get("session_hash");
-    if !require_admin(st, headers).await
-        || !session.is_some_and(|session| {
-            auth::constant_time_eq(
-                &session,
-                &auth::hash_key(&admin_token(headers).unwrap_or_default()),
-            )
-        })
+    let current = browser_session(st, headers).await;
+    if !session
+        .as_ref()
+        .zip(current.as_ref())
+        .is_some_and(|(expected, (actual, _))| auth::constant_time_eq(expected, actual))
     {
         return Err(Box::new(page(
             StatusCode::FORBIDDEN,
@@ -917,6 +991,15 @@ async fn consent_inner(
         tx.commit().await.map_err(internal)?;
         return Ok(redirect(&req, oauth, "error", "access_denied"));
     }
+    let (_, subject) = current.ok_or_else(|| error(StatusCode::FORBIDDEN, "invalid_request"))?;
+    let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM oauth_grant g JOIN api_key k ON k.id=g.id WHERE g.subject=? AND g.expires_at>unixepoch() AND k.revoked=0")
+        .bind(&subject).fetch_one(&mut *tx).await.map_err(internal)?;
+    if grants >= 20 {
+        return Err(Box::new(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "temporarily_unavailable",
+        )));
+    }
     let id = format!("oauth-{}", &random()[..20]);
     let now = Utc::now();
     let scope = req.scope.as_deref().unwrap_or_default();
@@ -938,7 +1021,7 @@ async fn consent_inner(
         .await
         .map_err(internal)?;
     sqlx::query("INSERT INTO oauth_grant (id,client_id,subject,resource,scope,created_at,expires_at) VALUES (?,?,?,?,?,?,?)")
-        .bind(&id).bind(&req.client_id).bind(OWNER).bind(oauth.target(req.resource.as_deref()).unwrap_or_else(|| oauth.resource())).bind(scope).bind(now.timestamp()).bind(now.timestamp()+30*86400).execute(&mut *tx).await.map_err(internal)?;
+        .bind(&id).bind(&req.client_id).bind(&subject).bind(oauth.target(req.resource.as_deref()).unwrap_or_else(|| oauth.resource())).bind(scope).bind(now.timestamp()).bind(now.timestamp()+30*86400).execute(&mut *tx).await.map_err(internal)?;
     let code = random();
     sqlx::query("INSERT INTO oauth_token (hash,kind,grant_id,expires_at,challenge,redirect_uri,scope) VALUES (?,'code',?,?,?,?,?)")
         .bind(auth::hash_key(&code)).bind(&id).bind(now.timestamp()+120).bind(&req.code_challenge).bind(&req.redirect_uri).bind(scope).execute(&mut *tx).await.map_err(internal)?;
@@ -1036,7 +1119,7 @@ async fn exchange(st: &HostedState, req: TokenRequest) -> Result<Response, Box<R
             .resource
             .as_deref()
             .is_some_and(|target| !resource_matches(target, &resource))
-        || row.get::<String, _>("subject") != OWNER
+        || !valid_subject(st, &row.get::<String, _>("subject")).await
     {
         return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_grant")));
     }
@@ -1294,11 +1377,10 @@ pub(super) async fn resolve_caller_for_resource(
     let row=sqlx::query("SELECT g.id,g.subject,g.resource,g.expires_at AS grant_expiry,t.scope,t.expires_at FROM oauth_token t JOIN oauth_grant g ON g.id=t.grant_id WHERE t.hash=? AND t.kind='access'")
         .bind(auth::hash_key(token)).fetch_optional(st.store.pool()).await.ok().flatten().ok_or_else(||challenge_for_resource(st, path,needed,StatusCode::UNAUTHORIZED,true,"invalid token"))?;
     let now = Utc::now().timestamp();
-    if row.get::<String, _>("subject") != OWNER
-        || !resource_matches(
-            &row.get::<String, _>("resource"),
-            &format!("{}{path}", oauth.public),
-        )
+    if !resource_matches(
+        &row.get::<String, _>("resource"),
+        &format!("{}{path}", oauth.public),
+    ) || !valid_subject(st, &row.get::<String, _>("subject")).await
         || row.get::<i64, _>("expires_at") <= now
         || row.get::<i64, _>("grant_expiry") <= now
     {

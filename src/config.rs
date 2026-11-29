@@ -492,6 +492,10 @@ fn env_secret(name: &str) -> Option<String> {
         .get(name, |name| std::env::var(name).ok())
 }
 
+pub fn gateway_mode() -> bool {
+    env_secret("FETCHIRA_GATEWAY").as_deref() == Some("1")
+}
+
 pub fn public_url() -> Result<Option<reqwest::Url>> {
     env_secret("FETCHIRA_PUBLIC_URL")
         .map(|url| validate_public_url(&url))

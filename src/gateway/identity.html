@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Fetchira account</title>
+<h1>Fetchira account</h1>
+<p id="recovery-notice" role="alert">RECOVERY_NOTICE</p>
+<p>Keep your account ID and a second passkey or recovery codes offline. Lost factors cannot be reset by support.</p>
+<label>Account ID <input id="subject" autocomplete="username"></label>
+<button id="login">Verify passkey</button>
+<button id="register">Register passkey</button>
+<a href="/identity/export">Export suspended account after verifying passkey</a>
+<button id="logout">Sign out</button>
+<button id="remove-others">Remove other passkeys and sign out other sessions</button>
+<button id="codes">Generate recovery codes</button>
+<label>Recovery code <input id="code" autocomplete="off"></label><button id="recover">Use recovery code</button>
+<pre id="status" aria-live="polite"></pre>
+<script nonce="nonce-fetchira">
+const csrf = 'CSRF_TOKEN', voucher = location.hash.slice(1);
+history.replaceState(null, '', location.pathname + location.search);
+const status = document.getElementById('status'), subject = document.getElementById('subject');
+const decode = s => Uint8Array.from(atob(s.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+const encode = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+async function post(path, body) {
+  const response = await fetch('/identity/' + path, {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':csrf}, body:JSON.stringify(body)});
+  const result = await response.json();
+  if (!response.ok) throw Error(result.error);
+  return result;
+}
+function serialize(c) {
+  const response = {};
+  for (const field of ['clientDataJSON','attestationObject','authenticatorData','signature','userHandle']) if (c.response[field]) response[field] = encode(c.response[field]);
+  if (c.response.getTransports) response.transports = c.response.getTransports();
+  return {id:c.id, rawId:encode(c.rawId), type:c.type, response, extensions:c.getClientExtensionResults()};
+}
+async function ceremony(register) {
+  const start = await post(register ? 'register/start' : 'login/start', register ? {voucher:voucher || null} : {subject:subject.value});
+  const publicKey = start.options.publicKey;
+  publicKey.challenge = decode(publicKey.challenge);
+  if (register) publicKey.user.id = decode(publicKey.user.id);
+  for (const field of ['allowCredentials','excludeCredentials']) if (publicKey[field]) publicKey[field].forEach(c => c.id = decode(c.id));
+  const credential = await navigator.credentials[register ? 'create' : 'get']({publicKey});
+  const result = await post(register ? 'register/finish' : 'login/finish', {id:start.id, voucher:voucher || null, credential:serialize(credential)});
+  subject.value = result.subject;
+  status.textContent = 'Signed in. Save your account ID: ' + result.subject;
+  const noticePage = await fetch('/identity/factors');
+  const notice = new DOMParser().parseFromString(await noticePage.text(), 'text/html').getElementById('recovery-notice');
+  document.getElementById('recovery-notice').textContent = notice.textContent;
+  const next = new URLSearchParams(location.search).get('next');
+  if (next && next.startsWith('/oauth/authorize?')) location.assign(next);
+}
+function run(fn) { return () => { status.textContent = ''; fn().catch(e => status.textContent = e.message); }; }
+document.getElementById('login').onclick = run(() => ceremony(false));
+document.getElementById('register').onclick = run(() => ceremony(true));
+document.getElementById('logout').onclick = run(async () => { await post('logout', {}); status.textContent = 'Signed out.'; });
+document.getElementById('remove-others').onclick = run(async () => { await ceremony(false); await post('factors/remove-others', {}); status.textContent = 'Other passkeys, sessions and recovery codes removed.'; });
+document.getElementById('codes').onclick = run(async () => { const result = await post('recovery/codes', {}); status.textContent = 'Save these codes now. They are shown once:\n' + result.codes.join('\n'); });
+document.getElementById('recover').onclick = run(async () => { const result = await post('recovery/use', {code:document.getElementById('code').value}); subject.value = result.subject; status.textContent = 'Recovery verified. Register a new passkey within five minutes.'; });
+</script></html>
