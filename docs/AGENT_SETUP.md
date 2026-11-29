@@ -2,24 +2,53 @@
 
 Install Fetchira and connect the user's selected clients without a terminal prompt. Keep existing client settings and provider accounts.
 
-## 1. Install the binary
+## 1. Connect this client
 
-Check `command -v fetchira` and `fetchira --version` first. On macOS with Homebrew:
+Start with [llms-install.md](../llms-install.md) for the client decision path.
+Local MCP requires macOS or Linux and Node.js/npm; API keys are optional.
+Direct registrations launch `npx -y fetchira@latest serve`. Generated plugin and
+extension bundles launch their own release pin from `distribution/fetchira.json`.
+Update the bundle to change that pin; direct registrations resolve the latest npm
+release at startup. Choose one route per client and preserve unrelated settings.
 
-```sh
-brew install ImmuneFOMO/tap/fetchira
-```
+| Client | Install |
+| --- | --- |
+| Claude Code | `claude plugin marketplace add ImmuneFOMO/fetchira`, then `claude plugin install fetchira@fetchira` |
+| Codex | `codex mcp add fetchira -- npx -y fetchira@latest serve` |
+| Gemini CLI | `gemini extensions install https://github.com/ImmuneFOMO/fetchira --consent` |
+| Antigravity | From this checkout: `agy plugin install ./integrations/antigravity` |
+| Other supported clients | `npx -y fetchira@latest install --mcp --agents detected` |
 
-On macOS or Linux without Homebrew:
+Codex can also add this checkout with `codex plugin marketplace add /absolute/path/to/fetchira`
+and install through the Plugins Directory. Before the next release, Claude Code must
+add the local checkout marketplace and Gemini CLI must install `distribution/gemini`
+from that checkout. Published repository installs require the new manifests to land first.
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/ImmuneFOMO/fetchira/main/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-```
+OpenCode: `opencode mcp add fetchira -- npx -y fetchira@latest serve`.
 
-For unsupported release platforms, see [source builds and requirements](setup.md#install).
+### Cursor and VS Code
+
+[Install in Cursor](https://cursor.com/en/install-mcp?name=fetchira&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImZldGNoaXJhQGxhdGVzdCIsInNlcnZlIl0sImVudiI6eyJGRVRDSElSQV9ESVNBQkxFIjoiY2hhdGdwdF93ZWIsZ2VtaW5pX3dlYixncm9rX3dlYixjcmVhdGVfaW1hZ2UifX0%3D) · [Install in VS Code](https://vscode.dev/redirect/mcp/install?name=fetchira&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22fetchira%40latest%22%2C%22serve%22%5D%2C%22env%22%3A%7B%22FETCHIRA_DISABLE%22%3A%22chatgpt_web%2Cgemini_web%2Cgrok_web%2Ccreate_image%22%7D%7D)
+
+Both links configure the same `npx -y fetchira@latest serve` command with the API-only
+profile used by the generated manifests. Links open the client's installation preview;
+review and finish installation there. The HTTPS redirects let GitHub render the links.
+
+For a headless install, merge the JSON in [llms-install.md](../llms-install.md#other-clients)
+into `~/.cursor/mcp.json` or, for VS Code's Copilot harness,
+`~/.copilot/mcp-config.json` (`$COPILOT_HOME/mcp-config.json` when set).
+The older VS Code Local harness uses a `servers` object in its `mcp.json` instead of
+`mcpServers`; see [client documentation](https://code.visualstudio.com/docs/copilot/customization/mcp-servers).
+If a GUI cannot find npm, use the absolute `npx` path from `command -v npx`.
+
+For a native install without Node.js, use the [curl installer](setup.md#install), then
+`fetchira install --mcp --agents detected`. An existing binary can use that registration
+command directly. Keep the same Fetchira home to retain configured providers.
 
 ## 2. Configure providers
+
+Sections 2 and 3 use a [native binary installation](setup.md#install). Plugin-only
+users can skip them and verify keyless MCP directly in section 4.
 
 ```sh
 fetchira providers
@@ -52,12 +81,12 @@ If automatic registration fails, use the [client configuration examples](setup.m
 
 ## 4. Verify
 
-```sh
-fetchira usage
-fetchira search "Rust release notes" --provider serper --max 1
-```
-
-Use a search provider configured in step 2. Restart each selected client, check its Fetchira tools, and run `usage` followed by a short `search`. A result verifies the request path; a quota error requires checking the provider account. For missing tools, check the executable, shared home, and client restart. Image tools appear only after a supporting web provider is logged in.
+Reload the client, check that Fetchira lists its tools, then call keyless `search` with
+`{"query":"Rust programming language","provider":"keenable","max_results":1}`.
+Confirm the actual tool result contains a source URL. A server entry alone does not
+verify execution; empty results and provider errors should be reported.
+See [the verification checklist](../llms-install.md#verify) for client list commands.
+Image tools appear only after a supporting web provider is logged in and enabled.
 
 ## 5. Connect a team to a host
 
@@ -83,3 +112,10 @@ fetchira usage
 ```
 
 CLI and MCP calls now use the host's configured providers, subscriptions, and shared quota. Teammates receive Fetchira keys, not provider credentials. Provider sharing terms still apply. `fetchira serve` is the local stdio launcher; `fetchira server` is the HTTP host. `fetchira remote disconnect` clears the saved connection and returns to local accounts.
+
+Client command references: [Claude Code plugins](https://code.claude.com/docs/en/discover-plugins),
+[Codex MCP](https://developers.openai.com/codex/mcp/),
+[Gemini CLI extensions](https://geminicli.com/docs/extensions/),
+[Antigravity plugins](https://antigravity.google/docs/plugins),
+[Cursor install links](https://cursor.com/docs/context/mcp/install-links), and
+[VS Code installation URLs](https://code.visualstudio.com/api/extension-guides/ai/mcp).

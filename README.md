@@ -19,6 +19,9 @@ respective owners.
 
 ## Start locally
 
+[![Install in Cursor](https://img.shields.io/badge/Cursor-Install-222222?style=flat-square)](https://cursor.com/en/install-mcp?name=fetchira&config=eyJjb21tYW5kIjoibnB4IiwiYXJncyI6WyIteSIsImZldGNoaXJhQGxhdGVzdCIsInNlcnZlIl0sImVudiI6eyJGRVRDSElSQV9ESVNBQkxFIjoiY2hhdGdwdF93ZWIsZ2VtaW5pX3dlYixncm9rX3dlYixjcmVhdGVfaW1hZ2UifX0%3D)
+[![Install in VS Code](https://img.shields.io/badge/VS_Code-Install-007ACC?style=flat-square)](https://vscode.dev/redirect/mcp/install?name=fetchira&config=%7B%22command%22%3A%22npx%22%2C%22args%22%3A%5B%22-y%22%2C%22fetchira%40latest%22%2C%22serve%22%5D%2C%22env%22%3A%7B%22FETCHIRA_DISABLE%22%3A%22chatgpt_web%2Cgemini_web%2Cgrok_web%2Ccreate_image%22%7D%7D)
+
 Install and open the dashboard with one command (macOS or Linux, needs Node.js):
 
 ```sh
@@ -60,8 +63,8 @@ the matching skill in your selected agents. Restart the agent after installation
 
 ## If you're an AI agent
 
-Follow the [agent setup guide](docs/AGENT_SETUP.md) to install the binary, configure providers,
-and connect the user's clients without terminal prompts:
+Start with [llms-install.md](llms-install.md) for client-specific installation, or use the
+[agent setup guide](docs/AGENT_SETUP.md) for native setup and provider configuration:
 
 ```sh
 fetchira providers
