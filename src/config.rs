@@ -12,7 +12,7 @@ use crate::providers::{Capability, ProviderKind};
 pub struct Config {
     #[serde(default = "default_db")]
     pub db_path: String,
-    #[serde(default, skip_serializing_if = "DebugLog::is_default")]
+    #[serde(default)]
     pub debug_log: DebugLog,
     #[serde(default, skip_serializing_if = "ProxyPool::is_empty")]
     pub proxy_pool: ProxyPool,
@@ -123,12 +123,6 @@ impl Default for DebugLog {
             enabled: true,
             retention_hours: default_retention(),
         }
-    }
-}
-
-impl DebugLog {
-    fn is_default(&self) -> bool {
-        *self == Self::default()
     }
 }
 
@@ -342,14 +336,33 @@ pub fn load_hosted(path: &Path) -> Result<Config> {
     }
     let exists = path.exists();
     let mut cfg = if exists {
-        load(&path.to_string_lossy())?
+        let txt = std::fs::read_to_string(path)
+            .map_err(|e| Error::Config(format!("read {}: {e}", path.display())))?;
+        parse_hosted(&txt)?
     } else {
-        Config::default()
+        parse_hosted("")?
     };
     if !exists || protect_hosted_secrets(&mut cfg)? {
         save(&cfg, path)?;
     }
     Ok(cfg)
+}
+
+fn parse_hosted(txt: &str) -> Result<Config> {
+    let mut cfg: toml::Value =
+        toml::from_str(txt).map_err(|e| Error::Config(format!("parse hosted config: {e}")))?;
+    let debug = cfg
+        .as_table_mut()
+        .ok_or_else(|| Error::Config("hosted config must be a table".into()))?
+        .entry("debug_log")
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    if let Some(debug) = debug.as_table_mut() {
+        debug
+            .entry("enabled")
+            .or_insert(toml::Value::Boolean(false));
+    }
+    cfg.try_into()
+        .map_err(|e| Error::Config(format!("parse hosted config: {e}")))
 }
 
 /// Resolve a possibly-relative `db_path` against the fetchira home dir.
@@ -662,6 +675,22 @@ mod tests {
         assert!(!env.reload((vars(&[("SAME", "half")]), false)));
         assert_eq!(env.get("SAME", process).as_deref(), Some("new"));
         assert_eq!(env.get("ADDED", process).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn hosted_capture_requires_explicit_opt_in() {
+        for txt in [
+            "",
+            "[debug_log]\nretention_hours = 12",
+            "[debug_log]\nenabled = false",
+        ] {
+            assert!(!parse_hosted(txt).unwrap().debug_log.enabled);
+        }
+        let cfg = parse_hosted("[debug_log]\nenabled = true").unwrap();
+        assert!(cfg.debug_log.enabled);
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(parse_hosted(&saved).unwrap().debug_log.enabled);
+        assert!(toml::from_str::<Config>("").unwrap().debug_log.enabled);
     }
 
     #[test]

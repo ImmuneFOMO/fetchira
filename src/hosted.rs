@@ -42,6 +42,7 @@ struct HostedState {
     key_active: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
     mcp_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
     updates: crate::hosted_update::UpdateState,
+    last_warm: Arc<tokio::sync::Mutex<Option<Instant>>>,
     home: PathBuf,
     db_path: String,
 }
@@ -114,6 +115,7 @@ async fn run_inner(
         key_active: Default::default(),
         mcp_sessions: Default::default(),
         updates,
+        last_warm: Default::default(),
         home: home.to_path_buf(),
         db_path,
     };
@@ -126,21 +128,6 @@ async fn run_inner(
         });
     }
 
-    // Keep provider limits and balances warm so the hosted dashboard's cached snapshot
-    // resolves its loading state without blocking every poll on provider network calls.
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                let router = state.router.read().await.clone();
-                background_work(&state, async move {
-                    router.warm().await;
-                })
-                .await;
-                tokio::time::sleep(Duration::from_secs(15)).await;
-            }
-        });
-    }
     let cancellation = CancellationToken::new();
     let mut http_config = StreamableHttpServerConfig::default();
     http_config.cancellation_token = cancellation.clone();
@@ -257,10 +244,23 @@ async fn rebuild_router(st: &HostedState) {
     }
 }
 
+async fn warm_dashboard(st: &HostedState) {
+    if let Ok(mut last) = st.last_warm.clone().try_lock_owned() {
+        if last.is_none_or(|last| last.elapsed() >= Duration::from_secs(15)) {
+            let router = current_router(st).await;
+            spawn_background(st, async move {
+                router.warm().await;
+                *last = Some(Instant::now());
+            });
+        }
+    }
+}
+
 async fn admin_state(State(st): State<HostedState>, headers: axum::http::HeaderMap) -> Response {
     if !require_admin(&st, &headers).await {
         return (StatusCode::UNAUTHORIZED, "admin login required").into_response();
     }
+    warm_dashboard(&st).await;
     let router = current_router(&st).await;
     let views = match router.usage_snapshot_cached().await {
         Ok(v) => v,
@@ -1667,6 +1667,13 @@ async fn admin_start_update(
         )
             .into_response();
     }
+    if st.updates.get().await.status == "disabled" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": "Self-update disabled; replace the container image to update"})),
+        )
+            .into_response();
+    }
     if req
         .mode
         .as_deref()
@@ -2182,9 +2189,32 @@ mod tests {
             key_active: Default::default(),
             mcp_sessions: Default::default(),
             updates: Default::default(),
+            last_warm: Default::default(),
             home: std::env::temp_dir(),
             db_path: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn dashboard_warming_is_throttled_and_stops_without_polls() {
+        let st = test_state(fresh_store("dashboard_warm").await);
+        assert!(st.last_warm.lock().await.is_none());
+        warm_dashboard(&st).await;
+        let first = tokio::time::timeout(Duration::from_secs(5), st.last_warm.lock())
+            .await
+            .unwrap()
+            .unwrap();
+        warm_dashboard(&st).await;
+        assert_eq!(*st.last_warm.lock().await, Some(first));
+        *st.last_warm.lock().await = Some(Instant::now() - Duration::from_secs(16));
+        warm_dashboard(&st).await;
+        let next = tokio::time::timeout(Duration::from_secs(5), st.last_warm.lock())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next > first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(*st.last_warm.lock().await, Some(next));
     }
 
     fn test_app_with_state(store: Store) -> axum::Router {
@@ -2732,6 +2762,7 @@ mod tests {
             key_active: Default::default(),
             mcp_sessions: Default::default(),
             updates: Default::default(),
+            last_warm: Default::default(),
             home: home.clone(),
             db_path: String::new(),
         };

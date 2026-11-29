@@ -26,6 +26,18 @@ pub struct UpdateInfo {
 }
 impl UpdateState {
     pub fn load(home: &Path) -> anyhow::Result<Self> {
+        if std::env::var("FETCHIRA_SELF_UPDATE").as_deref() == Ok("0") {
+            return Ok(Self {
+                info: Arc::new(RwLock::new(UpdateInfo {
+                    status: "disabled".into(),
+                    message: Some(
+                        "Self-update disabled; replace the container image to update".into(),
+                    ),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+        }
         let path = home.join("hosted-update.json");
         let info = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -70,7 +82,8 @@ impl UpdateState {
         let mut info = self.info.write().await;
         if matches!(
             info.status.as_str(),
-            "queued"
+            "disabled"
+                | "queued"
                 | "draining"
                 | "forcing"
                 | "backing_up"
@@ -419,6 +432,21 @@ mod tests {
         backup_pool.close().await;
         pool.close().await;
         std::fs::remove_dir_all(home).expect("remove test home");
+    }
+
+    #[tokio::test]
+    async fn disabled_updates_stay_available_without_starting_jobs() {
+        let state = UpdateState {
+            info: Arc::new(RwLock::new(UpdateInfo {
+                status: "disabled".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        state.startup_complete().await.unwrap();
+        assert!(!state.rejecting_requests().await);
+        assert!(!state.start("force").await.unwrap());
+        assert_eq!(state.get().await.status, "disabled");
     }
 
     #[tokio::test]

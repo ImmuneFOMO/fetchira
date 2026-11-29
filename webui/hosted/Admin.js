@@ -122,7 +122,7 @@ function HostedField({
 function HostedAdminFull({
   tab
 }) {
-  var _data$update, _data$update2;
+  var _data$update, _data$update2, _data$update3, _data$update4;
   const [data, setData] = React.useState({
     keys: [],
     providers: [],
@@ -462,7 +462,7 @@ function HostedAdminFull({
     }
   }, /*#__PURE__*/React.createElement(HostedButton, {
     variant: "primary",
-    disabled: busy,
+    disabled: busy || ((_data$update3 = data.update) === null || _data$update3 === void 0 ? void 0 : _data$update3.status) === 'disabled',
     onClick: async () => {
       setBusy(true);
       try {
@@ -481,7 +481,7 @@ function HostedAdminFull({
     }
   }, "Update after active requests"), /*#__PURE__*/React.createElement(HostedButton, {
     variant: "secondary",
-    disabled: busy,
+    disabled: busy || ((_data$update4 = data.update) === null || _data$update4 === void 0 ? void 0 : _data$update4.status) === 'disabled',
     onClick: async () => {
       if (!window.confirm('Force update now? Active MCP requests may be interrupted.')) return;
       setBusy(true);

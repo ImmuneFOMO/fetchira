@@ -160,6 +160,21 @@ Neither interface uploads laptop file paths, so attachments and file Q&A require
 Hosted images and PDFs are returned inline over HTTP and saved on the laptop by the CLI or
 stdio bridge; an image `path` refers to the laptop, never the server.
 
+## Browser-free API image
+
+`Dockerfile.api` builds `ghcr.io/immunefomo/fetchira-api` for API-key providers without Chrome or Xvfb. It defaults to stdio MCP (`serve`); pass `server` for HTTP. Both run as uid 10001 with `FETCHIRA_HOME=/data`. Use a writable named data volume with a read-only root filesystem:
+
+```sh
+docker build -f Dockerfile.api -t fetchira-api .
+docker run --rm -i --read-only -v fetchira-api-data:/data fetchira-api
+docker run --rm --read-only -v fetchira-api-hosted:/data \
+  -e FETCHIRA_MASTER_KEY -p 127.0.0.1:7879:7879 fetchira-api server
+```
+
+Supply `FETCHIRA_MASTER_KEY` from the same persistent secret on each HTTP start, then complete private first-visit setup as above. Browser-backed providers require the full hosted image. In the API image `FETCHIRA_SELF_UPDATE=0` makes `/admin/update` report `disabled` and disables the UI update buttons. Update by replacing the image; the executable stays on the read-only root filesystem.
+
+Hosted `server` mode disables request/response payload capture by default. To opt in, explicitly set `[debug_log]` with `enabled = true` in `/data/fetchira.toml`; local CLI and stdio defaults are unchanged. Request usage and audit metadata are still recorded. Provider limits refresh at most once every 15 seconds while the authenticated dashboard polls `/admin/state`; closing the dashboard stops periodic provider calls.
+
 ## Bare-metal systemd
 
 Install the release binary into the service-owned state directory, create a locked service account and environment file, then install the included unit. Keep the master key in a persistent file; leave `FETCHIRA_ADMIN_PASSWORD` unset for first-visit setup at `/admin`.
