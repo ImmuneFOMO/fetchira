@@ -3,6 +3,13 @@ use crate::providers::ProviderKind;
 use axum::http::HeaderMap;
 
 const COOKIE: &str = "__Host-fetchira_settings";
+fn cookie_name(st: &HostedState) -> String {
+    st.worker
+        .as_ref()
+        .map(|w| crate::gateway::proxy::settings_cookie(&w.tenant))
+        .unwrap_or_else(|| COOKIE.into())
+}
+
 const TTL: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
@@ -69,8 +76,13 @@ impl Context {
             },
         );
         Ok(format!(
-            "{}/settings#{token}",
-            origin.origin().ascii_serialization()
+            "{}{}/settings#{token}",
+            origin.origin().ascii_serialization(),
+            self.state
+                .worker
+                .as_ref()
+                .map(|w| format!("/t/{}", w.tenant))
+                .unwrap_or_default()
         ))
     }
 }
@@ -113,7 +125,12 @@ async fn page(State(st): State<HostedState>) -> Response {
         .filter(|p| p.takes_key())
         .map(|p| format!("<option value=\"{0}\">{0}</option>", p.as_str()))
         .collect::<String>();
-    axum::response::Html(format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Provider settings</title><script src=\"/settings/script.js\" defer></script><body><h1>Provider settings</h1><p id=\"status\">Click to open your settings link.</p><button id=\"open\" type=\"button\">Open settings</button><form id=\"credentials\" hidden><label>Provider <select id=\"provider\">{options}</select></label><p><label>Account label (optional; use an existing label to replace its key) <input id=\"label\"></label></p><p><label>API key <input id=\"key\" type=\"password\" required autocomplete=\"off\"></label></p><button>Save credentials</button></form></body></html>")).into_response()
+    let prefix = st
+        .worker
+        .as_ref()
+        .map(|w| format!("/t/{}", w.tenant))
+        .unwrap_or_default();
+    axum::response::Html(format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Provider settings</title><script src=\"{prefix}/settings/script.js\" defer></script><body><h1>Provider settings</h1><p id=\"status\">Click to open your settings link.</p><button id=\"open\" type=\"button\">Open settings</button><form id=\"credentials\" hidden><label>Provider <select id=\"provider\">{options}</select></label><p><label>Account label (optional; use an existing label to replace its key) <input id=\"label\"></label></p><p><label>API key <input id=\"key\" type=\"password\" required autocomplete=\"off\"></label></p><button>Save credentials</button></form></body></html>")).into_response()
 }
 
 async fn script(State(st): State<HostedState>) -> Response {
@@ -145,7 +162,7 @@ fn browser_origin(st: &HostedState, headers: &HeaderMap) -> Result<(), &'static 
 
 fn browser_session(st: &HostedState, headers: &HeaderMap) -> Result<String, &'static str> {
     browser_origin(st, headers)?;
-    cookie_value(headers, COOKIE)
+    crate::gateway::cookie(headers, &cookie_name(st))
         .map(|token| auth::hash_key(&token))
         .ok_or("Settings session required.")
 }
@@ -200,9 +217,12 @@ async fn exchange(
     let mut response = Json(json!({"provider":provider,"csrf":csrf})).into_response();
     response.headers_mut().insert(
         "set-cookie",
-        format!("{COOKIE}={cookie}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=300")
-            .parse()
-            .unwrap(),
+        format!(
+            "{}={cookie}; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=300",
+            cookie_name(&st)
+        )
+        .parse()
+        .unwrap(),
     );
     response
 }

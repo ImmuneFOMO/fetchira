@@ -1,4 +1,5 @@
 pub mod identity;
+pub(crate) mod proxy;
 pub(crate) mod team;
 
 use std::sync::Arc;
@@ -55,6 +56,10 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(
         .route("/identity/recovery/codes", post(recovery_codes))
         .route("/identity/recovery/use", post(recover))
         .route("/identity/logout", post(logout))
+        .route(
+            "/identity/factors/remove-others",
+            post(remove_other_factors),
+        )
         .layer(DefaultBodyLimit::max(64 * 1024))
         .layer(middleware::from_fn_with_state(identity.clone(), protect))
         .with_state(identity)
@@ -90,7 +95,8 @@ async fn protect(
     response
 }
 
-async fn page(headers: HeaderMap) -> Response {
+async fn page(State(st): State<Arc<Identity>>, headers: HeaderMap) -> Response {
+    let notice = st.recovery_notice(&session(&headers).unwrap_or_default()).await.ok().flatten().map(|date| format!("A passkey was added through recovery on {date} UTC. If this was not you, verify an existing passkey and select Remove other passkeys and sign out other sessions.")).unwrap_or_default();
     let csrf = cookie(&headers, "__Host-fetchira_csrf")
         .filter(|token| {
             token.len() == 43
@@ -102,6 +108,7 @@ async fn page(headers: HeaderMap) -> Response {
     let mut response = Html(
         include_str!("identity.html")
             .replace("CSRF_TOKEN", &csrf)
+            .replace("RECOVERY_NOTICE", &notice)
             .replace("nonce-fetchira", &csrf),
     )
     .into_response();
@@ -252,6 +259,14 @@ struct Recovery {
 }
 async fn recover(State(st): State<Arc<Identity>>, Json(input): Json<Recovery>) -> Response {
     signed_in(st.recover(&input.code).await, 300)
+}
+
+async fn remove_other_factors(State(st): State<Arc<Identity>>, headers: HeaderMap) -> Response {
+    reply(
+        st.remove_other_factors(&session(&headers).unwrap_or_default())
+            .await
+            .map(|()| json!({"ok":true})),
+    )
 }
 
 async fn logout(State(st): State<Arc<Identity>>, headers: HeaderMap) -> Response {

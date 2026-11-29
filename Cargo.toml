@@ -20,6 +20,8 @@ tokio-util = "0.7"
 reqwest = { version = "0.13", features = ["json", "query"] }
 # Rebuild a `reqwest::Response` from parts after the raw-HTTP tracer reads its body (src/httptrace.rs).
 http = "1"
+hyper = { version = "1", features = ["client", "server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 # Browser TLS/JA3 + HTTP2 fingerprint impersonation for the cookie-auth web providers.
 wreq = { version = "5", features = ["cookies", "gzip", "brotli", "zstd", "deflate"] }
 wreq-util = "2"

@@ -1,0 +1,717 @@
+use super::*;
+use crate::gateway::proxy::{self, Context};
+
+pub(super) async fn gateway(st: &HostedState, mut req: Request<axum::body::Body>) -> Response {
+    let identity = st.identity.as_ref().unwrap();
+    let path = req.uri().path().to_string();
+    let settings = proxy::settings_path(&path);
+    let resource = crate::mcp::Profile::from_path(&path);
+    if resource.is_none() && settings.is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if req.headers().contains_key("authorization") && req.headers().contains_key("cookie") {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let headers = req.headers().clone();
+    let cancellation = CancellationToken::new();
+    let guard = cancellation.clone().drop_guard();
+    let (member, scopes, credential, limits, lease, expires) = if let Some(profile) = resource {
+        let key = match oauth::resolve_caller_for_resource(
+            st,
+            &headers,
+            auth::Scope::Mcp,
+            profile.path(),
+        )
+        .await
+        {
+            Ok(key) => key,
+            Err(response) => return *response,
+        };
+        let Ok(member) = identity.grant(&key.id, None, false).await else {
+            return StatusCode::UNAUTHORIZED.into_response();
+        };
+        let Ok(lease) = identity.admit(&key.id, cancellation.clone()).await else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        (
+            member,
+            key.scopes,
+            key.id,
+            [
+                key.rpm,
+                key.daily_limit,
+                key.monthly_limit,
+                key.concurrency_limit,
+            ],
+            Some(lease),
+            key.expires_at
+                .as_deref()
+                .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok())
+                .map(|expiry| expiry.timestamp()),
+        )
+    } else {
+        let session = crate::gateway::session(&headers).unwrap_or_default();
+        let fresh = settings.unwrap().1 == "settings/key";
+        let Ok(member) = identity.owner(&session, fresh).await else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        (
+            member,
+            vec!["accounts:manage".into()],
+            String::new(),
+            [0, 0, 0, 1],
+            None,
+            None,
+        )
+    };
+    if let Some((tenant, tail)) = settings {
+        if tenant != member.tenant {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        let query = req
+            .uri()
+            .query()
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default();
+        *req.uri_mut() = format!("/{tail}{query}").parse().unwrap();
+    }
+    let context = Context {
+        tenant: member.tenant,
+        subject: member.subject,
+        role: member.role,
+        scopes,
+        generation: member.generation,
+        request_id: format!("{:032x}", rand::random::<u128>()),
+        expires: (Utc::now().timestamp() + 3600).min(expires.unwrap_or(i64::MAX)),
+        credential,
+        rpm: limits[0],
+        daily_limit: limits[1],
+        monthly_limit: limits[2],
+        concurrency_limit: limits[3],
+    };
+    if !proxy::valid_tenant(&context.tenant)
+        || !proxy::allowed(req.method(), req.uri().path(), &context)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let watcher = CancellationToken::new();
+    let lifetime = watcher.clone();
+    let watch_state = st.clone();
+    let token = cancellation.clone();
+    let check = context.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! { _ = lifetime.cancelled() => break, _ = token.cancelled() => break, _ = tokio::time::sleep(Duration::from_secs(1)) => () }
+            let valid = if let Some(profile) = resource {
+                oauth::resolve_caller_for_resource(
+                    &watch_state,
+                    &headers,
+                    auth::Scope::Mcp,
+                    profile.path(),
+                )
+                .await
+                .is_ok()
+            } else {
+                watch_state
+                    .identity
+                    .as_ref()
+                    .unwrap()
+                    .owner(
+                        &crate::gateway::session(&headers).unwrap_or_default(),
+                        false,
+                    )
+                    .await
+                    .is_ok_and(|m| m.tenant == check.tenant && m.generation == check.generation)
+            };
+            if !valid {
+                token.cancel();
+                break;
+            }
+        }
+    });
+    proxy::send(
+        st.socket_root.as_ref().unwrap(),
+        req,
+        &context,
+        guard.disarm(),
+        lease,
+        watcher,
+    )
+    .await
+}
+
+pub(super) fn identity_routes(enabled: bool) -> AxumRouter<HostedState> {
+    if !enabled {
+        return AxumRouter::new();
+    }
+    AxumRouter::new()
+        .route("/identity/keys", get(admin_keys).post(admin_create_key))
+        .route(
+            "/identity/keys/{id}/revoke",
+            axum::routing::post(admin_revoke_key),
+        )
+}
+
+pub(super) fn public(path: &str) -> bool {
+    (path.starts_with("/identity/keys/")
+        && path
+            .strip_prefix("/identity/keys/")
+            .is_some_and(|p| p.ends_with("/revoke") && p.split('/').count() == 2))
+        || matches!(
+            path,
+            "/identity/keys"
+                | "/healthz"
+                | "/readyz"
+                | "/claim"
+                | "/invite"
+                | "/identity/login"
+                | "/identity/factors"
+                | "/identity/factors/remove-others"
+                | "/identity/team"
+                | "/identity/members"
+                | "/identity/team/action"
+                | "/identity/register/start"
+                | "/identity/register/finish"
+                | "/identity/login/start"
+                | "/identity/login/finish"
+                | "/identity/recovery/codes"
+                | "/identity/recovery/use"
+                | "/identity/logout"
+                | "/oauth/authorize"
+                | "/oauth/token"
+                | "/oauth/register"
+                | "/oauth/revoke"
+        )
+        || matches!(
+            path,
+            "/.well-known/oauth-authorization-server"
+                | "/.well-known/oauth-protected-resource"
+                | "/.well-known/oauth-protected-resource/mcp"
+                | "/.well-known/oauth-protected-resource/mcp/directory/anthropic"
+                | "/.well-known/oauth-protected-resource/mcp/directory/openai"
+        )
+}
+
+pub(super) fn worker(
+    req: &mut Request<axum::body::Body>,
+    worker: &proxy::Worker,
+) -> Result<(), StatusCode> {
+    if matches!(req.uri().path(), "/healthz" | "/readyz") && req.method() == http::Method::GET {
+        return Ok(());
+    }
+    let Some(context) = proxy::decode(req.headers(), &worker.tenant) else {
+        return Err(StatusCode::UNAUTHORIZED);
+    };
+    if !proxy::allowed(req.method(), req.uri().path(), &context) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if req.headers().contains_key("authorization") {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    req.extensions_mut()
+        .insert(WorkerRequestId(context.request_id.clone()));
+    req.extensions_mut().insert(context);
+    Ok(())
+}
+
+pub(super) fn key(context: &Context) -> crate::usage::ApiKeyRow {
+    crate::usage::ApiKeyRow {
+        id: context.credential.clone(),
+        name: String::new(),
+        secret_hash: String::new(),
+        scopes: context.scopes.clone(),
+        revoked: false,
+        expires_at: None,
+        rpm: context.rpm,
+        daily_limit: context.daily_limit,
+        monthly_limit: context.monthly_limit,
+        concurrency_limit: context.concurrency_limit.max(1),
+        last_used_at: None,
+        created_at: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use tower::ServiceExt;
+    use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
+
+    #[test]
+    fn gateway_pages_are_not_proxied() {
+        for part in include_str!("../gateway/mod.rs").split(".route(").skip(1) {
+            let path = part.trim_start().split('"').nth(1).unwrap();
+            assert!(public(path), "{path}");
+        }
+    }
+
+    async fn enroll(identity: &crate::gateway::identity::Identity, link: &str) -> (String, String) {
+        let voucher = link.split_once('#').unwrap().1;
+        let (id, options) = identity
+            .register_start("browser", Some(voucher), None)
+            .await
+            .unwrap();
+        let credential = SoftPasskey::new(true)
+            .do_registration("https://gateway.example".parse().unwrap(), options)
+            .unwrap();
+        identity
+            .register_finish("browser", &id, Some(voucher), &credential)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn gateway_denies_local_admin_and_revokes_proxied_stream() {
+        revoke_proxied_stream(false).await;
+    }
+
+    #[tokio::test]
+    async fn factor_removal_revokes_proxied_stream() {
+        revoke_proxied_stream(true).await;
+    }
+
+    async fn revoke_proxied_stream(factors: bool) {
+        let mut st =
+            crate::hosted::tests::test_state(crate::hosted::tests::fresh_store("proxy").await);
+        let public = "https://gateway.example".parse().unwrap();
+        let identity = crate::gateway::identity::Identity::open(Path::new(":memory:"), &public)
+            .await
+            .unwrap();
+        let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        identity.set_entitlement("tenant", "team").await.unwrap();
+        let (subject, member_session) =
+            enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
+        identity.approve(&owner, &subject).await.unwrap();
+        let key = auth::generate_key("member", [auth::Scope::Mcp]).unwrap();
+        st.store.save_api_key(&key, "member").await.unwrap();
+        identity
+            .bind_grant(
+                &key.id,
+                &subject,
+                "https://gateway.example/mcp",
+                &key.scopes,
+            )
+            .await
+            .unwrap();
+        st.identity = Some(identity.clone());
+        st.public_url = Some(public);
+        let root = PathBuf::from("/tmp").join(format!("fp-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(root.join("tenant")).unwrap();
+        st.socket_root = Some(root.clone());
+        let cancellation = CancellationToken::new();
+        let service = AxumRouter::new().route(
+            "/mcp",
+            get(|| async {
+                Body::from_stream(futures_util::stream::repeat(Ok::<
+                    _,
+                    std::convert::Infallible,
+                >(
+                    axum::body::Bytes::from(vec![0; 65536]),
+                )))
+            }),
+        );
+        let worker = crate::gateway::proxy::Worker {
+            tenant: "tenant".into(),
+            socket: root.join("tenant/worker.sock"),
+            gateway_uid: unsafe { libc::geteuid() },
+        };
+        let server = tokio::spawn(crate::gateway::proxy::serve(
+            worker,
+            service,
+            cancellation.clone(),
+        ));
+        while !root.join("tenant/worker.sock").exists() {
+            tokio::task::yield_now().await;
+        }
+        let app = AxumRouter::new()
+            .fallback(|| async { StatusCode::IM_A_TEAPOT })
+            .layer(middleware::from_fn_with_state(st.clone(), authenticate))
+            .with_state(st);
+        for credential in [
+            format!("Bearer {}", key.plaintext),
+            format!("__Host-fetchira_session={owner}"),
+        ] {
+            for path in [
+                "/admin/usage",
+                "/admin/debug/1",
+                "/admin/providers",
+                "/admin/providers/key",
+                "/admin/account/remove",
+                "/admin/keys",
+                "/settings",
+            ] {
+                let header = if credential.starts_with("Bearer") {
+                    "authorization"
+                } else {
+                    "cookie"
+                };
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header(header, &credential)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            }
+        }
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/mcp")
+                    .header("authorization", format!("Bearer {}", key.plaintext))
+                    .header(crate::gateway::proxy::HEADER, "forged")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            if factors {
+                identity.remove_other_factors(&member_session).await
+            } else {
+                identity.remove_member(&owner, &subject).await
+            }
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(identity.active.is_empty());
+        assert!(to_bytes(response.into_body(), 100)
+            .await
+            .unwrap()
+            .is_empty());
+        cancellation.cancel();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[tokio::test]
+    async fn worker_settings_stop_at_context_expiry() {
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("settings_expiry").await,
+        );
+        st.worker = Some(proxy::Worker {
+            tenant: "tenant".into(),
+            socket: PathBuf::from("/unused"),
+            gateway_uid: 0,
+        });
+        let app = AxumRouter::new()
+            .route(
+                "/settings",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    StatusCode::OK
+                }),
+            )
+            .layer(middleware::from_fn_with_state(st.clone(), authenticate))
+            .with_state(st);
+        let context = Context {
+            tenant: "tenant".into(),
+            subject: "owner".into(),
+            role: "owner".into(),
+            scopes: vec!["accounts:manage".into()],
+            generation: 0,
+            request_id: "a".repeat(32),
+            expires: Utc::now().timestamp() + 1,
+            credential: String::new(),
+            rpm: 0,
+            daily_limit: 0,
+            monthly_limit: 0,
+            concurrency_limit: 1,
+        };
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&context).unwrap());
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            app.oneshot(
+                Request::builder()
+                    .uri("/settings")
+                    .header(proxy::HEADER, raw)
+                    .body(Body::empty())
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn invalid_gateway_tenant_does_not_start_watcher() {
+        let public = "https://gateway.example".parse().unwrap();
+        let db = PathBuf::from(format!("/tmp/fi-{}.db", rand::random::<u64>()));
+        let identity = crate::gateway::identity::Identity::open(&db, &public)
+            .await
+            .unwrap();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let (subject, _) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        sqlx::query("DROP TRIGGER immutable_binding")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subject SET tenant='../tenant' WHERE id=?")
+            .bind(&subject)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("invalid_tenant").await,
+        );
+        let key = auth::generate_key("key", [auth::Scope::Mcp]).unwrap();
+        st.store.save_api_key(&key, "key").await.unwrap();
+        identity
+            .bind_grant(
+                &key.id,
+                &subject,
+                "https://gateway.example/mcp",
+                &key.scopes,
+            )
+            .await
+            .unwrap();
+        st.identity = Some(identity.clone());
+        st.public_url = Some(public);
+        st.socket_root = Some(PathBuf::from("/nonexistent"));
+        let references = Arc::strong_count(&identity);
+        let response = gateway(
+            &st,
+            Request::builder()
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {}", key.plaintext))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(Arc::strong_count(&identity), references);
+        assert!(identity.active.is_empty());
+        pool.close().await;
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[tokio::test]
+    async fn detached_worker_research_stops_before_removal_returns() {
+        detached_worker_research("remove").await;
+    }
+
+    #[tokio::test]
+    async fn detached_worker_research_is_revoked_after_gateway_restart() {
+        detached_worker_research("restart").await;
+    }
+
+    #[tokio::test]
+    async fn detached_worker_research_stops_at_context_deadline() {
+        detached_worker_research("expiry").await;
+    }
+
+    async fn detached_worker_research(mode: &str) {
+        let public = "https://gateway.example".parse().unwrap();
+        let db = PathBuf::from(format!("/tmp/fi-{}", rand::random::<u64>()));
+        let identity = crate::gateway::identity::Identity::open(&db, &public)
+            .await
+            .unwrap();
+        let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        identity.set_entitlement("tenant", "team").await.unwrap();
+        let (subject, _) =
+            enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
+        identity.approve(&owner, &subject).await.unwrap();
+        identity
+            .bind_grant(
+                "key",
+                &subject,
+                "https://gateway.example/mcp",
+                &["mcp".into()],
+            )
+            .await
+            .unwrap();
+        let root = PathBuf::from(format!("/tmp/fr-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(root.join("tenant")).unwrap();
+        *identity.socket_root.write().unwrap() = Some(root.clone());
+        let worker = proxy::Worker {
+            tenant: "tenant".into(),
+            socket: root.join("tenant/worker.sock"),
+            gateway_uid: unsafe { libc::geteuid() },
+        };
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("worker_research").await,
+        );
+        st.worker = Some(worker.clone());
+        let app = AxumRouter::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|req: Request<Body>| async move {
+                    let context = req.extensions().get::<research::Context>().unwrap().clone();
+                    axum::Json(
+                        context
+                            .start(crate::mcp::Profile::Full, "exa", std::future::pending())
+                            .await
+                            .unwrap(),
+                    )
+                }),
+            )
+            .layer(middleware::from_fn_with_state(st.clone(), authenticate))
+            .with_state(st.clone());
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(proxy::serve(worker.clone(), app, shutdown.clone()));
+        while !worker.socket.exists() {
+            tokio::task::yield_now().await;
+        }
+        let mut context = Context {
+            tenant: "tenant".into(),
+            subject: subject.clone(),
+            role: "member".into(),
+            scopes: vec!["mcp".into()],
+            generation: 0,
+            request_id: "a".repeat(32),
+            expires: Utc::now().timestamp() + if mode == "expiry" { 3 } else { 60 },
+            credential: "key".into(),
+            rpm: 0,
+            daily_limit: 0,
+            monthly_limit: 0,
+            concurrency_limit: 2,
+        };
+        let token = CancellationToken::new();
+        let lease = identity.admit("key", token.clone()).await.unwrap();
+        let response = proxy::send(
+            &root,
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .body(Body::empty())
+                .unwrap(),
+            &context,
+            token,
+            Some(lease),
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let reply: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap()).unwrap();
+        let session = reply["_meta"]["fetchira/research_session"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("research:")
+            .unwrap();
+        assert_eq!(
+            st.store
+                .research_job(session, "key", "/mcp")
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "running"
+        );
+        assert!(identity.active.is_empty());
+        assert!(!st.subjects.is_empty());
+        if mode == "expiry" {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let (status, _, error) = st
+                        .store
+                        .research_job(session, "key", "/mcp")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if status != "running" {
+                        assert_eq!(
+                            error.as_deref(),
+                            Some("Research cancelled because request context expired.")
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(st.subjects.is_empty());
+            shutdown.cancel();
+            server.await.unwrap().unwrap();
+            drop(identity);
+            std::fs::remove_file(db).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
+        for role in ["owner", "member"] {
+            context.role = role.into();
+            context.scopes = vec!["mcp".into(), "accounts:manage".into()];
+            let response = proxy::send(
+                &root,
+                Request::builder()
+                    .method("POST")
+                    .uri(proxy::REVOKE_PATH)
+                    .body(Body::empty())
+                    .unwrap(),
+                &context,
+                CancellationToken::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+        let identity = if mode == "restart" {
+            *identity.socket_root.write().unwrap() = None;
+            identity.remove_member(&owner, &subject).await.unwrap();
+            assert!(!st.subjects.is_empty());
+            drop(identity);
+            let identity = crate::gateway::identity::Identity::open(&db, &public)
+                .await
+                .unwrap();
+            *identity.socket_root.write().unwrap() = Some(root.clone());
+            identity.cleanup().await.unwrap();
+            identity
+        } else {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                identity.remove_member(&owner, &subject),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            identity
+        };
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pending_worker_revocation")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(pending, 0);
+        pool.close().await;
+        let (status, _, error) = st
+            .store
+            .research_job(session, "key", "/mcp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, "cancelled");
+        assert_eq!(
+            error.as_deref(),
+            Some("Research cancelled because team membership was removed.")
+        );
+        assert!(st.subjects.is_empty());
+        identity.remove_member(&owner, &subject).await.unwrap();
+        assert!(st
+            .subjects
+            .register(&subject, CancellationToken::new())
+            .is_err());
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+        drop(identity);
+        std::fs::remove_file(db).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

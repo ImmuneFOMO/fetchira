@@ -18,6 +18,7 @@ const WAIT: Duration = Duration::from_millis(100);
 pub(crate) struct Context {
     pub(super) lease: Arc<HostedRequestLease>,
     pub(super) cancellation: CancellationToken,
+    pub(super) deadline: Option<tokio::time::Instant>,
 }
 
 fn store_error(_: crate::error::Error) -> ErrorData {
@@ -54,6 +55,7 @@ impl Context {
                 let outcome = tokio::select! {
                     biased;
                     _ = ctx.cancellation.cancelled() => Err(ErrorData::internal_error(if ctx.lease._subject.as_ref().is_some_and(crate::gateway::team::SubjectLease::removed) { "Research cancelled because team membership was removed." } else { "Research interrupted by server update; start a new deep_research call." }, None)),
+                    _ = super::context_expired(ctx.deadline) => Err(ErrorData::internal_error("Research cancelled because request context expired.", None)),
                     result = work => result,
                 };
                 let (result, error) = match outcome {

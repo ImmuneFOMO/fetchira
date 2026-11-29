@@ -1,5 +1,6 @@
 const token = location.hash.slice(1);
-history.replaceState(null, '', '/settings');
+const base = location.pathname.replace(/\/$/, '');
+history.replaceState(null, '', base);
 const status = document.getElementById('status');
 const form = document.getElementById('credentials');
 const provider = document.getElementById('provider');
@@ -18,7 +19,7 @@ async function post(path, data) {
 }
 open.addEventListener('click', () => {
   open.disabled = true;
-  post('/settings/exchange', { token }).then(data => {
+  post(`${base}/exchange`, { token }).then(data => {
     csrf = data.csrf;
     open.hidden = true;
     if (data.provider) {
@@ -33,7 +34,7 @@ form.addEventListener('submit', async event => {
   event.preventDefault();
   form.querySelector('button').disabled = true;
   try {
-    await post('/settings/key', { provider: provider.value, key: key.value, label: document.getElementById('label').value || null });
+    await post(`${base}/key`, { provider: provider.value, key: key.value, label: document.getElementById('label').value || null });
     status.textContent = 'Credentials saved. You can close this page.';
   } catch (error) {
     status.textContent = error.message;

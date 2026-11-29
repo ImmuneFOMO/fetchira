@@ -31,6 +31,7 @@ mod identity;
 mod oauth;
 pub(crate) mod research;
 pub(crate) mod settings;
+mod transport;
 
 pub const PROTOCOL_VERSION: &str = "1";
 
@@ -41,6 +42,9 @@ struct HostedAssets;
 
 #[derive(Clone)]
 struct HostedState {
+    socket_root: Option<PathBuf>,
+    worker: Option<crate::gateway::proxy::Worker>,
+    subjects: Arc<crate::gateway::team::SubjectRegistry>,
     identity: Option<Arc<crate::gateway::identity::Identity>>,
     oauth: Option<Arc<oauth::OAuthState>>,
     settings: Arc<tokio::sync::Mutex<settings::Records>>,
@@ -170,6 +174,7 @@ struct HostedResponse {
     stream: Option<axum::body::BodyDataStream>,
     cancellation: CancellationToken,
     cancel_stream: bool,
+    deadline: Option<tokio::time::Instant>,
     _lease: Option<Arc<HostedRequestLease>>,
 }
 
@@ -227,19 +232,40 @@ async fn run_inner(
     } else {
         None
     };
+    let worker = config::hosted_worker()
+        .then(crate::gateway::proxy::Worker::load)
+        .transpose()?;
+    let socket_root = if identity.is_some() {
+        let root = PathBuf::from(std::env::var("FETCHIRA_TENANT_SOCKET_ROOT")?);
+        anyhow::ensure!(root.is_absolute(), "tenant socket root must be absolute");
+        Some(root)
+    } else {
+        None
+    };
+    if let Some(identity) = &identity {
+        *identity.socket_root.write().unwrap() = socket_root.clone();
+    }
     let oauth = public_url
         .as_ref()
         .map(|url| Arc::new(oauth::OAuthState::new(url.origin().ascii_serialization())));
     crate::web::require_browser()?;
     let config_path = home.join("fetchira.toml");
-    let cfg = config::load_hosted(&config_path)?;
+    let cfg = if identity.is_some() {
+        config::Config::default()
+    } else {
+        config::load_hosted(&config_path)?
+    };
     let db_path = config::resolve_db(home, &cfg.db_path);
     crate::hosted_update::check_database(&db_path).await?;
     let store = Store::open(&db_path).await?;
     store.expire_worker_logs().await?;
     store.recover_research_jobs().await?;
-    let router = Arc::new(Router::build(cfg, store.clone()).await?);
-    let listener = tokio::net::TcpListener::bind(bind).await?;
+    let router = Arc::new(if identity.is_some() {
+        Router::from_parts(vec![], store.clone())
+    } else {
+        Router::build(cfg, store.clone()).await?
+    });
+
     updates.startup_complete().await?;
     let shared_router = Arc::new(tokio::sync::RwLock::new(router.clone()));
     let setup_token = if identity.is_none()
@@ -256,6 +282,9 @@ async fn run_inner(
         None
     };
     let state = HostedState {
+        socket_root,
+        worker: worker.clone(),
+        subjects: Default::default(),
         identity,
         settings: Default::default(),
         setup_token: Arc::new(tokio::sync::Mutex::new(setup_token)),
@@ -272,7 +301,7 @@ async fn run_inner(
         db_path,
     };
 
-    {
+    if state.identity.is_none() {
         let home = home.to_path_buf();
         let store = store.clone();
         spawn_background(&state, async move {
@@ -304,7 +333,10 @@ async fn run_inner(
     }
 
     let cancellation = CancellationToken::new();
-    let http_config = mcp_http_config(cancellation.clone(), state.public_url.as_ref());
+    let mut http_config = mcp_http_config(cancellation.clone(), state.public_url.as_ref());
+    if worker.is_some() {
+        http_config.allowed_hosts.clear();
+    }
     let mcp = StreamableHttpService::new(
         {
             let shared_router = shared_router.clone();
@@ -315,9 +347,10 @@ async fn run_inner(
     );
     let version = env!("CARGO_PKG_VERSION");
     let app = AxumRouter::new()
-        .merge(oauth::routes(state.oauth.is_some()))
+        .merge(oauth::routes(state.oauth.is_some() && worker.is_none()))
         .merge(crate::gateway::routes(state.identity.clone()))
         .merge(settings::routes())
+        .merge(transport::identity_routes(state.identity.is_some()))
         .route("/", get(|| async {
             axum::response::Redirect::temporary("/admin")
         }))
@@ -370,6 +403,10 @@ async fn run_inner(
         .fallback(hosted_static)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state);
+    if let Some(worker) = worker {
+        return crate::gateway::proxy::serve(worker, app, cancellation).await;
+    }
+    let listener = tokio::net::TcpListener::bind(bind).await?;
     eprintln!(
         "fetchira hosted server listening on http://{}",
         listener.local_addr()?
@@ -2219,7 +2256,13 @@ async fn authenticate(
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     let started = Instant::now();
-    let request_id = format!("{:032x}", rand::random::<u128>());
+    let request_id = state
+        .0
+        .worker
+        .as_ref()
+        .and_then(|worker| crate::gateway::proxy::decode(req.headers(), &worker.tenant))
+        .map(|context| context.request_id)
+        .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
     req.extensions_mut()
         .insert(WorkerRequestId(request_id.clone()));
     let action = match req.uri().path() {
@@ -2285,6 +2328,35 @@ async fn authenticate_inner(
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    if state.socket_root.is_some() {
+        if !transport::public(req.uri().path()) {
+            return transport::gateway(&state, req).await;
+        }
+        return next.run(req).await;
+    }
+    if let Some(worker) = &state.worker {
+        if let Err(response) = transport::worker(&mut req, worker) {
+            return response.into_response();
+        }
+    }
+    if state.worker.is_some() && req.uri().path() == crate::gateway::proxy::REVOKE_PATH {
+        let context = req
+            .extensions()
+            .get::<crate::gateway::proxy::Context>()
+            .unwrap();
+        state
+            .subjects
+            .cancel_before(&context.subject, context.generation);
+        return match tokio::time::timeout(
+            Duration::from_secs(9),
+            state.subjects.wait(&context.subject),
+        )
+        .await
+        {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        };
+    }
     let path = req.uri().path();
     if config::hosted_worker()
         && (matches!(path, "/admin/setup" | "/admin/update" | "/admin/debug")
@@ -2332,10 +2404,33 @@ async fn authenticate_inner(
             return maintenance_response();
         }
         let token = state.updates.token().await;
-        return tokio::select! {
+        let deadline = req
+            .extensions()
+            .get::<crate::gateway::proxy::Context>()
+            .map(|context| {
+                tokio::time::Instant::now()
+                    + Duration::from_secs((context.expires - Utc::now().timestamp()).max(0) as u64)
+            });
+        let response = tokio::select! {
+            biased;
+            _ = token.cancelled() => return maintenance_response(),
+            _ = context_expired(deadline) => return StatusCode::UNAUTHORIZED.into_response(),
             response = next.run(req) => response,
-            _ = token.cancelled() => maintenance_response(),
         };
+        if deadline.is_none() {
+            return response;
+        }
+        let (parts, body) = response.into_parts();
+        let stream =
+            futures_util::stream::unfold(body.into_data_stream(), move |mut stream| async move {
+                use futures_util::StreamExt;
+                tokio::select! {
+                    biased;
+                    _ = context_expired(deadline) => None,
+                    chunk = stream.next() => chunk.map(|chunk| (chunk, stream)),
+                }
+            });
+        return Response::from_parts(parts, axum::body::Body::from_stream(stream));
     }
     if !path.starts_with("/mcp") {
         return next.run(req).await;
@@ -2344,16 +2439,20 @@ async fn authenticate_inner(
         return maintenance_response();
     }
     let profile = *req.extensions().get::<crate::mcp::Profile>().unwrap();
-    let key = match oauth::resolve_caller_for_resource(
-        &state,
-        req.headers(),
-        auth::Scope::Mcp,
-        profile.path(),
-    )
-    .await
-    {
-        Ok(key) => key,
-        Err(response) => return *response,
+    let key = if let Some(context) = req.extensions().get::<crate::gateway::proxy::Context>() {
+        transport::key(context)
+    } else {
+        match oauth::resolve_caller_for_resource(
+            &state,
+            req.headers(),
+            auth::Scope::Mcp,
+            profile.path(),
+        )
+        .await
+        {
+            Ok(key) => key,
+            Err(response) => return *response,
+        }
     };
     let global_permit = match tokio::time::timeout(
         std::time::Duration::from_secs(1),
@@ -2381,6 +2480,13 @@ async fn authenticate_inner(
         "x-fetchira-request-id",
         axum::http::HeaderValue::from_str(&request_id).unwrap(),
     );
+    let deadline = req
+        .extensions()
+        .get::<crate::gateway::proxy::Context>()
+        .map(|context| {
+            tokio::time::Instant::now()
+                + Duration::from_secs((context.expires - Utc::now().timestamp()).max(0) as u64)
+        });
     let cancellation = state.updates.token().await.child_token();
     let charged = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (status_tx, status_rx) = tokio::sync::oneshot::channel();
@@ -2401,6 +2507,19 @@ async fn authenticate_inner(
         match identity.admit(&key.id, cancellation.clone()).await {
             Ok(subject) => lease._subject = Some(subject),
             Err(_) => return rate_limited("member quota exceeded or membership revoked", 60, None),
+        }
+    }
+    if state.worker.is_some() {
+        let context = req
+            .extensions()
+            .get::<crate::gateway::proxy::Context>()
+            .unwrap();
+        match state
+            .subjects
+            .register_at(&context.subject, context.generation, cancellation.clone())
+        {
+            Ok(subject) => lease._subject = Some(subject),
+            Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
         }
     }
     let quota = match state
@@ -2430,13 +2549,17 @@ async fn authenticate_inner(
     };
     req.extensions_mut().insert(cancellation.clone());
     req.extensions_mut().insert(charged);
+    let worker_owner = req
+        .extensions()
+        .get::<crate::gateway::proxy::Context>()
+        .is_none_or(|ctx| ctx.role == "owner");
     req.extensions_mut().insert(settings::Context::new(
         state.clone(),
         auth::has_scope(&key.scopes, auth::Scope::AccountsManage)
             && if let Some(identity) = &state.identity {
                 identity.grant(&key.id, None, true).await.is_ok()
             } else {
-                true
+                worker_owner
             },
     ));
     let key_sem = {
@@ -2485,8 +2608,9 @@ async fn authenticate_inner(
     lease._key = key_permit;
     let lease = Arc::new(lease);
     req.extensions_mut().insert(research::Context {
+        deadline,
         lease: lease.clone(),
-        cancellation: if state.identity.is_some() {
+        cancellation: if state.identity.is_some() || state.worker.is_some() {
             cancellation.clone()
         } else {
             state.updates.token().await
@@ -2495,10 +2619,14 @@ async fn authenticate_inner(
     req.extensions_mut().insert(lease.clone());
     let response = crate::usage::HOSTED_REQUEST_ID
         .scope(request_id.clone(), async {
-            if state.identity.is_some() {
+            if state.identity.is_some() || state.worker.is_some() {
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => StatusCode::UNAUTHORIZED.into_response(),
+                    _ = context_expired(deadline) => {
+                        cancellation.cancel();
+                        StatusCode::UNAUTHORIZED.into_response()
+                    },
                     response = next.run(req) => response,
                 }
             } else {
@@ -2512,8 +2640,9 @@ async fn authenticate_inner(
         HostedResponse {
             stream: Some(body.into_data_stream()),
             cancellation: guard.disarm(),
-            cancel_stream: state.identity.is_some(),
-            _lease: state.identity.is_some().then_some(lease),
+            cancel_stream: state.identity.is_some() || state.worker.is_some(),
+            deadline,
+            _lease: (state.identity.is_some() || state.worker.is_some()).then_some(lease),
         },
         |mut response| async move {
             use futures_util::StreamExt;
@@ -2521,6 +2650,7 @@ async fn authenticate_inner(
                 tokio::select! {
                     biased;
                     _ = response.cancellation.cancelled() => None,
+                    _ = context_expired(response.deadline) => { response.cancellation.cancel(); None },
                     chunk = response.stream.as_mut()?.next() => chunk,
                 }
             } else {
@@ -2535,7 +2665,7 @@ async fn authenticate_inner(
             }
         },
     );
-    let body = if state.identity.is_some() {
+    let body = if state.identity.is_some() || state.worker.is_some() {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         let emission = cancellation.clone();
         tokio::spawn(async move {
@@ -2545,11 +2675,14 @@ async fn authenticate_inner(
                 tokio::select! {
                     biased;
                     _ = cancellation.cancelled() => break,
+                    _ = context_expired(deadline) => { cancellation.cancel(); break; },
                     _ = sender.closed() => break,
                     chunk = stream.next() => match chunk {
                         Some(chunk) => tokio::select! {
                             biased;
                             _ = cancellation.cancelled() => break,
+                            _ = context_expired(deadline) => { cancellation.cancel(); break; },
+                            _ = sender.closed() => break,
                             sent = sender.send(chunk) => if sent.is_err() { break; },
                         },
                         None => break,
@@ -2572,6 +2705,13 @@ async fn authenticate_inner(
         axum::body::Body::from_stream(stream)
     };
     with_rate_limit_headers(Response::from_parts(parts, body), quota)
+}
+
+async fn context_expired(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Cancellation must be able to reach RMCP even when the request it targets owns the last permit.
@@ -2825,6 +2965,9 @@ mod tests {
 
     pub(super) fn test_state(store: Store) -> HostedState {
         HostedState {
+            socket_root: None,
+            worker: None,
+            subjects: Default::default(),
             identity: None,
             oauth: None,
             settings: Default::default(),
@@ -3971,6 +4114,9 @@ mod tests {
         let home = unique_home("admin_setup");
         let store = fresh_store("admin_setup").await;
         let state = HostedState {
+            socket_root: None,
+            worker: None,
+            subjects: Default::default(),
             identity: None,
             oauth: None,
             settings: Default::default(),

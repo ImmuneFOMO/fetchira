@@ -62,6 +62,9 @@ impl Server {
             store.clone(),
         ))));
         let state = HostedState {
+            worker: None,
+            subjects: Default::default(),
+            socket_root: None,
             identity: None,
             settings: Default::default(),
             setup_token: Default::default(),
@@ -1987,6 +1990,43 @@ async fn gateway_authorization_requires_passkey_session() {
             }
         }
     }
+    let grant: String = sqlx::query_scalar("SELECT id FROM identity_grant LIMIT 1")
+        .fetch_one(&identity.pool)
+        .await
+        .unwrap();
+    identity.remove_other_factors(&token).await.unwrap();
+    assert!(identity.grant(&grant, None, false).await.is_err());
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/oauth/token")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(axum::body::Body::from(encoded(&[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", &client.client_id),
+                    ("refresh_token", &refresh),
+                    ("resource", "https://gateway.example/mcp/directory/openai"),
+                ])))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    identity
+        .bind_grant(
+            "new-authorization",
+            &subject,
+            "https://gateway.example/mcp/directory/openai",
+            &["mcp".into()],
+        )
+        .await
+        .unwrap();
+    assert!(identity
+        .grant("new-authorization", None, false)
+        .await
+        .is_ok());
     let codes = identity.recovery_codes(&token).await.unwrap();
     let (_, recovery) = identity.recover(&codes[0]).await.unwrap();
     let mut headers = HeaderMap::new();

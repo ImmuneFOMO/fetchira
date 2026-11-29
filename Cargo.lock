@@ -1276,6 +1276,8 @@ dependencies = [
  "dotenvy",
  "futures-util",
  "http",
+ "hyper",
+ "hyper-util",
  "inquire",
  "libc",
  "open",

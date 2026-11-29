@@ -9,6 +9,7 @@ use crate::auth;
 
 pub(super) struct ActiveWork {
     cancellation: CancellationToken,
+    generation: i64,
     removed: CancellationToken,
 }
 
@@ -313,34 +314,21 @@ impl Identity {
         let changed = sqlx::query("INSERT INTO member_usage(subject,day,used) SELECT ?,date('now'),1 WHERE ?=0 OR ?< ? ON CONFLICT(subject,day) DO UPDATE SET used=used+1 WHERE ?=0 OR used<?")
             .bind(&member.subject).bind(member.daily_limit).bind(member.used).bind(member.daily_limit).bind(member.daily_limit).bind(member.daily_limit).execute(&self.pool).await?;
         ensure!(changed.rows_affected() == 1, "member quota exceeded");
-        let mut active = self.active.lock().unwrap();
-        let request = random();
-        let removed = CancellationToken::new();
-        active.entry(member.subject.clone()).or_default().insert(
-            request.clone(),
-            ActiveWork {
-                cancellation,
-                removed: removed.clone(),
-            },
-        );
-        Ok(SubjectLease {
-            identity: std::sync::Arc::downgrade(self),
-            subject: member.subject,
-            request,
-            removed,
-        })
+        self.active.register(&member.subject, cancellation)
     }
 
     pub async fn remove_member(&self, token: &str, subject: &str) -> anyhow::Result<()> {
         let _guard = self.admissions.lock().await;
         let caller = self.owner(token, false).await?;
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query("UPDATE subject SET generation=generation+1,removed=1 WHERE id=? AND tenant=? AND role='member'").bind(subject).bind(caller.tenant).execute(&mut *tx).await?;
+        let changed =
+            sqlx::query("UPDATE subject SET removed=1 WHERE id=? AND tenant=? AND role='member'")
+                .bind(subject)
+                .bind(&caller.tenant)
+                .execute(&mut *tx)
+                .await?;
         ensure!(changed.rows_affected() == 1, "member not found");
-        sqlx::query("UPDATE identity_grant SET revoked=1 WHERE subject=?")
-            .bind(subject)
-            .execute(&mut *tx)
-            .await?;
+        Self::revoke_subject_access(&mut tx, subject).await?;
         for statement in [
             "DELETE FROM session WHERE subject=?",
             "DELETE FROM recovery WHERE subject=?",
@@ -351,25 +339,177 @@ impl Identity {
                 .await?;
         }
         tx.commit().await?;
-        if let Some(requests) = self.active.lock().unwrap().get(subject) {
+        self.active.cancel(subject);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            self.active.wait(subject).await;
+            self.revoke_worker(&caller.tenant, subject).await
+        })
+        .await
+        .context("member work has not stopped; retry removal")?
+        .context("member work has not stopped; retry removal")?;
+        Ok(())
+    }
+
+    pub(super) async fn revoke_subject_access(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        subject: &str,
+    ) -> anyhow::Result<()> {
+        for statement in [
+            "UPDATE subject SET generation=generation+1 WHERE id=?",
+            "UPDATE identity_grant SET revoked=1 WHERE subject=?",
+            "INSERT OR IGNORE INTO pending_worker_revocation(tenant,subject) SELECT tenant,id FROM subject WHERE id=?",
+        ] {
+            sqlx::query(statement).bind(subject).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn finish_subject_revocation(&self, subject: &str) -> anyhow::Result<()> {
+        self.active.cancel_current(subject);
+        let tenant: String = sqlx::query_scalar("SELECT tenant FROM subject WHERE id=?")
+            .bind(subject)
+            .fetch_one(&self.pool)
+            .await?;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            self.active.wait(subject).await;
+            self.revoke_worker(&tenant, subject).await
+        })
+        .await
+        .context("subject work has not stopped")??;
+        Ok(())
+    }
+
+    async fn revoke_worker(&self, tenant: &str, subject: &str) -> anyhow::Result<()> {
+        let root = self.socket_root.read().unwrap().clone();
+        if let Some(root) = root {
+            let generation: i64 = sqlx::query_scalar("SELECT generation FROM subject WHERE id=?")
+                .bind(subject)
+                .fetch_one(&self.pool)
+                .await?;
+            super::proxy::revoke(&root, tenant, subject, generation).await?;
+            sqlx::query("DELETE FROM pending_worker_revocation WHERE tenant=? AND subject=?")
+                .bind(tenant)
+                .bind(subject)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn retry_worker_revocations(&self) -> anyhow::Result<()> {
+        let pending = sqlx::query("SELECT tenant,subject FROM pending_worker_revocation")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in pending {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                self.revoke_worker(row.get("tenant"), row.get("subject")),
+            )
+            .await;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SubjectRegistry(std::sync::Mutex<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    active: std::collections::HashMap<String, std::collections::HashMap<String, ActiveWork>>,
+    removed: std::collections::HashSet<String>,
+    generations: std::collections::HashMap<String, i64>,
+}
+
+impl SubjectRegistry {
+    pub(crate) fn register(
+        self: &std::sync::Arc<Self>,
+        subject: &str,
+        cancellation: CancellationToken,
+    ) -> anyhow::Result<SubjectLease> {
+        self.register_at(subject, 0, cancellation)
+    }
+
+    pub(crate) fn register_at(
+        self: &std::sync::Arc<Self>,
+        subject: &str,
+        generation: i64,
+        cancellation: CancellationToken,
+    ) -> anyhow::Result<SubjectLease> {
+        let mut state = self.0.lock().unwrap();
+        ensure!(!state.removed.contains(subject), "membership revoked");
+        ensure!(
+            generation >= *state.generations.get(subject).unwrap_or(&0),
+            "generation revoked"
+        );
+        let request = random();
+        let removed = CancellationToken::new();
+        state.active.entry(subject.into()).or_default().insert(
+            request.clone(),
+            ActiveWork {
+                generation,
+                cancellation,
+                removed: removed.clone(),
+            },
+        );
+        Ok(SubjectLease {
+            registry: std::sync::Arc::downgrade(self),
+            subject: subject.into(),
+            request,
+            removed,
+        })
+    }
+
+    pub(crate) fn cancel_before(&self, subject: &str, generation: i64) {
+        let mut state = self.0.lock().unwrap();
+        let minimum = state.generations.entry(subject.into()).or_default();
+        *minimum = (*minimum).max(generation);
+        if let Some(requests) = state.active.get(subject) {
+            for request in requests
+                .values()
+                .filter(|request| request.generation < generation)
+            {
+                request.removed.cancel();
+                request.cancellation.cancel();
+            }
+        }
+    }
+
+    pub(crate) fn cancel_current(&self, subject: &str) {
+        let state = self.0.lock().unwrap();
+        if let Some(requests) = state.active.get(subject) {
             for request in requests.values() {
                 request.removed.cancel();
                 request.cancellation.cancel();
             }
         }
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while self.active.lock().unwrap().contains_key(subject) {
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    pub(crate) fn cancel(&self, subject: &str) {
+        let mut state = self.0.lock().unwrap();
+        state.removed.insert(subject.into());
+        if let Some(requests) = state.active.get(subject) {
+            for request in requests.values() {
+                request.removed.cancel();
+                request.cancellation.cancel();
             }
-        })
-        .await
-        .context("member work has not stopped; retry removal")?;
-        Ok(())
+        }
+    }
+
+    pub(crate) async fn wait(&self, subject: &str) {
+        while self.0.lock().unwrap().active.contains_key(subject) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().active.is_empty()
     }
 }
 
 pub struct SubjectLease {
-    identity: std::sync::Weak<Identity>,
+    registry: std::sync::Weak<SubjectRegistry>,
     subject: String,
     request: String,
     removed: CancellationToken,
@@ -383,8 +523,9 @@ impl SubjectLease {
 
 impl Drop for SubjectLease {
     fn drop(&mut self) {
-        if let Some(identity) = self.identity.upgrade() {
-            let mut active = identity.active.lock().unwrap();
+        if let Some(registry) = self.registry.upgrade() {
+            let mut state = registry.0.lock().unwrap();
+            let active = &mut state.active;
             if let Some(requests) = active.get_mut(&self.subject) {
                 requests.remove(&self.request);
                 if requests.is_empty() {

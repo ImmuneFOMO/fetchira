@@ -24,7 +24,8 @@ pub struct Identity {
     pub(crate) pool: SqlitePool,
     pending: Mutex<Challenges>,
     pub(super) admissions: Mutex<()>,
-    pub(super) active: std::sync::Mutex<HashMap<String, HashMap<String, super::team::ActiveWork>>>,
+    pub(crate) active: Arc<super::team::SubjectRegistry>,
+    pub(crate) socket_root: std::sync::RwLock<Option<std::path::PathBuf>>,
 }
 
 #[derive(Default)]
@@ -86,6 +87,7 @@ impl Identity {
             "CREATE TABLE IF NOT EXISTS entitlement (tenant TEXT PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'personal' CHECK(plan IN ('personal','team')), seats INTEGER NOT NULL DEFAULT 1 CHECK(seats BETWEEN 1 AND 5), rpm INTEGER NOT NULL DEFAULT 30 CHECK(rpm>0), daily_limit INTEGER NOT NULL DEFAULT 0 CHECK(daily_limit>=0), monthly_limit INTEGER NOT NULL DEFAULT 0 CHECK(monthly_limit>=0), concurrency_limit INTEGER NOT NULL DEFAULT 2 CHECK(concurrency_limit>0))",
             "CREATE TABLE IF NOT EXISTS invitation (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, label TEXT NOT NULL, expires INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS identity_grant (id TEXT PRIMARY KEY, subject TEXT NOT NULL, tenant TEXT NOT NULL, resource TEXT NOT NULL, generation INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS pending_worker_revocation (tenant TEXT NOT NULL, subject TEXT NOT NULL, PRIMARY KEY(tenant,subject))",
             "CREATE TABLE IF NOT EXISTS member_usage (subject TEXT NOT NULL, day TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY(subject,day))",
             "CREATE TRIGGER IF NOT EXISTS immutable_binding BEFORE UPDATE OF tenant ON subject WHEN OLD.tenant IS NOT NULL AND NEW.tenant IS NOT OLD.tenant BEGIN SELECT RAISE(ABORT,'immutable binding'); END",
             "CREATE TABLE IF NOT EXISTS voucher (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL)",
@@ -93,6 +95,24 @@ impl Identity {
             "CREATE TABLE IF NOT EXISTS session (hash TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES subject(id), expires INTEGER NOT NULL, uv INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'passkey')",
             "CREATE TABLE IF NOT EXISTS recovery (hash TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES subject(id))",
         ] { sqlx::query(statement).execute(&pool).await?; }
+        let session_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('session')")
+                .fetch_all(&pool)
+                .await?;
+        if !session_columns.iter().any(|name| name == "credential") {
+            sqlx::query("ALTER TABLE session ADD COLUMN credential TEXT")
+                .execute(&pool)
+                .await?;
+        }
+        let credential_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('credential')")
+                .fetch_all(&pool)
+                .await?;
+        if !credential_columns.iter().any(|name| name == "recovered_at") {
+            sqlx::query("ALTER TABLE credential ADD COLUMN recovered_at INTEGER")
+                .execute(&pool)
+                .await?;
+        }
         Ok(Arc::new(Self {
             origin,
             webauthn,
@@ -100,11 +120,12 @@ impl Identity {
             pending: Default::default(),
             admissions: Default::default(),
             active: Default::default(),
+            socket_root: Default::default(),
         }))
     }
 
     pub async fn mint_voucher(&self, tenant: &str) -> anyhow::Result<String> {
-        ensure!(!tenant.is_empty() && tenant.len() <= 256, "invalid tenant");
+        ensure!(super::proxy::valid_tenant(tenant), "invalid tenant");
         sqlx::query("INSERT OR IGNORE INTO entitlement(tenant) VALUES (?)")
             .bind(tenant)
             .execute(&self.pool)
@@ -195,6 +216,7 @@ impl Identity {
     }
 
     pub(crate) async fn cleanup(&self) -> anyhow::Result<()> {
+        self.retry_worker_revocations().await?;
         let mut pending = self.pending.lock().await;
         let now = Instant::now();
         pending.enrollment.retain(|_, p| p.expires > now);
@@ -318,7 +340,10 @@ impl Identity {
         let passkey = self
             .webauthn
             .finish_passkey_registration(credential, &state)?;
+        let _guard = self.admissions.lock().await;
         let mut tx = self.pool.begin().await?;
+        let mut recovered_at: Option<i64> = None;
+        let mut revoke = false;
         if let Some(hash) = expected {
             sqlx::query("UPDATE invitation SET hash=hash WHERE hash=?")
                 .bind(&hash)
@@ -340,26 +365,42 @@ impl Identity {
         } else {
             let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session WHERE hash=? AND subject=? AND expires>? AND (kind='recovery' OR (kind='passkey' AND uv>?)))").bind(&session).bind(&subject).bind(Utc::now().timestamp()).bind(Utc::now().timestamp()-300).fetch_one(&mut *tx).await?;
             ensure!(valid, "fresh verification required");
-            sqlx::query("DELETE FROM session WHERE hash=? AND kind='recovery'")
-                .bind(session)
-                .execute(&mut *tx)
-                .await?;
+            let recovery: bool =
+                sqlx::query_scalar("SELECT kind='recovery' FROM session WHERE hash=?")
+                    .bind(&session)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            recovered_at = sqlx::query_scalar("SELECT c.recovered_at FROM session s JOIN credential c ON c.id=s.credential WHERE s.hash=?").bind(&session).fetch_optional(&mut *tx).await?.flatten();
+            if recovery {
+                recovered_at = Some(Utc::now().timestamp());
+                revoke = true;
+                Self::revoke_subject_access(&mut tx, &subject).await?;
+                sqlx::query("DELETE FROM session WHERE subject=?")
+                    .bind(&subject)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
-        sqlx::query("INSERT INTO credential(id,subject,passkey) VALUES (?,?,?)")
+        sqlx::query("INSERT INTO credential(id,subject,passkey,recovered_at) VALUES (?,?,?,?)")
             .bind(serde_json::to_string(passkey.cred_id())?)
             .bind(&subject)
             .bind(serde_json::to_string(&passkey)?)
+            .bind(recovered_at)
             .execute(&mut *tx)
             .await?;
         let token = random();
-        sqlx::query("INSERT INTO session(hash,subject,expires,uv) VALUES (?,?,?,?)")
+        sqlx::query("INSERT INTO session(hash,subject,expires,uv,credential) VALUES (?,?,?,?,?)")
             .bind(auth::hash_key(&token))
             .bind(&subject)
             .bind(Utc::now().timestamp() + 3600)
             .bind(Utc::now().timestamp())
+            .bind(serde_json::to_string(passkey.cred_id())?)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        if revoke {
+            self.finish_subject_revocation(&subject).await?;
+        }
         Ok((subject, token))
     }
 
@@ -418,15 +459,16 @@ impl Identity {
         key.update_credential(&verified);
         sqlx::query("UPDATE credential SET passkey=? WHERE id=?")
             .bind(serde_json::to_string(&key)?)
-            .bind(id)
+            .bind(&id)
             .execute(&mut *tx)
             .await?;
         let token = random();
-        sqlx::query("INSERT INTO session(hash,subject,expires,uv) VALUES (?,?,?,?)")
+        sqlx::query("INSERT INTO session(hash,subject,expires,uv,credential) VALUES (?,?,?,?,?)")
             .bind(auth::hash_key(&token))
             .bind(&subject)
             .bind(Utc::now().timestamp() + 3600)
             .bind(Utc::now().timestamp())
+            .bind(&id)
             .execute(&mut *tx)
             .await?;
         ensure!(
@@ -462,6 +504,7 @@ impl Identity {
         .fetch_optional(&mut *tx)
         .await?
         .context("fresh verification required")?;
+        Self::require_established_factor(&mut tx, token).await?;
         sqlx::query("DELETE FROM recovery WHERE subject=?")
             .bind(&subject)
             .execute(&mut *tx)
@@ -476,6 +519,49 @@ impl Identity {
         }
         tx.commit().await?;
         Ok(codes)
+    }
+
+    pub(crate) async fn remove_other_factors(&self, token: &str) -> anyhow::Result<()> {
+        let _guard = self.admissions.lock().await;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("UPDATE session SET hash=hash WHERE hash=?")
+            .bind(auth::hash_key(token))
+            .execute(&mut *tx)
+            .await?;
+        let (subject, credential): (String, String) = sqlx::query_as("SELECT subject,credential FROM session WHERE hash=? AND expires>unixepoch() AND uv>unixepoch()-300 AND kind='passkey' AND credential IS NOT NULL AND subject IN (SELECT id FROM subject WHERE removed=0 AND pending_until IS NULL)")
+            .bind(auth::hash_key(token)).fetch_optional(&mut *tx).await?.context("fresh verification required")?;
+        Self::require_established_factor(&mut tx, token).await?;
+        Self::revoke_subject_access(&mut tx, &subject).await?;
+        sqlx::query("DELETE FROM credential WHERE subject=? AND id!=?")
+            .bind(&subject)
+            .bind(credential)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM session WHERE subject=? AND hash!=?")
+            .bind(&subject)
+            .bind(auth::hash_key(token))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("DELETE FROM recovery WHERE subject=?")
+            .bind(&subject)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.finish_subject_revocation(&subject).await?;
+        Ok(())
+    }
+
+    async fn require_established_factor(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        token: &str,
+    ) -> anyhow::Result<()> {
+        let allowed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session s JOIN credential c ON c.id=s.credential AND c.subject=s.subject WHERE s.hash=? AND (c.recovered_at IS NULL OR c.recovered_at<=unixepoch()-604800))").bind(auth::hash_key(token)).fetch_one(&mut **tx).await?;
+        ensure!(allowed, "recovery passkey must wait seven days");
+        Ok(())
+    }
+
+    pub(crate) async fn recovery_notice(&self, token: &str) -> anyhow::Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT datetime(MAX(recovered_at), 'unixepoch') FROM credential WHERE subject=(SELECT subject FROM session WHERE hash=? AND expires>unixepoch() AND kind='passkey') AND recovered_at>unixepoch()-604800").bind(auth::hash_key(token)).fetch_one(&self.pool).await?)
     }
 
     pub(crate) async fn recover(&self, code: &str) -> anyhow::Result<(String, String)> {
@@ -587,6 +673,18 @@ mod tests {
         let token = login(&st, &mut device, &subject).await.unwrap();
         assert_eq!(st.subject(&token).await.unwrap(), Some(subject.clone()));
         let codes = st.recovery_codes(&token).await.unwrap();
+        st.bind_grant("before-recovery", &subject, "resource", &["mcp".into()])
+            .await
+            .unwrap();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let lease = st
+            .admit("before-recovery", cancellation.clone())
+            .await
+            .unwrap();
+        let stopped = tokio::spawn(async move {
+            cancellation.cancelled().await;
+            drop(lease);
+        });
         let (recovered, recovery) = st.recover(&codes[0]).await.unwrap();
         assert_eq!(recovered, subject);
         assert!(st.recover(&codes[0]).await.is_err());
@@ -608,12 +706,50 @@ mod tests {
             st.subject(&replacement).await.unwrap(),
             Some(subject.clone())
         );
+        stopped.await.unwrap();
+        assert!(st.grant("before-recovery", None, false).await.is_err());
+        assert!(st.subject(&token).await.unwrap().is_none());
+        assert!(st.recovery_codes(&replacement).await.is_err());
+        assert!(st.remove_other_factors(&replacement).await.is_err());
+        assert!(st.recovery_notice(&replacement).await.unwrap().is_some());
+        let original = login(&st, &mut device, &subject).await.unwrap();
+        let (extra_id, extra_options) = st
+            .register_start("extra", None, Some(&replacement))
+            .await
+            .unwrap();
+        let mut extra = SoftPasskey::new(true);
+        let extra_credential = extra
+            .do_registration(Url::parse(ORIGIN).unwrap(), extra_options)
+            .unwrap();
+        let (_, extra_session) = st
+            .register_finish("extra", &extra_id, None, &extra_credential)
+            .await
+            .unwrap();
+        assert!(st.remove_other_factors(&extra_session).await.is_err());
+        assert!(st.recovery_codes(&extra_session).await.is_err());
+        sqlx::query(
+            "UPDATE credential SET recovered_at=unixepoch()-604800 WHERE recovered_at IS NOT NULL",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
         assert!(st.recovery_codes(&replacement).await.is_ok());
+        assert!(st.recovery_notice(&replacement).await.unwrap().is_none());
+        sqlx::query(
+            "UPDATE credential SET recovered_at=unixepoch() WHERE recovered_at IS NOT NULL",
+        )
+        .execute(&st.pool)
+        .await
+        .unwrap();
+        st.remove_other_factors(&original).await.unwrap();
+        assert!(st.subject(&replacement).await.unwrap().is_none());
+        assert!(login(&st, &mut second, &subject).await.is_err());
+        assert!(login(&st, &mut extra, &subject).await.is_err());
         assert!(st
             .register_start("browser", None, Some(&recovery))
             .await
             .is_err());
-        login(&st, &mut second, &subject).await.unwrap();
+        let token = login(&st, &mut device, &subject).await.unwrap();
         let (pending, options) = st
             .register_start("browser", None, Some(&token))
             .await
@@ -637,6 +773,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn recovered_factor_can_remove_others_after_seven_days() {
+        let st = identity().await;
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let mut device = SoftPasskey::new(true);
+        let (_, token) = claim(&st, &mut device, link.split_once('#').unwrap().1)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE credential SET recovered_at=unixepoch()-604700")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert!(st.remove_other_factors(&token).await.is_err());
+        sqlx::query("UPDATE credential SET recovered_at=unixepoch()-604800")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        st.remove_other_factors(&token).await.unwrap();
+        assert!(st.subject(&token).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn login_challenges_preserve_other_browsers() {
         let st = identity().await;
         let link = st.mint_voucher("tenant").await.unwrap();
@@ -656,6 +813,60 @@ mod tests {
         st.login_start("second", &subject).await.unwrap();
         assert!(st.take("second", &old).await.is_err());
         assert!(st.login_finish("first", &first, &credential).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn remove_other_passkeys_and_sessions_requires_fresh_verification() {
+        let st = identity().await;
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let mut first = SoftPasskey::new(true);
+        let (subject, old) = claim(&st, &mut first, link.split_once('#').unwrap().1)
+            .await
+            .unwrap();
+        let codes = st.recovery_codes(&old).await.unwrap();
+        let (id, options) = st
+            .register_start("browser", None, Some(&old))
+            .await
+            .unwrap();
+        let mut second = SoftPasskey::new(true);
+        let credential = second
+            .do_registration(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        let (_, token) = st
+            .register_finish("browser", &id, None, &credential)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session SET uv=0 WHERE hash=?")
+            .bind(auth::hash_key(&token))
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert!(st.remove_other_factors(&token).await.is_err());
+        let token = login(&st, &mut second, &subject).await.unwrap();
+        st.bind_grant("old-grant", &subject, "resource", &["mcp".into()])
+            .await
+            .unwrap();
+        let cancellation = tokio_util::sync::CancellationToken::new();
+        let lease = st.admit("old-grant", cancellation.clone()).await.unwrap();
+        let stopped = tokio::spawn(async move {
+            cancellation.cancelled().await;
+            drop(lease);
+        });
+        st.remove_other_factors(&token).await.unwrap();
+        stopped.await.unwrap();
+        assert!(st.grant("old-grant", None, false).await.is_err());
+        st.bind_grant("new-grant", &subject, "resource", &["mcp".into()])
+            .await
+            .unwrap();
+        assert!(st
+            .admit("new-grant", tokio_util::sync::CancellationToken::new())
+            .await
+            .is_ok());
+        assert_eq!(st.subject(&token).await.unwrap(), Some(subject.clone()));
+        assert!(st.subject(&old).await.unwrap().is_none());
+        assert!(st.recover(&codes[0]).await.is_err());
+        assert!(login(&st, &mut first, &subject).await.is_err());
+        assert!(login(&st, &mut second, &subject).await.is_ok());
     }
 
     #[tokio::test]
@@ -1166,7 +1377,7 @@ mod tests {
         for id in ["oauth", "key"] {
             assert!(st.grant(id, Some("resource"), false).await.is_err());
         }
-        assert!(st.active.lock().unwrap().is_empty());
+        assert!(st.active.is_empty());
     }
 
     fn json_value(text: &str) -> serde_json::Value {

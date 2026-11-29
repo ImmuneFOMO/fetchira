@@ -56,7 +56,7 @@ A bound subject cannot accept another invitation.
 
 Hosted OAuth grants and API keys have identity records containing the subject,
 tenant, exact resource and revocation generation. Hash lookup verifies keys;
-the visible key ID is not used for routing. `/admin/keys` lists and creates only
+the visible key ID is not used for routing. `/identity/keys` lists and creates only
 the signed-in subject's keys; key IDs are generated globally. Key creation and
 revocation require the identity session, CSRF token and exact Origin. Members
 can grant MCP and their own usage access. The gateway rejects all shared admin,
@@ -76,5 +76,67 @@ refresh-token and key use checks the identity record. Removal cancels tracked
 requests, streams and durable research jobs and waits up to ten seconds for termination before reporting success. A timeout reports
 failure and can be retried. Research jobs reach a cancelled state with a fixed
 membership removal reason before success. A new invitation creates a new
-subject and fresh grants rather than rebinding the removed identity. Tenant socket routing and
-export delivery remain separate implementation slices.
+subject and fresh grants rather than rebinding the removed identity. Export delivery remains a separate
+implementation slice.
+
+## Tenant socket transport
+
+The gateway is the only public HTTP listener and the only OAuth and API-key
+authority. It runs without tenant providers. MCP is dispatched to a worker;
+all `/admin/*` paths and unlisted routes are denied, including for owners.
+Gateway key management uses `/identity/keys` and
+`/identity/keys/{id}/revoke`, with the same session, CSRF and Origin checks.
+The gateway's `usage.db` contains its OAuth and key state, never tenant payloads.
+
+Configure the gateway with `FETCHIRA_TENANT_SOCKET_ROOT` pointing to an absolute
+private directory. Each tenant has `<root>/<tenant-id>/worker.sock`. Tenant IDs
+contain only ASCII letters, digits, `_` and `-`, with a maximum of 80 characters.
+Missing or unreachable sockets return 503 with `Retry-After: 1`; this transport
+does not start stopped workers.
+
+Each worker runs `fetchira server` with:
+
+```sh
+FETCHIRA_HOSTED_WORKER=1
+FETCHIRA_TENANT_ID=tenant-id
+FETCHIRA_WORKER_SOCKET=/run/fetchira/tenants/tenant-id/worker.sock
+FETCHIRA_GATEWAY_UID=10001
+FETCHIRA_PUBLIC_URL=https://mcp.fetchira.dev
+FETCHIRA_MASTER_KEY_FILE=/run/secrets/tenant-master-key
+```
+
+The worker binds only its Unix socket; `FETCHIRA_BIND` cannot enable TCP.
+Linux peer credentials and macOS peer identity must match `FETCHIRA_GATEWAY_UID`.
+The socket is created with mode 0600: the gateway must run as its owner, or the
+supervisor must transfer socket ownership to the gateway before routing traffic.
+Mount only the tenant's socket directory into that worker. Keep its parent
+directory private and stable; remove stale sockets only after stopping their
+worker. Startup refuses an occupied socket path.
+
+The gateway strips external Authorization, cookies, forwarding and context
+headers, then creates a context containing tenant, subject, role, scopes,
+revocation generation, credential ID, expiry and a random request ID. Workers
+check the context and their fixed tenant before dispatch. Only socket-local
+health checks bypass context validation. Workers deny OAuth, local admin login,
+bootstrap, key management, updates and other unlisted routes. Members execute
+MCP; settings-link creation additionally requires an owner and `accounts:manage`.
+
+Settings links use the canonical origin and `/t/<tenant-id>/settings#token`.
+The gateway requires the matching owner session; credential writes additionally
+require passkey verification within five minutes. Only that tenant's
+`__Host-fetchira_settings_<tenant-id>` cookie reaches its worker. The link
+exchange and save retain single-use tokens, exact Origin and session-bound CSRF
+checks. Requests with both cookie and bearer credentials are rejected.
+
+MCP request and response bodies stream over HTTP on the Unix socket without
+buffering. The gateway validates credentials at dispatch and rechecks expiry
+and revocation every second until the response closes. Subject removal also
+cancels active proxy streams immediately through the identity cancellation
+registry, even when clients stop reading. Removal also uses a dedicated socket-only
+revocation context to cancel worker jobs and waits for them to stop before
+returning success. Ordinary owner and member credentials cannot invoke that
+route. Detached research keeps its worker subject lease until the job finishes;
+it survives the initial response and records membership removal as cancellation.
+Workers enforce context expiry while executing and streaming, including settings.
+The
+existing self-hosted TCP server remains available without gateway or worker flags.

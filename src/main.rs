@@ -94,6 +94,10 @@ async fn reload(
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if config::hosted_worker() {
+        #[cfg(unix)]
+        unsafe {
+            libc::umask(0o077);
+        }
         std::panic::set_hook(Box::new(|_| std::eprintln!("hosted worker failed")));
         if run().await.is_err() {
             std::eprintln!("hosted worker failed");
@@ -316,7 +320,12 @@ async fn run() -> anyhow::Result<()> {
                 }
                 let bind = std::env::var("FETCHIRA_HEALTH_URL")
                     .unwrap_or_else(|_| "http://127.0.0.1:7879/readyz".into());
-                let response = reqwest::Client::new().get(bind).send().await?;
+                let mut client = reqwest::Client::builder();
+                #[cfg(unix)]
+                if fetchira::config::hosted_worker() {
+                    client = client.unix_socket(std::path::PathBuf::from(std::env::var("FETCHIRA_WORKER_SOCKET")?));
+                }
+                let response = client.build()?.get(bind).send().await?;
                 if !response.status().is_success() {
                     anyhow::bail!("hosted server is not ready: HTTP {}", response.status());
                 }

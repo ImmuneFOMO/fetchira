@@ -18,7 +18,7 @@ const SENTINELS: &[&str] = &[
 
 #[test]
 fn hosted_privacy() {
-    let home = std::env::temp_dir().join(format!("fetchira-privacy-{}", rand::random::<u64>()));
+    let home = std::path::PathBuf::from("/tmp").join(format!("fp-{}", rand::random::<u64>()));
     std::fs::create_dir_all(&home).unwrap();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "worker_fixture", "--nocapture"])
@@ -161,13 +161,22 @@ async fn worker_fixture() {
     let mut server = Command::new(env!("CARGO_BIN_EXE_fetchira"))
         .arg("server")
         .env("FETCHIRA_BIND", addr.to_string())
+        .env("FETCHIRA_TENANT_ID", "privacy")
+        .env("FETCHIRA_WORKER_SOCKET", home.join("worker.sock"))
+        .env(
+            "FETCHIRA_GATEWAY_UID",
+            unsafe { libc::geteuid() }.to_string(),
+        )
         .env("FETCHIRA_ADMIN_PASSWORD", &password_hash)
         .env("FETCHIRA_ADMIN_PASSWORD_FILE", home.join("admin-password"))
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .spawn()
         .unwrap();
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .unix_socket(home.join("worker.sock"))
+        .build()
+        .unwrap();
     let base = format!("http://{addr}");
     let mut ready = false;
     for _ in 0..200 {
@@ -207,7 +216,7 @@ async fn worker_fixture() {
                 .await
                 .unwrap()
                 .status(),
-            404
+            401
         );
         assert_eq!(
             client
@@ -217,7 +226,7 @@ async fn worker_fixture() {
                 .await
                 .unwrap()
                 .status(),
-            404
+            401
         );
     }
     assert_eq!(
@@ -228,7 +237,7 @@ async fn worker_fixture() {
             .await
             .unwrap()
             .status(),
-        404
+        401
     );
     let output = Command::new(env!("CARGO_BIN_EXE_fetchira"))
         .args(["server", "key", "create", "local"])
@@ -255,7 +264,14 @@ async fn worker_fixture() {
     ] {
         let response = client
             .post(format!("{base}/mcp/directory/anthropic"))
-            .bearer_auth(&key.plaintext)
+            .header("x-fetchira-context", {
+                use base64::Engine;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
+                    "tenant":"privacy", "subject":"owner", "role":"owner", "scopes":["mcp"], "generation":0,
+                    "request_id":format!("{:032x}", rand::random::<u128>()), "expires":chrono::Utc::now().timestamp()+60,
+                    "credential":key.id,
+                })).unwrap())
+            })
             .header("accept", "application/json, text/event-stream")
             .header("x-sentinel", SENTINELS[5])
             .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
