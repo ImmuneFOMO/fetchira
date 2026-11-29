@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "fetchira": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "fetchira@0.1.25",
+        "serve"
+      ],
+      "env": {
+        "FETCHIRA_DISABLE": "chatgpt_web,gemini_web,grok_web,create_image"
+      }
+    }
+  }
+}

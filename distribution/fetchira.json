@@ -1,0 +1,40 @@
+{
+  "name": "fetchira",
+  "displayName": "Fetchira",
+  "description": "Web search, page reading and deep research across configured providers.",
+  "shortDescription": "Search, read and research",
+  "homepage": "https://fetchira.dev",
+  "repository": "https://github.com/ImmuneFOMO/fetchira",
+  "registryName": "io.github.ImmuneFOMO/fetchira",
+  "author": {
+    "name": "ImmuneFOMO",
+    "url": "https://github.com/ImmuneFOMO"
+  },
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "web-search",
+    "scraping",
+    "research"
+  ],
+  "icon": "distribution/icon.png",
+  "launch": {
+    "command": "npx",
+    "args": [
+      "-y",
+      "fetchira@{version}",
+      "serve"
+    ]
+  },
+  "env": {
+    "FETCHIRA_DISABLE": "chatgpt_web,gemini_web,grok_web,create_image"
+  },
+  "skill": "distribution/skills/fetchira-mcp/SKILL.md",
+  "skillFiles": {
+    "references.md": "distribution/skills/fetchira-mcp/references.md"
+  },
+  "raycast": {
+    "author": "OWNER_RAYCAST_HANDLE",
+    "apiVersion": "2.14.1"
+  }
+}

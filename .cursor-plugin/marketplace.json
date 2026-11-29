@@ -1,0 +1,15 @@
+{
+  "name": "fetchira",
+  "description": "Web search, page reading and deep research across configured providers.",
+  "owner": {
+    "name": "ImmuneFOMO",
+    "url": "https://github.com/ImmuneFOMO"
+  },
+  "plugins": [
+    {
+      "name": "fetchira",
+      "source": "./plugins/fetchira",
+      "description": "Web search, page reading and deep research across configured providers."
+    }
+  ]
+}

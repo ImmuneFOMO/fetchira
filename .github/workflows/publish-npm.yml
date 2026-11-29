@@ -21,6 +21,48 @@ jobs:
           node-version: 22
           registry-url: https://registry.npmjs.org
       - run: npm version --no-git-tag-version "$(echo "$PLAN" | jq -r '.releases[] | select(.app_name == "fetchira") | .app_version')"
+      - name: Check distribution version
+        run: |
+          node tools/gen_manifests.js --check
+          test "$(jq -r .version server.json)" = "$(node -p 'require("./package.json").version')"
+      - name: Check existing npm release
+        id: npm-release
+        run: node tools/check_npm_release.js
       - run: npm publish --access public
+        if: steps.npm-release.outputs.published != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Wait for npm visibility
+        run: |
+          version=$(jq -r .version server.json)
+          for _ in $(seq 1 30); do
+            if test "$(npm view "fetchira@$version" version 2>/dev/null)" = "$version"; then
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "npm package fetchira@$version is not visible" >&2
+          exit 1
+      - name: Install MCP publisher
+        run: |
+          archive="$RUNNER_TEMP/mcp-publisher_linux_amd64.tar.gz"
+          curl --fail --location --silent --show-error --output "$archive" https://github.com/modelcontextprotocol/registry/releases/download/v1.8.1/mcp-publisher_linux_amd64.tar.gz
+          echo "a06c9096dcb9727c13555b6be26c7effa707b01f06a4c561ba7a3635443cf2cc  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" mcp-publisher
+      - name: Publish to MCP Registry
+        run: |
+          "$RUNNER_TEMP/mcp-publisher" validate
+          "$RUNNER_TEMP/mcp-publisher" login github-oidc
+          "$RUNNER_TEMP/mcp-publisher" publish
+      - name: Verify MCP Registry version
+        run: |
+          version=$(jq -r .version server.json)
+          name=$(jq -r '.name | @uri' server.json)
+          for _ in $(seq 1 12); do
+            if curl --fail --silent --show-error "https://registry.modelcontextprotocol.io/v0.1/servers/$name/versions/$version" | jq --exit-status --arg version "$version" '.server.version == $version and any(.server.packages[]; .registryType == "npm" and .identifier == "fetchira" and .version == $version)'; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "MCP Registry version $version was not confirmed" >&2
+          exit 1

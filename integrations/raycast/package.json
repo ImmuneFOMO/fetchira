@@ -1,0 +1,32 @@
+{
+  "name": "fetchira",
+  "version": "0.1.25",
+  "title": "Fetchira",
+  "description": "Web search, page reading and deep research across configured providers.",
+  "icon": "icon.png",
+  "author": "OWNER_RAYCAST_HANDLE",
+  "license": "MIT",
+  "categories": [
+    "Productivity"
+  ],
+  "platforms": [
+    "macOS"
+  ],
+  "dependencies": {
+    "@raycast/api": "2.14.1"
+  },
+  "ai": {
+    "mcp": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "fetchira@0.1.25",
+        "serve"
+      ],
+      "env": {
+        "FETCHIRA_DISABLE": "chatgpt_web,gemini_web,grok_web,create_image"
+      }
+    }
+  }
+}

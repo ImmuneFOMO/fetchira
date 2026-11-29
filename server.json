@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.ImmuneFOMO/fetchira",
+  "title": "Fetchira",
+  "description": "Web search, page reading and deep research across configured providers.",
+  "repository": {
+    "url": "https://github.com/ImmuneFOMO/fetchira",
+    "source": "github"
+  },
+  "version": "0.1.25",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "fetchira",
+      "version": "0.1.25",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "FETCHIRA_DISABLE",
+          "value": "chatgpt_web,gemini_web,grok_web,create_image"
+        }
+      ]
+    }
+  ]
+}

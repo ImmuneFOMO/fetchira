@@ -22,7 +22,8 @@ scratchpad/
 fetchira-demo/
 fetchira-hero/
 fetchira-shotcraft/
-.agents/
+.agents/*
+!.agents/plugins/
 skills-lock.json
 /out/
 caption-*.png
@@ -35,3 +36,5 @@ caption-*.png
 .vscode/
 
 __pycache__/
+/darwin.fetchira.tar.gz
+/linux.fetchira.tar.gz

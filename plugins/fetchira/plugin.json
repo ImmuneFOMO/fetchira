@@ -1,0 +1,32 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "fetchira",
+  "version": "0.1.25",
+  "description": "Web search, page reading and deep research across configured providers.",
+  "author": {
+    "name": "ImmuneFOMO",
+    "url": "https://github.com/ImmuneFOMO"
+  },
+  "homepage": "https://fetchira.dev",
+  "repository": "https://github.com/ImmuneFOMO/fetchira",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "web-search",
+    "scraping",
+    "research"
+  ],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "Fetchira",
+        "shortDescription": "Search, read and research",
+        "longDescription": "Web search, page reading and deep research across configured providers.",
+        "developerName": "ImmuneFOMO",
+        "websiteURL": "https://fetchira.dev",
+        "composerIcon": "./logo.png",
+        "logo": "./logo.png"
+      }
+    }
+  }
+}

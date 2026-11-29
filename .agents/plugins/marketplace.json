@@ -1,0 +1,20 @@
+{
+  "name": "fetchira",
+  "interface": {
+    "displayName": "Fetchira"
+  },
+  "plugins": [
+    {
+      "name": "fetchira",
+      "source": {
+        "source": "local",
+        "path": "./plugins/fetchira"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

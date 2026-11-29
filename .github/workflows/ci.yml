@@ -26,6 +26,11 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked --all
+      - name: Check generated distribution manifests
+        run: |
+          node tools/gen_manifests.js --check
+          node tests/manifests.js
+          node tests/npm-release.js
       - name: Check generated web assets
         run: |
           node tools/build_webui.js

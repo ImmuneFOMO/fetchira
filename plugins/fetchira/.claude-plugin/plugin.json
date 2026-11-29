@@ -1,0 +1,19 @@
+{
+  "name": "fetchira",
+  "version": "0.1.25",
+  "description": "Web search, page reading and deep research across configured providers.",
+  "author": {
+    "name": "ImmuneFOMO",
+    "url": "https://github.com/ImmuneFOMO"
+  },
+  "homepage": "https://fetchira.dev",
+  "repository": "https://github.com/ImmuneFOMO/fetchira",
+  "license": "Apache-2.0",
+  "keywords": [
+    "mcp",
+    "web-search",
+    "scraping",
+    "research"
+  ],
+  "icon": "./logo.png"
+}
