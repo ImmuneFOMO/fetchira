@@ -22,6 +22,8 @@ pub struct Identity {
     pub(crate) origin: String,
     webauthn: Webauthn,
     pub(crate) pool: SqlitePool,
+    pub(crate) node_control: std::sync::atomic::AtomicBool,
+    node_lifecycle: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     pending: Mutex<Challenges>,
     pub(super) password_login: crate::hosted::PasswordLogin,
     pub(super) dummy_password: String,
@@ -76,6 +78,8 @@ impl Identity {
             WebauthnBuilder::new(public.host_str().context("missing RP ID")?, public)?.build()?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
+            .idle_timeout(None)
+            .max_lifetime(None)
             .connect_with(
                 SqliteConnectOptions::new()
                     .filename(path)
@@ -128,6 +132,8 @@ impl Identity {
             tokio::task::spawn_blocking(|| auth::hash_password(&random())).await??;
         Ok(Arc::new(Self {
             origin,
+            node_control: Default::default(),
+            node_lifecycle: Default::default(),
             webauthn,
             pool,
             pending: Default::default(),
@@ -622,6 +628,95 @@ async fn active_subject(
     .await?)
 }
 
+impl Identity {
+    pub(crate) fn node_lifecycle(&self, tenant: &str) -> Arc<Mutex<()>> {
+        self.node_lifecycle
+            .lock()
+            .unwrap()
+            .entry(tenant.to_string())
+            .or_default()
+            .clone()
+    }
+    pub(crate) async fn node_admits(&self, tenant: &str, export: bool) -> anyhow::Result<bool> {
+        if !self.node_control.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(true);
+        }
+        let row = sqlx::query("SELECT readiness,pending,fresh,body FROM node.tenants WHERE id=? AND NOT EXISTS(SELECT 1 FROM node.tombstones WHERE id=?)")
+            .bind(tenant).bind(tenant).fetch_optional(&self.pool).await?;
+        use sqlx::Row;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        if row.get::<bool, _>("pending") || !row.get::<bool, _>("fresh") {
+            return Ok(false);
+        }
+        let body: serde_json::Value = serde_json::from_str(&row.get::<String, _>("body"))?;
+        let now = Utc::now().timestamp();
+        if body["delete_at"].as_i64().is_some_and(|end| end <= now) {
+            return Ok(false);
+        }
+        let readiness: String = row.get("readiness");
+        if body["service_until"].as_i64().is_some_and(|end| end <= now)
+            && readiness != "export_only"
+        {
+            return Ok(false);
+        }
+        Ok(if readiness == "export_only" {
+            export
+        } else {
+            matches!(readiness.as_str(), "ready" | "unclaimed")
+        })
+    }
+    pub(crate) async fn delete_tenant_identity(&self, tenant: &str) -> anyhow::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for statement in [
+            "DELETE FROM credential WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM session WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM recovery WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM reviewer_password WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM member_usage WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM identity_grant WHERE tenant=?",
+            "DELETE FROM pending_worker_revocation WHERE tenant=?",
+            "DELETE FROM subject WHERE tenant=?",
+            "DELETE FROM invitation WHERE tenant=?",
+            "DELETE FROM voucher WHERE tenant=?",
+            "DELETE FROM entitlement WHERE tenant=?",
+            "DELETE FROM tenant_admission WHERE tenant=?",
+            "DELETE FROM reviewer_tenant WHERE tenant=?",
+        ] { sqlx::query(statement).bind(tenant).execute(&mut *tx).await?; }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn revoke_tenant(&self, tenant: &str) -> anyhow::Result<()> {
+        let _guard = self.admissions.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let subjects: Vec<String> = sqlx::query_scalar("SELECT id FROM subject WHERE tenant=?")
+            .bind(tenant)
+            .fetch_all(&mut *tx)
+            .await?;
+        for statement in [
+            "UPDATE subject SET removed=1,generation=generation+1 WHERE tenant=? AND removed=0",
+            "UPDATE identity_grant SET revoked=1 WHERE tenant=?",
+            "DELETE FROM session WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM recovery WHERE subject IN (SELECT id FROM subject WHERE tenant=?)",
+            "DELETE FROM voucher WHERE tenant=?",
+            "DELETE FROM invitation WHERE tenant=?",
+            "INSERT OR IGNORE INTO pending_worker_revocation(tenant,subject) SELECT tenant,id FROM subject WHERE tenant=?",
+        ] { sqlx::query(statement).bind(tenant).execute(&mut *tx).await?; }
+        tx.commit().await?;
+        for subject in &subjects {
+            self.active.cancel(subject);
+        }
+        drop(_guard);
+        for subject in subjects {
+            self.active.wait(&subject).await;
+        }
+        self.retry_worker_revocations().await?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +977,41 @@ mod tests {
         assert!(st.recover(&codes[0]).await.is_err());
         assert!(login(&st, &mut first, &subject).await.is_err());
         assert!(login(&st, &mut second, &subject).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn deletion_purges_identity_but_revocation_preserves_credentials() {
+        let st = identity().await;
+        let mut device = SoftPasskey::new(true);
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let (subject, token) = claim(&st, &mut device, link.split_once('#').unwrap().1)
+            .await
+            .unwrap();
+        st.recovery_codes(&token).await.unwrap();
+        sqlx::query("INSERT INTO member_usage VALUES (?,'2026-11-29',1)")
+            .bind(&subject)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        st.revoke_tenant("tenant").await.unwrap();
+        assert_eq!(st.keys(&subject).await.unwrap().len(), 1);
+        st.delete_tenant_identity("tenant").await.unwrap();
+        st.delete_tenant_identity("tenant").await.unwrap();
+        for table in [
+            "subject",
+            "credential",
+            "session",
+            "recovery",
+            "entitlement",
+            "member_usage",
+        ] {
+            let count: i64 =
+                sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+                    .fetch_one(&st.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
     }
 
     #[tokio::test]

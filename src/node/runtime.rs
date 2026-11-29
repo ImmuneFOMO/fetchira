@@ -439,7 +439,7 @@ impl Settings {
         ensure!(crate::gateway::proxy::valid_tenant(id), "invalid tenant ID");
         self.allocation(true)?;
         let directory = self.data_root.join(id);
-        ensure!(!directory.exists(), "tenant already exists");
+        let existing = directory.join("tenant.json").try_exists()?;
         let mut used = Vec::new();
         for entry in std::fs::read_dir(&self.data_root)? {
             let entry = entry?;
@@ -455,12 +455,16 @@ impl Settings {
                 used.push(record.slot);
             }
         }
-        let slot = (0..self.slots)
-            .find(|slot| !used.contains(slot))
-            .context("tenant capacity exhausted")?;
+        let slot = if existing {
+            self.record(id)?.slot
+        } else {
+            (0..self.slots)
+                .find(|slot| !used.contains(slot))
+                .context("tenant capacity exhausted")?
+        };
         private_dir(&directory)?;
         // Persist the allocation first so a failed provision cannot reuse its mappings.
-        {
+        if !existing {
             use std::{io::Write, os::unix::fs::OpenOptionsExt};
             let mut record = std::fs::OpenOptions::new()
                 .create_new(true)
@@ -482,17 +486,32 @@ impl Settings {
         let socket_dir = self.socket_root.join(id);
         private_dir(&socket_dir)?;
         chown(&socket_dir, self.gateway_uid)?;
-        execute(self.podman().args([
-            "network",
-            "create",
-            "--driver=bridge",
-            "--interface-name",
-            &Self::bridge(slot),
-            "--subnet",
-            &Self::subnet(slot),
-            "--disable-dns",
-            &Self::network(slot),
-        ]))?;
+        self.ensure_network(slot)
+    }
+
+    pub(super) fn ensure_network(&self, slot: u32) -> Result<()> {
+        let exists = output(
+            self.podman()
+                .args(["network", "exists", &Self::network(slot)]),
+            &[],
+            std::time::Duration::from_secs(30),
+        )?
+        .status;
+        if exists.code() == Some(1) {
+            execute(self.podman().args([
+                "network",
+                "create",
+                "--driver=bridge",
+                "--interface-name",
+                &Self::bridge(slot),
+                "--subnet",
+                &Self::subnet(slot),
+                "--disable-dns",
+                &Self::network(slot),
+            ]))?;
+        } else {
+            ensure!(exists.success(), "cannot inspect tenant network");
+        }
         Ok(())
     }
 
@@ -590,6 +609,10 @@ impl Settings {
     }
 
     pub fn start(&self, id: &str) -> Result<()> {
+        self.start_mode(id, false)
+    }
+
+    pub(super) fn start_mode(&self, id: &str, export: bool) -> Result<()> {
         use std::os::{
             fd::AsRawFd,
             unix::{
@@ -626,7 +649,15 @@ impl Settings {
                     &Self::name(id),
                 ]))? == "true"
                 {
-                    return Ok(());
+                    let mode = execute(self.podman().args([
+                        "inspect",
+                        "--format={{ index .Config.Labels \"fetchira.export\" }}",
+                        &Self::name(id),
+                    ]))?;
+                    if (mode == "true") == export {
+                        return Ok(());
+                    }
+                    self.stop_locked(id)?;
                 }
                 execute(self.podman().args(["rm", &Self::name(id)]))?;
             }
@@ -653,7 +684,16 @@ impl Settings {
             chown(&socket, self.gateway_uid)?;
             let fd = listener.as_raw_fd();
             let mut command = self.podman();
-            command.args(self.flags(id, tenant.slot)?);
+            let mut flags = self.flags(id, tenant.slot)?;
+            let position = flags.len() - 2;
+            flags.splice(
+                position..position,
+                [
+                    format!("--label=fetchira.export={export}"),
+                    format!("--env=FETCHIRA_EXPORT_ONLY={}", u8::from(export)),
+                ],
+            );
+            command.args(flags);
             unsafe {
                 command.pre_exec(move || {
                     if libc::dup2(fd, 3) == -1 || libc::fcntl(3, libc::F_SETFD, 0) == -1 {

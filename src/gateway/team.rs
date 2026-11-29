@@ -176,12 +176,13 @@ impl Identity {
         let member = self.member(&subject).await?;
         ensure!(member.role == "owner", "owner required");
         if fresh {
-            let valid: bool =
-                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session WHERE hash=? AND uv>?)")
-                    .bind(auth::hash_key(token))
-                    .bind(Utc::now().timestamp() - 300)
-                    .fetch_one(&self.pool)
-                    .await?;
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE hash=? AND uv>? AND kind='passkey')",
+            )
+            .bind(auth::hash_key(token))
+            .bind(Utc::now().timestamp() - 300)
+            .fetch_one(&self.pool)
+            .await?;
             ensure!(valid, "fresh verification required");
         }
         Ok(member)

@@ -58,6 +58,7 @@ struct Tenant {
     gate: tokio::sync::Mutex<()>,
     stopping: AtomicBool,
     reconciled: AtomicBool,
+    export: AtomicBool,
     queue: Arc<tokio::sync::Semaphore>,
     activity: Arc<Activity>,
     last: Mutex<Instant>,
@@ -117,6 +118,7 @@ impl Scheduler {
                     gate: Default::default(),
                     stopping: Default::default(),
                     reconciled: Default::default(),
+                    export: Default::default(),
                     queue: Arc::new(tokio::sync::Semaphore::new(4)),
                     activity: Default::default(),
                     last: Mutex::new(Instant::now()),
@@ -179,6 +181,9 @@ impl Scheduler {
         result
     }
     pub(crate) async fn ready(&self, id: &str) -> anyhow::Result<Lease> {
+        self.ready_mode(id, false).await
+    }
+    pub(crate) async fn ready_mode(&self, id: &str, export: bool) -> anyhow::Result<Lease> {
         anyhow::ensure!(crate::gateway::proxy::valid_tenant(id), "invalid tenant");
         let tenant = self.tenant(id);
         let _queue = tenant.queue.clone().try_acquire_owned()?;
@@ -186,14 +191,16 @@ impl Scheduler {
             let _gate = tenant.gate.lock().await;
             if !tenant.reconciled.load(Ordering::SeqCst)
                 || tenant.stopping.load(Ordering::SeqCst)
+                || tenant.export.load(Ordering::SeqCst) != export
                 || !self.health(id).await
             {
                 tenant.reconciled.store(false, Ordering::SeqCst);
-                let mut reply = self.control("start", id).await?;
+                let command = if export { "start-export" } else { "start" };
+                let mut reply = self.control(command, id).await?;
                 if reply == "capacity" {
                     let _eviction = self.eviction.lock().await;
                     if self.evict(id).await {
-                        reply = self.control("start", id).await?;
+                        reply = self.control(command, id).await?;
                     }
                 }
                 anyhow::ensure!(reply == "running", "worker unavailable");
@@ -202,6 +209,7 @@ impl Scheduler {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
+            tenant.export.store(export, Ordering::SeqCst);
             tenant.reconciled.store(true, Ordering::SeqCst);
             *tenant.last.lock().unwrap() = Instant::now();
             Ok(tenant.activity.enter())
@@ -410,6 +418,32 @@ mod tests {
             }
         })
     }
+    #[tokio::test]
+    async fn export_mode_switches_even_with_a_healthy_socket() {
+        let root = PathBuf::from(format!("/tmp/sched-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let s = scheduler(root.clone(), Duration::from_secs(2));
+        let task = worker(&root, "tenant", false).await;
+        let listener = tokio::net::UnixListener::bind(&s.control).unwrap();
+        let supervisor = tokio::spawn(async move {
+            for expected in ["start-export tenant", "start tenant"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut command = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut command)
+                    .await
+                    .unwrap();
+                assert_eq!(command.trim(), expected);
+                stream.write_all(b"running\n").await.unwrap();
+            }
+        });
+        drop(s.ready_mode("tenant", true).await.unwrap());
+        drop(s.ready("tenant").await.unwrap());
+        supervisor.await.unwrap();
+        task.abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn capacity_evicts_lru_idle_tenant() {
         let root = PathBuf::from(format!("/tmp/sched-{}", rand::random::<u64>()));

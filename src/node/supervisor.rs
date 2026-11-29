@@ -148,14 +148,52 @@ pub async fn command(args: Vec<String>) -> Result<()> {
                     "invalid command"
                 );
                 let (op, id) = (words[0], words[1].to_string());
-                ensure!(matches!(op, "start" | "stop" | "status"), "invalid command");
+                ensure!(
+                    matches!(
+                        op,
+                        "start"
+                            | "start-export"
+                            | "stop"
+                            | "status"
+                            | "create-personal"
+                            | "create-team"
+                            | "resume-personal"
+                            | "resume-team"
+                            | "delete"
+                            | "unfence"
+                    ),
+                    "invalid command"
+                );
                 let gate = gates.lock().await.entry(id.clone()).or_default().clone();
                 let _gate = gate.lock().await;
-                let _start = if op == "start" {
+                if matches!(op, "start" | "start-export" | "stop" | "status") {
+                    let (probe, tenant) = (settings.clone(), id.clone());
+                    tokio::task::spawn_blocking(move || probe.record(&tenant)).await??;
+                }
+                let _start = if matches!(op, "start" | "start-export") {
                     Some(starts.acquire().await?)
                 } else {
                     None
                 };
+                if !matches!(op, "start" | "start-export" | "stop" | "status") {
+                    ensure!(
+                        id.len() == 32
+                            && id
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                        "invalid tenant ID"
+                    );
+                    let operation = op.to_string();
+                    let tenant = id.clone();
+                    let reply = tokio::task::spawn_blocking(move || {
+                        super::control_runtime::execute(&settings, &operation, &tenant)
+                    })
+                    .await??;
+                    if op == "delete" {
+                        active.lock().await.running.remove(&id);
+                    }
+                    return Ok(reply);
+                }
                 let probe = settings.clone();
                 let tenant = id.clone();
                 let status = tokio::task::spawn_blocking(move || probe.status(&tenant)).await?;
@@ -166,10 +204,10 @@ pub async fn command(args: Vec<String>) -> Result<()> {
                 } else {
                     state.running.remove(&id);
                 }
-                if op == "start" {
+                if matches!(op, "start" | "start-export") {
                     status?;
                 }
-                if op == "start" && !state.reserve(&settings, &id, cap)? {
+                if matches!(op, "start" | "start-export") && !state.reserve(&settings, &id, cap)? {
                     return Ok::<_, anyhow::Error>("capacity".to_string());
                 }
                 drop(state);
@@ -177,7 +215,9 @@ pub async fn command(args: Vec<String>) -> Result<()> {
                 let tenant = id.clone();
                 let probe = settings.clone();
                 let result = tokio::task::spawn_blocking(move || match operation.as_str() {
-                    "start" => settings.start(&tenant).map(|()| "running".to_string()),
+                    "start" | "start-export" => settings
+                        .start_mode(&tenant, operation == "start-export")
+                        .map(|()| "running".to_string()),
                     "stop" => settings.stop(&tenant).map(|()| "stopped".to_string()),
                     _ => settings.status(&tenant),
                 })
@@ -192,7 +232,7 @@ pub async fn command(args: Vec<String>) -> Result<()> {
                     state.running.insert(id.clone());
                 }
                 let result = result?;
-                if op == "start" {
+                if matches!(op, "start" | "start-export") {
                     state.running.insert(id);
                 } else if op == "stop" {
                     state.running.remove(&id);

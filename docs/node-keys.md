@@ -3,7 +3,12 @@
 The JSON registry API in `node::keys` generates independent 32-byte credential
 keys and backup passwords. `Registry::create` returns a recovery-key-wrapped
 `TenantKeys` record: save that record and its tenant ID outside the node, in the
-operator vault. Keep the independent 32-byte recovery key offline. Recovery uses
+operator vault. The registry API accepts an independent 32-byte recovery key;
+keep that key offline
+when using this API directly. The node management provisioning path currently
+passes the online wrapping key for both arguments. Its disk-loss recovery instead
+requires the separately vaulted wrapping key and the offline-certificate recovery
+archive described in the [hosted node runbook](cloud-node.md). Direct API recovery uses
 `TenantKeys::unwrap(tenant, 1, recovery_key)` and needs no original registry.
 Keep the registry on the encrypted data filesystem. Rotation unwraps every record
 before replacing the in-memory registry; save it only after successful rotation.

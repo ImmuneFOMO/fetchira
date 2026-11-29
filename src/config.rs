@@ -530,6 +530,10 @@ fn validate_public_url(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+pub(crate) fn export_worker() -> bool {
+    hosted_worker() && std::env::var("FETCHIRA_EXPORT_ONLY").as_deref() == Ok("1")
+}
+
 pub fn hosted_worker() -> bool {
     static WORKER: LazyLock<bool> =
         LazyLock::new(|| match std::env::var_os("FETCHIRA_HOSTED_WORKER") {

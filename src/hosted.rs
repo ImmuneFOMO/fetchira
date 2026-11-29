@@ -274,6 +274,9 @@ async fn run_inner(
     } else {
         None
     };
+    if let Some(identity) = &identity {
+        crate::node::control::start(identity.clone(), home).await?;
+    }
     let worker = config::hosted_worker()
         .then(crate::gateway::proxy::Worker::load)
         .transpose()?;
@@ -299,7 +302,7 @@ async fn run_inner(
         .map(|url| Arc::new(oauth::OAuthState::new(url.origin().ascii_serialization())));
     crate::web::require_browser()?;
     let config_path = home.join("fetchira.toml");
-    let cfg = if identity.is_some() {
+    let cfg = if identity.is_some() || config::export_worker() {
         config::Config::default()
     } else {
         config::load_hosted(&config_path)?
@@ -308,7 +311,9 @@ async fn run_inner(
     crate::hosted_update::check_database(&db_path).await?;
     let store = Store::open(&db_path).await?;
     store.expire_worker_logs().await?;
-    store.recover_research_jobs().await?;
+    if !config::export_worker() {
+        store.recover_research_jobs().await?;
+    }
     let router = Arc::new(if identity.is_some() {
         Router::from_parts(vec![], store.clone())
     } else {
@@ -357,7 +362,7 @@ async fn run_inner(
         db_path,
     };
 
-    if state.identity.is_none() {
+    if state.identity.is_none() && !config::export_worker() {
         let home = home.to_path_buf();
         let store = store.clone();
         spawn_background(&state, async move {
@@ -365,7 +370,7 @@ async fn run_inner(
         });
     }
 
-    {
+    if !config::export_worker() {
         let state = state.clone();
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(60));
@@ -2397,11 +2402,27 @@ fn worker_audit_response(response: Response, audit: WorkerAudit) -> Response {
     Response::from_parts(parts, axum::body::Body::from_stream(stream))
 }
 
+fn export_worker_route(method: &axum::http::Method, path: &str) -> bool {
+    matches!(
+        (method, path),
+        (
+            &axum::http::Method::POST,
+            "/settings/export" | "/internal/revoke-subject"
+        ) | (
+            &axum::http::Method::GET,
+            "/healthz" | "/readyz" | "/internal/status"
+        )
+    )
+}
+
 async fn authenticate_inner(
     State(state): State<HostedState>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
+    if config::export_worker() && !export_worker_route(req.method(), req.uri().path()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if state.socket_root.is_some() {
         if !transport::public(req.uri().path()) {
             return transport::gateway(&state, req).await;
@@ -2928,6 +2949,16 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    #[test]
+    fn export_worker_routes_exclude_execution() {
+        use axum::http::Method;
+        assert!(export_worker_route(&Method::POST, "/settings/export"));
+        assert!(export_worker_route(&Method::GET, "/internal/status"));
+        assert!(!export_worker_route(&Method::POST, "/mcp"));
+        assert!(!export_worker_route(&Method::GET, "/settings/export"));
+        assert!(!export_worker_route(&Method::POST, "/settings/key"));
+    }
 
     #[tokio::test]
     async fn worker_audit_completions() {

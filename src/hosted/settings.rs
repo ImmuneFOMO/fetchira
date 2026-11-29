@@ -249,12 +249,44 @@ struct ExportForm {
     include_credentials: bool,
 }
 
+fn fresh_export(export_only: bool, context: &crate::gateway::proxy::Context) -> bool {
+    export_only
+        && context.role == "owner"
+        && context
+            .scopes
+            .iter()
+            .any(|scope| scope == crate::gateway::proxy::EXPORT_SCOPE)
+}
+
 async fn export(
     State(st): State<HostedState>,
+    context: Option<axum::Extension<crate::gateway::proxy::Context>>,
     mut headers: HeaderMap,
     axum::Form(input): axum::Form<ExportForm>,
 ) -> Response {
     if st.worker.is_none() || st.identity.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if config::export_worker() {
+        if browser_origin(&st, &headers).is_err()
+            || !context.is_some_and(|context| fresh_export(true, &context))
+        {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        return super::export::download(
+            st,
+            super::export::Options {
+                include_credentials: input.include_credentials,
+            },
+        )
+        .await;
+    }
+    if context.is_some_and(|context| {
+        context
+            .scopes
+            .iter()
+            .any(|scope| scope == crate::gateway::proxy::EXPORT_SCOPE)
+    }) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let id = match browser_session(&st, &headers) {
@@ -335,6 +367,25 @@ async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_assertion_requires_owner_and_internal_scope() {
+        let mut context: crate::gateway::proxy::Context = serde_json::from_value(json!({
+            "tenant":"tenant", "subject":"owner", "role":"owner", "scopes":["accounts:manage"],
+            "generation":0, "request_id":"a".repeat(32), "expires":i64::MAX,
+            "credential":"", "tenant_concurrency_limit":2
+        }))
+        .unwrap();
+        assert!(!fresh_export(true, &context));
+        context
+            .scopes
+            .push(crate::gateway::proxy::EXPORT_SCOPE.into());
+        assert!(fresh_export(true, &context));
+        assert!(!fresh_export(false, &context));
+        context.role = "member".into();
+        assert!(!fresh_export(true, &context));
+    }
+
     use axum::body::{to_bytes, Body};
     use tower::ServiceExt;
 
@@ -466,6 +517,26 @@ mod tests {
                 StatusCode::FORBIDDEN
             );
         }
+        let mut scoped = post(
+            "/settings/export",
+            &cookie,
+            &csrf,
+            "https://settings.example",
+            json!({}),
+        );
+        scoped.extensions_mut().insert(
+            serde_json::from_value::<crate::gateway::proxy::Context>(json!({
+                "tenant":"tenant", "subject":"owner", "role":"owner",
+                "scopes":["accounts:manage", crate::gateway::proxy::EXPORT_SCOPE],
+                "generation":0, "request_id":"a".repeat(32), "expires":i64::MAX,
+                "credential":"", "tenant_concurrency_limit":2
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            app(&st).oneshot(scoped).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
         st.worker = None;
         assert_eq!(
             app(&st)

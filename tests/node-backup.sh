@@ -235,7 +235,10 @@ backup run personal
 printf 'fixture fence\n' > "$base/data/tenants/.fenced-personal"
 [[ $(control 'start personal') == error ]] || { echo 'FAIL fenced wake accepted'; exit 1; }
 backup unfence personal
+[[ $(control 'start-export personal') == running ]] || { echo 'FAIL export worker start'; exit 1; }
+[[ $(p inspect --format '{{ index .Config.Labels "fetchira.export" }}' fetchira-personal) == true ]] || { echo 'FAIL export worker mode'; exit 1; }
 [[ $(control 'start personal') == running ]] || { echo 'FAIL wake after unfence'; exit 1; }
+[[ $(p inspect --format '{{ index .Config.Labels "fetchira.export" }}' fetchira-personal) == false ]] || { echo 'FAIL ordinary worker mode after export'; exit 1; }
 [[ $(control 'stop personal') == stopped ]] || { echo 'FAIL stop personal'; exit 1; }
 kill "$supervisor_pid"
 wait "$supervisor_pid" || true
@@ -352,3 +355,4 @@ backup purge personal
 [[ ! -e $base/repositories/personal ]] || { echo 'FAIL purge retained repository'; exit 1; }
 if backup restore personal latest >/dev/null 2>&1; then echo 'FAIL purged archive restored'; exit 1; fi
 echo 'PASS idempotent purge prevents restore'
+python3 "$(dirname "$0")/node-delete-races.py" "$FETCHIRA_BIN" "$base" "$gateway"

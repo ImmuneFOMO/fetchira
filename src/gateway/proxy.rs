@@ -15,6 +15,8 @@ pub(crate) const STATUS_SCOPE: &str = "internal:status";
 pub(crate) const REVOKE_PATH: &str = "/internal/revoke-subject";
 pub(crate) const REVOKE_SCOPE: &str = "internal:revoke-subject";
 
+pub(crate) const EXPORT_SCOPE: &str = "internal:fresh-owner-export";
+
 pub(crate) const HEADER: &str = "x-fetchira-context";
 
 #[derive(Clone, Serialize, Deserialize)]

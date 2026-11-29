@@ -15,7 +15,7 @@ verified immutable digests of the loaded images):
   "restic_image": "docker.io/restic/restic@sha256:REPLACE",
   "rclone_image": "docker.io/rclone/rclone@sha256:REPLACE",
   "registry": "/data/fetchira/registry.json",
-  "wrapping_key": "/run/fetchira/unlock/wrapping.key",
+  "wrapping_key": "/run/fetchira-unlock/keys/wrapping.key",
   "wrapping_version": 1,
   "repositories": "/data/fetchira/repositories",
   "identity_db": "/data/fetchira/gateway/identity.db",
@@ -76,8 +76,9 @@ subject generations; passkeys remain. Worker setup tokens and transport sessions
 exist only in memory and are replaced on restart. Upstream provider credentials and
 provider cookie sessions remain encrypted for recovery.
 
-Recovery snapshots contain only the identity SQLite snapshot and wrapped-key
-registry. OpenSSL CMS encrypts to the offline RSA recovery certificate with
+Recovery snapshots contain the identity SQLite snapshot, wrapped-key registry
+and `node.db` when present. OpenSSL CMS encrypts to the offline RSA recovery
+certificate with
 AES-256-GCM; the executable is checked against the configured SHA-256 pin before
 use. The recipient certificate is checked against `recovery_certificate_sha256`,
 the lowercase SHA-256 of its DER encoding, before each encryption. Obtain it

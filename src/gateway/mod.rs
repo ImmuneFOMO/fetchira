@@ -50,6 +50,7 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(
         .route("/identity/team/action", post(team_action))
         .route("/identity/login", get(page))
         .route("/identity/factors", get(page))
+        .route("/identity/export", get(export_page))
         .route("/identity/register/start", post(register_start))
         .route("/identity/register/finish", post(register_finish))
         .route("/identity/login/start", post(login_start))
@@ -122,6 +123,31 @@ async fn page(State(st): State<Arc<Identity>>, headers: HeaderMap) -> Response {
     {
         response.headers_mut().append("set-cookie", cookie);
     }
+    response
+}
+
+async fn export_page(State(st): State<Arc<Identity>>, headers: HeaderMap) -> Response {
+    let Ok(member) = st.owner(&session(&headers).unwrap_or_default(), true).await else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    if !st.node_admits(&member.tenant, true).await.unwrap_or(false) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let token = session(&headers).unwrap_or_default();
+    let mut response = page(State(st), headers).await;
+    let csrf = response
+        .headers()
+        .get("set-cookie")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| {
+            h.split_once('=')
+                .map(|(_, v)| v.split(';').next().unwrap_or_default())
+        })
+        .unwrap_or_default()
+        .to_string();
+    let csrf = export_csrf(&csrf, &token);
+    let html = format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><title>Export account</title><h1>Export account</h1><form method=\"post\" action=\"/t/{}/settings/export\"><input type=\"hidden\" name=\"csrf\" value=\"{csrf}\"><label><input type=\"checkbox\" name=\"include_credentials\" value=\"true\">Include provider credentials</label><button>Download export</button></form></html>", member.tenant);
+    *response.body_mut() = axum::body::Body::from(html);
     response
 }
 
@@ -453,6 +479,10 @@ async fn team_action(
         }
         .await,
     )
+}
+
+pub(crate) fn export_csrf(csrf: &str, session: &str) -> String {
+    crate::auth::hash_key(&format!("{csrf}:{}", crate::auth::hash_key(session)))
 }
 
 pub(crate) fn mutation(identity: &Identity, headers: &HeaderMap) -> bool {

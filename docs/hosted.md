@@ -10,7 +10,7 @@ Research payloads are excluded from debug capture even when enabled. Job results
 
 Setting `FETCHIRA_PUBLIC_URL=https://host[:port]` turns on OAuth and restricts MCP Host headers to that hostname and loopback hosts. Without it, Host validation remains open for compatibility. Browser Origins must match that exact public origin, or a loopback HTTP(S) origin when unset; requests without Origin are accepted.
 
-There is no signup, billing or multi-owner tenancy: one administrator owns the server and issues scoped keys to trusted users.
+The standalone deployments below have one administrator who issues scoped keys to trusted users. For the managed service with isolated per-tenant workers and a separate control plane, use the [hosted node runbook](cloud-node.md). Signup and billing are outside this repository.
 
 ## HTTP tool profiles
 

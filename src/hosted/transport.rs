@@ -19,6 +19,54 @@ pub(super) async fn gateway(st: &HostedState, req: Request<axum::body::Body>) ->
     response
 }
 
+async fn export_mutation(
+    identity: &crate::gateway::identity::Identity,
+    req: &mut Request<axum::body::Body>,
+) -> bool {
+    let mut headers = req.headers().clone();
+    if !headers.contains_key("x-csrf-token") {
+        let body = std::mem::replace(req.body_mut(), axum::body::Body::empty());
+        let Ok(body) = axum::body::to_bytes(body, 4096).await else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&body) else {
+            return false;
+        };
+        let mut form = reqwest::Url::parse("http://localhost/").unwrap();
+        form.set_query(Some(text));
+        let fields: Vec<_> = form
+            .query_pairs()
+            .filter(|(key, _)| key == "csrf")
+            .collect();
+        if fields.len() == 1 {
+            if let Ok(token) = fields[0].1.parse() {
+                headers.insert("x-csrf-token", token);
+            }
+        }
+        *req.body_mut() = axum::body::Body::from(body);
+    }
+    let Some(csrf) = crate::gateway::cookie(&headers, "__Host-fetchira_csrf") else {
+        return false;
+    };
+    let Some(session) = crate::gateway::session(&headers) else {
+        return false;
+    };
+    if !headers
+        .get("x-csrf-token")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|token| {
+            auth::constant_time_eq(token, &crate::gateway::export_csrf(&csrf, &session))
+        })
+    {
+        return false;
+    }
+    let Ok(csrf) = csrf.parse() else {
+        return false;
+    };
+    headers.insert("x-csrf-token", csrf);
+    crate::gateway::mutation(identity, &headers)
+}
+
 async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Response {
     let identity = st.identity.as_ref().unwrap();
     let path = req.uri().path().to_string();
@@ -91,6 +139,19 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
     if !proxy::valid_tenant(&member.tenant) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let gate = identity.node_lifecycle(&member.tenant);
+    let lifecycle = match tokio::time::timeout(Duration::from_secs(1), gate.lock()).await {
+        Ok(guard) => guard,
+        Err(_) => return proxy::unavailable(),
+    };
+    let export = settings.is_some_and(|(_, tail)| tail == "settings/export");
+    if !identity
+        .node_admits(&member.tenant, export)
+        .await
+        .unwrap_or(false)
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let admission = tokio::time::timeout(Duration::from_secs(1), async {
         if settings.is_some() {
             match identity.admit_settings(&member.tenant).await? {
@@ -110,7 +171,7 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
         Ok(Ok(Err(retry))) => return rate_limited("Tenant quota exceeded", retry, None),
         _ => return proxy::unavailable(),
     };
-    let context = Context {
+    let mut context = Context {
         tenant: member.tenant,
         subject: member.subject,
         role: member.role,
@@ -143,13 +204,30 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
         None
     };
     let activity = if let Some(scheduler) = &st.scheduler {
-        match scheduler.ready(&context.tenant).await {
+        let export_only = export
+            && !identity
+                .node_admits(&context.tenant, false)
+                .await
+                .unwrap_or(false);
+        if export_only && !export_mutation(identity, &mut req).await {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+        if export_only {
+            context.scopes.push(proxy::EXPORT_SCOPE.into());
+        }
+        let ready = if export_only {
+            scheduler.ready_mode(&context.tenant, true).await
+        } else {
+            scheduler.ready(&context.tenant).await
+        };
+        match ready {
             Ok(lease) => Some(lease),
             Err(_) => return crate::node::scheduler::unavailable(),
         }
     } else {
         None
     };
+    drop(lifecycle);
     let watcher = CancellationToken::new();
     let lifetime = watcher.clone();
     let watch_state = st.clone();
@@ -238,6 +316,7 @@ pub(super) fn public(path: &str) -> bool {
                 | "/identity/recovery/codes"
                 | "/identity/recovery/use"
                 | "/identity/logout"
+                | "/identity/export"
                 | "/oauth/authorize"
                 | "/oauth/token"
                 | "/oauth/register"
@@ -320,6 +399,53 @@ mod tests {
             .register_finish("browser", &id, Some(voucher), &credential)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn export_form_checks_identity_csrf_and_preserves_body() {
+        let identity = crate::gateway::identity::Identity::open(
+            Path::new(":memory:"),
+            &"https://gateway.example".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let csrf = crate::gateway::identity::random();
+        let token = crate::gateway::export_csrf(&csrf, "session");
+        for (origin, body, valid) in [
+            (
+                "https://gateway.example",
+                format!("csrf={token}&include_credentials=false"),
+                true,
+            ),
+            ("https://other.example", format!("csrf={token}"), false),
+            ("https://gateway.example", "csrf=wrong".into(), false),
+            (
+                "https://gateway.example",
+                format!(
+                    "csrf={}",
+                    crate::gateway::export_csrf(&csrf, "previous-session")
+                ),
+                false,
+            ),
+            (
+                "https://gateway.example",
+                format!("csrf={token}&csrf={csrf}"),
+                false,
+            ),
+        ] {
+            let mut req = Request::builder()
+                .method("POST")
+                .uri("/settings/export")
+                .header("origin", origin)
+                .header(
+                    "cookie",
+                    format!("__Host-fetchira_csrf={csrf}; __Host-fetchira_session=session"),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap();
+            assert_eq!(export_mutation(&identity, &mut req).await, valid);
+            assert_eq!(to_bytes(req.into_body(), 4096).await.unwrap(), body);
+        }
     }
 
     #[tokio::test]
@@ -622,6 +748,23 @@ mod tests {
                 gateway(&st, request(path, &owner)).await.status(),
                 StatusCode::FORBIDDEN
             );
+        }
+        use base64::Engine;
+        let forged_context = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "tenant":"tenant", "subject":"owner", "role":"owner",
+                "scopes":["accounts:manage", proxy::EXPORT_SCOPE], "generation":0,
+                "request_id":"a".repeat(32), "expires":i64::MAX,
+                "credential":"", "tenant_concurrency_limit":2
+            }))
+            .unwrap(),
+        );
+        for token in [&member, &"forged-session".to_string()] {
+            let mut forged = request("/t/tenant/settings/export", token);
+            forged
+                .headers_mut()
+                .insert(proxy::HEADER, forged_context.parse().unwrap());
+            assert_eq!(gateway(&st, forged).await.status(), StatusCode::FORBIDDEN);
         }
         for token in [&other, &member, &"expired".to_string()] {
             let response = gateway(&st, request("/t/tenant/settings/export", token)).await;

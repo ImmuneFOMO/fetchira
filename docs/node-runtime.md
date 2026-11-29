@@ -1,5 +1,8 @@
 # Tenant runtime
 
+For complete node installation, lifecycle and recovery, see the
+[hosted node runbook](cloud-node.md).
+
 The root-only runtime reads a root-owned JSON file that cannot be written by group
 or others. Create its directories before use; paths must be absolute, canonical,
 root-owned, and free of commas and colons. Keep data and the container store on
@@ -125,10 +128,12 @@ store, gateway user, and its temporary `fetchira-node` user and exclusive
 subuid/subgid reservation. It refuses an existing `fetchira-node` user or
 reservation. No manual reservation setup is needed. A static quota probe runs
 through an inherited descriptor as container UID 10001; live files are never
-allocated by host root. The fixture requires a real metadata endpoint accepting
-TCP at 169.254.169.254:80, as provided by the specified AWS VM. It derives the
-VPC resolver (VPC base + 2) using the host route interface and IMDSv2 VPC CIDR,
-and requires host TCP 53 reachability, plus a global host IPv6 address and route.
+allocated by host root. When a metadata endpoint is reachable at
+169.254.169.254:80, the fixture derives
+the VPC resolver (VPC base + 2) using the host route interface and IMDSv2 VPC CIDR,
+and checks host TCP 53 reachability before testing tenant denial. Metadata and
+VPC resolver controls skip when metadata is absent; the host IPv6 control skips
+without a global IPv6 route. Record skips and repeat on a suitable host.
 It also binds a
 host control listener on the fixture bridge at TCP 80. Do not run it alongside
 a production runtime.
@@ -196,3 +201,52 @@ supervisor wake.
 Interrupted backups use a separate `.backup-fenced-ID` marker. The next backup or
 operator unfence removes surviving backup helpers and abandoned scratch space
 before clearing that marker. This cleanup never clears a restore fence.
+
+## Private node management
+
+Set `FETCHIRA_NODE_CONTROL_CONFIG` in the gateway process to a JSON configuration:
+
+```json
+{
+  "listen": "10.50.0.2:9443",
+  "certificate": "/etc/fetchira/node.der",
+  "private_key": "/run/fetchira/node.pk8",
+  "client_ca": "/etc/fetchira/control-ca.der",
+  "client_fingerprints": ["<64 lowercase hexadecimal SHA-256 characters>"]
+}
+```
+
+The listener accepts private or loopback addresses only. Use WireGuard for node
+reachability. Certificates are X.509 DER and the private key is unencrypted DER.
+The control-plane PEM certificate must encode the same server leaf certificate.
+Client authentication requires both a valid client chain and an explicitly
+configured leaf fingerprint. TLS 1.2 and 1.3 are enabled. Connections are bounded
+to 32, last at most 20 seconds, and do not support HTTP keep-alive. The API never
+logs requests, links, payloads or arbitrary error messages.
+
+The gateway stores `node.db` beside `identity.db` on encrypted storage. It records
+validated operations, canonical hashes, results without vouchers, generations,
+filesystem intents and permanent tombstones. SQLite attaches it to the identity
+connection; the connection remains open for the gateway lifetime. Plaintext claim
+links remain in memory for at most 15 minutes and replay checks the current voucher
+hash. Status has only operation ID, generation, readiness and a fixed error.
+
+Set `FETCHIRA_NODE_BACKUP_CONFIG` in the root supervisor to the existing backup
+configuration path. Its gateway-only socket accepts fixed create/resume commands
+for Personal and Team, delete and backup reconciliation, alongside start/stop/status. No request
+can choose a path, image or command. Provisioning installs volume quotas and wrapped
+tenant keys. Deletion stops the worker, removes live/working data and current keys,
+purges the backup repository, removes the allocation and wrapped keys, then lets
+the gateway commit the tombstone. Pending intents retry after gateway restart.
+
+The gateway checks lifecycle state before waking a worker. Export-only admission
+requires the existing fresh passkey owner export route. Suspended exports start
+a separate worker mode that skips provider initialization, job recovery and
+background maintenance, and serves only export and internal health/revocation
+routes. It uses the same idle stop policy. Local maintenance enforces
+service/deletion dates independently of the control plane. Recovery archives include
+`node.db` when present. Full-node recovery marks its tenants as requiring a fresh
+operation; cached replies do not authorize restored traffic. Tenant restore fences
+are cleared only by explicit operator unfence after reconciliation; API resume
+and maintenance clean up backup fences and return unavailable while restore-fenced. Tombstones drive removal of any
+restored tenant data.

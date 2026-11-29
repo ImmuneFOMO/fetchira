@@ -14,7 +14,9 @@ minutes, are bound to the browser, and are consumed once; restart cancels them.
 
 The node control plane can call `Identity::open(path, public_url)` and
 `Identity::mint_voucher(tenant_id)` to obtain a claim link. This administrative
-function is not exposed over HTTP. Vouchers contain 256 random bits, are stored
+function is not a public HTTP route. The private node management API exposes
+create and reissue-claim operations; see the [node runbook](cloud-node.md).
+Vouchers contain 256 random bits, are stored
 only as hashes, expire after 15 minutes and are replaced on reissue. Claimed
 tenants cannot be reclaimed. The link is `/claim#voucher`; opening it does not
 consume it. Registration and redemption commit in one transaction.
@@ -101,8 +103,10 @@ The gateway's `usage.db` contains its OAuth and key state, never tenant payloads
 Configure the gateway with `FETCHIRA_TENANT_SOCKET_ROOT` pointing to an absolute
 private directory. Each tenant has `<root>/<tenant-id>/worker.sock`. Tenant IDs
 contain only ASCII letters, digits, `_` and `-`, with a maximum of 80 characters.
-Missing or unreachable sockets return 503 with `Retry-After: 1`; this transport
-does not start stopped workers.
+Socket-root mode requires `FETCHIRA_SUPERVISOR_SOCKET`. Authorized demand wakes
+stopped workers through the supervisor; missing or unreachable workers after the
+bounded readiness wait return 503 with `Retry-After: 1`. See
+[sleeping tenants](node-runtime.md#sleeping-tenants).
 
 Each worker runs `fetchira server` with:
 

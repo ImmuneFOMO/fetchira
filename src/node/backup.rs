@@ -131,7 +131,7 @@ fn remove_fence(settings: &Settings, path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn operation_lock(settings: &Settings, id: &str) -> Result<std::fs::File> {
+pub(super) fn operation_lock(settings: &Settings, id: &str) -> Result<std::fs::File> {
     marker(settings, id)?;
     file_lock(
         &settings
@@ -186,7 +186,7 @@ fn remove_helper(settings: &Settings, name: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn reconcile_backup(settings: &Settings, id: &str) -> Result<()> {
+pub(super) fn reconcile_backup(settings: &Settings, id: &str) -> Result<()> {
     let _tenant = settings.tenant_lock(id)?;
     settings.record(id)?;
     remove_helper(settings, &format!("fetchira.backup-{id}"), id)?;
@@ -203,6 +203,17 @@ fn reconcile_backup(settings: &Settings, id: &str) -> Result<()> {
         }
     }
     remove_fence(settings, &backup_marker(settings, id)?)
+}
+
+pub(super) fn reconcile(settings: &Settings, id: &str) -> Result<()> {
+    marker(settings, id)?;
+    let _operation = file_lock(
+        &settings
+            .data_root
+            .join(format!(".backup-operation-{id}.lock")),
+        true,
+    )?;
+    reconcile_backup(settings, id)
 }
 
 pub fn unfence(settings: &Settings, id: &str) -> Result<()> {
@@ -567,6 +578,7 @@ impl Config {
             unsafe { libc::chown(path.as_ptr(), uid, uid) } == 0,
             "storage key ownership failed"
         );
+        settings.ensure_network(tenant.slot)?;
         settings.policy()?;
         let invoke = |args: Vec<String>| -> Result<Vec<u8>> {
             let mut command = settings.podman();
@@ -958,6 +970,7 @@ impl Config {
             let mut builder = tar::Builder::new(file);
             builder.append_path_with_name(snapshot, "identity.db")?;
             builder.append_path_with_name(&self.registry, "registry.json")?;
+            super::control::archive_recovery(&mut builder, &stage, &self.identity_db).await?;
             builder.finish()?;
             drop(builder);
             let output = self
@@ -1010,7 +1023,7 @@ impl Config {
             let mut entry = entry?;
             let name = entry.path()?.to_string_lossy().into_owned();
             ensure!(
-                matches!(name.as_str(), "identity.db" | "registry.json")
+                matches!(name.as_str(), "identity.db" | "registry.json" | "node.db")
                     && entry.header().entry_type().is_file()
                     && !files.contains_key(&name),
                 "invalid recovery archive"
@@ -1019,7 +1032,11 @@ impl Config {
             entry.read_to_end(&mut bytes)?;
             files.insert(name, bytes);
         }
-        ensure!(files.len() == 2, "incomplete recovery archive");
+        ensure!(
+            files.contains_key("identity.db") && files.contains_key("registry.json"),
+            "incomplete recovery archive"
+        );
+        super::control::restore_recovery(files.get("node.db"), &self.identity_db).await?;
         let registry: keys::Registry = serde_json::from_slice(&files["registry.json"])?;
         let bytes = zeroize::Zeroizing::new(std::fs::read(&self.wrapping_key)?);
         ensure!(bytes.len() == 32, "invalid recovery wrapping key");
