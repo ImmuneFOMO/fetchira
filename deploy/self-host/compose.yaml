@@ -1,0 +1,63 @@
+name: fetchira-self-host
+services:
+  fetchira:
+    image: ${FETCHIRA_IMAGE:-fetchira-api:self-host}
+    build:
+      context: ../..
+      dockerfile: Dockerfile.api
+    command: ["server"]
+    user: "10001:10001"
+    environment:
+      FETCHIRA_HOME: /data
+      FETCHIRA_BIND: 0.0.0.0:7879
+      FETCHIRA_PUBLIC_URL: https://${FETCHIRA_DOMAIN:?set FETCHIRA_DOMAIN}
+      FETCHIRA_MASTER_KEY: ${FETCHIRA_MASTER_KEY:?set FETCHIRA_MASTER_KEY}
+      FETCHIRA_ADMIN_PASSWORD: ${FETCHIRA_ADMIN_PASSWORD:-}
+    volumes:
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "fetchira", "server", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    restart: unless-stopped
+  caddy:
+    image: fetchira-caddy:self-host
+    build:
+      context: .
+      dockerfile: Dockerfile.caddy
+    user: "10001:10001"
+    environment:
+      FETCHIRA_DOMAIN: ${FETCHIRA_DOMAIN}
+      ACME_EMAIL: ${ACME_EMAIL:?set ACME_EMAIL}
+      XDG_DATA_HOME: /data/caddy
+      XDG_CONFIG_HOME: /tmp/caddy
+    depends_on:
+      fetchira:
+        condition: service_healthy
+    ports:
+      - "80:8080"
+      - "443:8443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:2019/config/"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+volumes:
+  data:
+  caddy_data:

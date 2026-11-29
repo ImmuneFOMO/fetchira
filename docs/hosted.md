@@ -188,6 +188,8 @@ stdio bridge; an image `path` refers to the laptop, never the server.
 
 ## Browser-free API image
 
+For a complete HTTPS deployment with OAuth, see [Self-host with Caddy](self-host.md).
+
 `Dockerfile.api` builds `ghcr.io/immunefomo/fetchira-api` for API-key providers without Chrome or Xvfb. It defaults to stdio MCP (`serve`); pass `server` for HTTP. Both run as uid 10001 with `FETCHIRA_HOME=/data`. Use a writable named data volume with a read-only root filesystem:
 
 ```sh

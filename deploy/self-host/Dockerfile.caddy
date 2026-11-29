@@ -1,0 +1,3 @@
+FROM caddy:2.10-alpine
+RUN setcap -r /usr/bin/caddy
+USER 10001:10001
