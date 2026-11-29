@@ -108,7 +108,7 @@ pub async fn run(home: &Path) -> anyhow::Result<()> {
 
     // Fresh update check at launch, then every 15 min while the UI runs — the daily throttle
     // would otherwise hide a release published after the last passive check.
-    if crate::config::managed_by().is_none() {
+    if crate::config::update_owner().is_none() {
         let h = home.to_path_buf();
         tokio::spawn(async move {
             loop {

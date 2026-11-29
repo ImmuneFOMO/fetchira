@@ -29,7 +29,7 @@ run_success() {
   : > "$log"
 
   if env PATH="$STUB_DIR:$PATH" HOME="$home" BIN_DST="$dst" \
-    FETCHIRA_HOME="$home/config" FETCHIRA_VERSION=v0.0.0 \
+    FETCHIRA_HOME="$home/config" FETCHIRA_VERSION=v0.0.0 FETCHIRA_INSTALL_BINARY_ONLY="${5:-0}" \
     STUB_MODE="$mode" STUB_UNAME_S="$os" STUB_UNAME_M="$arch" STUB_LOG="$log" \
     sh -s < "$ROOT/install.sh" >/dev/null 2>&1; then
     status=0
@@ -38,6 +38,9 @@ run_success() {
   fi
   [ "$status" -eq 0 ] || fail "$mode should install successfully"
   [ -x "$dst/fetchira" ] || fail "$mode did not install fetchira"
+  if [ "${5:-0}" = 1 ]; then
+    [ ! -e "$home/config" ] || fail "$mode seeded config"
+  fi
   grep -F "fetchira-$expected.tar.xz" "$log" >/dev/null || fail "$mode used the wrong target"
 }
 
@@ -89,6 +92,26 @@ run_existing_binary_failure() {
   grep -F "failed to start" "$output" >/dev/null || fail "$mode has no startup error"
 }
 
+run_parallel_install() {
+  mode=parallel
+  home="$TMP_ROOT/home-$mode"
+  dst="$home/cache/fetchira/npm/1.2.3"
+  mkdir -p "$home"
+  for client in 1 2; do
+    env PATH="$STUB_DIR:$PATH" HOME="$home" BIN_DST="$dst" \
+      XDG_CACHE_HOME="$home/cache" XDG_CONFIG_HOME="$home/config" \
+      FETCHIRA_HOME="$home/config/fetchira" FETCHIRA_VERSION=v1.2.3 FETCHIRA_INSTALL_BINARY_ONLY=1 \
+      STUB_MODE="$mode" STUB_UNAME_S=Linux STUB_UNAME_M=x86_64 STUB_LOG="$home/log-$client" \
+      sh -s < "$ROOT/install.sh" >"$home/output-$client" 2>&1 &
+    if [ "$client" = 1 ]; then first=$!; else second=$!; fi
+  done
+  wait "$first" || fail "first parallel install failed"
+  wait "$second" || fail "second parallel install failed"
+  [ -x "$dst/fetchira" ] || fail "parallel install did not install fetchira"
+  [ ! -e "$home/config" ] || fail "parallel install seeded config"
+  [ -z "$(find "$dst" -name '.fetchira.new.*' -print)" ] || fail "parallel install left a temporary binary"
+}
+
 run_npm_shim() {
   mode=npm-shim
   dst="$TMP_ROOT/dst-$mode"
@@ -121,6 +144,7 @@ run_npm_shim() {
 }
 
 sh -n "$ROOT/install.sh"
+run_success binary-only Linux x86_64 x86_64-unknown-linux-gnu 1
 run_success linux-aarch64 Linux aarch64 aarch64-unknown-linux-gnu
 run_success linux-x86_64 Linux x86_64 x86_64-unknown-linux-gnu
 run_success macos-arm64 Darwin arm64 aarch64-apple-darwin
@@ -130,6 +154,7 @@ run_failure checksum-missing
 run_failure checksum-tool-failure
 run_failure extract-failure
 run_existing_binary_failure
+run_parallel_install
 run_npm_shim
 
 echo "installer checks passed"

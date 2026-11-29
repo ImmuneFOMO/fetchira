@@ -6,7 +6,8 @@
 #   curl -fsSL https://raw.githubusercontent.com/ImmuneFOMO/fetchira/main/install.sh | sh
 #
 # Env: BIN_DST (install dir, default ~/.local/bin), FETCHIRA_VERSION (pin a tag like v0.2.0),
-#      FETCHIRA_FROM_SOURCE=1 or `--from-source` (force building from a checkout).
+#      FETCHIRA_FROM_SOURCE=1 or `--from-source` (force building from a checkout),
+#      FETCHIRA_INSTALL_BINARY_ONLY=1 (skip config and setup).
 set -eu
 
 REPO="ImmuneFOMO/fetchira"
@@ -167,6 +168,7 @@ else
 fi
 
 install_binary
+[ "${FETCHIRA_INSTALL_BINARY_ONLY:-}" = "1" ] && exit 0
 seed_config
 
 echo "==> fetchira home: $HOME_DIR"

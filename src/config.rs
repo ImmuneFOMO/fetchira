@@ -376,6 +376,15 @@ pub fn managed_by() -> Option<String> {
         .filter(|host| !host.is_empty())
 }
 
+/// Who owns this binary's updates: the plugin host, or npm for a version-pinned launch.
+pub fn update_owner() -> Option<String> {
+    managed_by().or_else(|| {
+        std::env::var("FETCHIRA_PINNED_BY")
+            .ok()
+            .filter(|owner| !owner.is_empty())
+    })
+}
+
 pub fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
     let m = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
     Some((m.modified().ok()?, m.len()))
