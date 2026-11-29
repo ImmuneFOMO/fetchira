@@ -60,6 +60,56 @@ pub(crate) fn validate_search_input(input: &Input) -> anyhow::Result<()> {
     Ok(())
 }
 
+pub(crate) fn validate_url(raw: &str) -> anyhow::Result<()> {
+    let url = reqwest::Url::parse(raw).context("expected an absolute http(s) URL")?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https"),
+        "URL must use http or https"
+    );
+    let host = url
+        .host_str()
+        .context("URL must have a host")?
+        .trim_end_matches('.');
+    let blocked = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => private_ipv4(ip),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.to_ipv4().is_some_and(private_ipv4)
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.segments()[0] & 0xfe00 == 0xfc00
+                || ip.segments()[0] & 0xffc0 == 0xfe80
+                || ip.segments()[0] & 0xffc0 == 0xfec0
+        }
+        Err(_) => {
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || matches!(
+                    host,
+                    "metadata.google.internal" | "metadata.goog" | "instance-data.ec2.internal"
+                )
+        }
+    };
+    anyhow::ensure!(
+        !blocked,
+        "URL must use a public host; local, private and metadata addresses are not allowed"
+    );
+    Ok(())
+}
+
+fn private_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || ip == std::net::Ipv4Addr::new(168, 63, 129, 16)
+}
+
 /// Validate the shared MCP/CLI input contract before a request reaches a provider.
 pub(crate) fn validate_input(
     cap: Capability,
@@ -69,15 +119,12 @@ pub(crate) fn validate_input(
 ) -> anyhow::Result<()> {
     match cap {
         Capability::Read | Capability::Browser => {
-            if input
+            let url = input
                 .url
                 .as_deref()
-                .map(str::trim)
-                .filter(|url| !url.is_empty())
-                .is_none()
-            {
-                bail!("expected exactly one URL");
-            }
+                .filter(|url| !url.trim().is_empty())
+                .context("expected exactly one URL")?;
+            validate_url(url)?;
         }
         Capability::Search | Capability::DeepResearch | Capability::Image => {
             let empty = input
@@ -517,6 +564,56 @@ mod tests {
 
     fn request(cmd: &str, args: &[&str]) -> anyhow::Result<Request> {
         parse(cmd, args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn page_urls_require_public_http_hosts() {
+        for url in [
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "http://localhost",
+            "http://LOCALHOST.",
+            "http://a.localhost",
+            "http://127.1",
+            "http://2130706433",
+            "http://0x7f000001",
+            "http://10.1.2.3",
+            "http://172.16.1.1",
+            "http://192.168.1.1",
+            "http://169.254.169.254",
+            "http://100.100.100.200",
+            "http://100.64.0.1",
+            "http://[::1]",
+            "http://[::ffff:127.0.0.1]",
+            "http://[fc00::1]",
+            "http://[fe80::1]",
+            "http://metadata.google.internal",
+            "http://168.63.129.16",
+        ] {
+            for cap in [Capability::Read, Capability::Browser] {
+                assert!(
+                    validate_input(
+                        cap,
+                        &Input {
+                            url: Some(url.into()),
+                            ..Default::default()
+                        },
+                        None,
+                        true
+                    )
+                    .is_err(),
+                    "{url}"
+                );
+                assert!(request(cap.as_str(), &[url]).is_err(), "{url}");
+            }
+        }
+        for url in [
+            "https://example.com/page",
+            "http://8.8.8.8",
+            "https://[2606:4700:4700::1111]",
+        ] {
+            assert!(validate_url(url).is_ok(), "{url}");
+        }
     }
 
     #[test]

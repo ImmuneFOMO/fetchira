@@ -8,6 +8,24 @@ Set `FETCHIRA_PUBLIC_URL=https://host[:port]` to restrict MCP Host headers to th
 
 There is no signup, billing or multi-owner tenancy: one administrator owns the server and issues scoped keys to trusted users.
 
+## HTTP tool profiles
+
+ChatGPT compatibility uses the `openai-mcp/` User-Agent on each request. Preserve that
+header through the proxy: initialize information is not retained by the stateless endpoint.
+Matching requests get `search(query)` and `fetch(id)` JSON results. Compatibility search
+uses only API providers, even when web sessions are configured; other clients keep the
+usual search output and provider routing.
+
+HTTP image generation is disabled by default. `FETCHIRA_HTTP_ALLOW_CREATE_IMAGE=1` enables
+it for private deployments, except requests with the `Claude-User` User-Agent, which never
+list or invoke `create_image`. Keep this variable unset on directory-listed deployments;
+User-Agent filtering is a compatibility hint, not an authenticated client identity.
+Local stdio image generation keeps its existing behavior.
+
+HTTP errors contain neutral recovery guidance; provider details remain in server logs and
+local stdio errors. HTTP metadata and generated status notices omit cost wording. Research
+and page content remain intact, including pricing information requested by the user.
+
 ## Docker Compose
 
 Requirements: Docker Engine with Compose v2 and `openssl`. Clone the repository on the server and do not commit `.env.hosted` or `secrets/`. The hosted image includes Google Chrome, so the host needs no browser of its own.

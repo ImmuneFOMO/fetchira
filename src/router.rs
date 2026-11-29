@@ -129,6 +129,17 @@ impl Drop for Lease {
     }
 }
 
+fn unavailable(cap: Capability, forced: Option<ProviderKind>) -> Error {
+    let providers = forced.map_or_else(|| providers::order(cap).to_vec(), |p| vec![p]);
+    let names = providers
+        .iter()
+        .filter(|p| !switched_off(p.as_str()))
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Error::NoCandidate(format!("No provider account is currently available for {}. Supported providers: {}. The owner can add or reconnect a provider in Fetchira settings, or retry after its quota or rate limit resets.", cap.as_str(), names))
+}
+
 impl Router {
     pub fn from_parts(buckets: Vec<Bucket>, store: Store) -> Self {
         Self {
@@ -279,7 +290,7 @@ impl Router {
                     let mut pinned = input.clone();
                     pinned.session = Some(opaque);
                     return self
-                        .call_with_account(cap, &pinned, forced, Some(&label))
+                        .call_with_account(cap, &pinned, forced, Some(&label), false)
                         .await;
                 }
                 return Err(Error::ProviderForced(format!(
@@ -289,7 +300,8 @@ impl Router {
                 )));
             }
         }
-        self.call_with_account(cap, input, forced, None).await
+        self.call_with_account(cap, input, forced, None, false)
+            .await
     }
 
     /// Call one configured account without changing the normal provider routing API.
@@ -300,7 +312,12 @@ impl Router {
         provider: ProviderKind,
         label: &str,
     ) -> Result<Reply> {
-        self.call_with_account(cap, input, Some(provider), Some(label))
+        self.call_with_account(cap, input, Some(provider), Some(label), false)
+            .await
+    }
+
+    pub async fn search_api(&self, input: &Input, forced: Option<ProviderKind>) -> Result<Reply> {
+        self.call_with_account(Capability::Search, input, forced, None, true)
             .await
     }
 
@@ -310,13 +327,14 @@ impl Router {
         input: &Input,
         forced: Option<ProviderKind>,
         account_label: Option<&str>,
+        api_only: bool,
     ) -> Result<Reply> {
         let mut last_err: Option<Error> = None;
         // The most recent failed attempt in this call, so a later success records the failover hop.
         let mut prev_fail: Option<(String, i64)> = None;
 
         // A forced provider may serve the cap outside the auto-route order (read via tavily).
-        let order = match forced {
+        let mut order = match forced {
             Some(f) if !f.supports(cap) => return Err(Error::Unsupported(f.as_str())),
             Some(f) => vec![f],
             None => {
@@ -328,6 +346,9 @@ impl Router {
                 order
             }
         };
+        if api_only {
+            order.retain(|kind| !kind.is_web());
+        }
         for &kind in &order {
             let mut cands: Vec<(usize, i64, String, i64, String, Option<i64>)> = Vec::new();
             let mut spent = Vec::new();
@@ -693,7 +714,7 @@ impl Router {
         if let Some(f) = forced {
             return Err(Error::ProviderForced(f.as_str().to_string()));
         }
-        Err(Error::NoCandidate(cap.as_str()))
+        Err(unavailable(cap, forced))
     }
 
     /// Recheck legacy 429 marks and quota denials, one probe across processes.
@@ -1953,6 +1974,24 @@ mod tests {
             budget(&bucket, Capability::Search),
             ("gemini-1".into(), 100, false, Reset::Monthly)
         );
+    }
+
+    #[test]
+    fn unavailable_calls_explain_provider_setup() {
+        for cap in [
+            Capability::Search,
+            Capability::Read,
+            Capability::Browser,
+            Capability::DeepResearch,
+        ] {
+            let text = unavailable(cap, None).to_string();
+            assert!(text.contains("Fetchira settings"));
+            assert!(text.contains(providers::order(cap)[0].as_str()));
+            assert!(!text.contains("upgrade") && !text.contains("https://"));
+        }
+        assert!(unavailable(Capability::Read, Some(ProviderKind::Exa))
+            .to_string()
+            .contains("exa"));
     }
 
     #[tokio::test]

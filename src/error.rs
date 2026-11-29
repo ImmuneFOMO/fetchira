@@ -53,10 +53,10 @@ pub enum Error {
     #[error("{0} does not support this capability")]
     Unsupported(&'static str),
 
-    #[error("no available account for {0}")]
-    NoCandidate(&'static str),
+    #[error("{0}")]
+    NoCandidate(String),
 
-    #[error("forced provider {0} has no available account")]
+    #[error("forced provider {0} has no available account. The owner can reconnect or add this provider in Fetchira settings")]
     ProviderForced(String),
 
     #[error("{0} timed out")]

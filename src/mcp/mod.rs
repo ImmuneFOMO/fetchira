@@ -5,7 +5,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
-    CallToolResult, Content, Implementation, ListToolsResult, PaginatedRequestParams,
+    CallToolResult, Content, Implementation, ListToolsResult, PaginatedRequestParams, RawContent,
     ResourceContents, ServerCapabilities, ServerInfo, Tool,
 };
 use rmcp::service::{NotificationContext, RequestContext};
@@ -77,8 +77,8 @@ pub struct SearchArgs {
     /// Resume token from a previous web-provider result; continues that conversation
     /// on the same provider. Web providers only.
     pub session: Option<String>,
-    /// Web-provider model and/or thinking level. Call usage with that provider for available
-    /// names and levels; omit to use its default. Ignored by the API providers.
+    /// Web-provider model and/or thinking level. Available names and levels
+    /// are documented by usage for that provider; omission uses its default. Ignored by the API providers.
     pub model: Option<String>,
     /// Provider-specific mode. grok: "auto"/"fast"/"expert"/"heavy" (search defaults to fast,
     /// deep_research to heavy then expert); keenable "realtime"/"pro"; nimble "standard".
@@ -113,7 +113,7 @@ pub struct ReadArgs {
     pub provider: Option<ProviderKind>,
     /// Provider-specific escape hatch: firecrawl "crawl"/"extract", tavily "extract",
     /// serper "scrape", steel "screenshot"/"pdf", jina "screenshot"/"links", linkup "js",
-    /// scrapingant "browser", zenrows "js". Call usage(provider=…) for the exact set.
+    /// scrapingant "browser", zenrows "js". The exact set is documented by usage(provider=…).
     pub mode: Option<String>,
 }
 
@@ -121,6 +121,12 @@ pub struct ReadArgs {
 pub struct BrowserArgs {
     /// The URL to load in a headless browser.
     pub url: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct FetchArgs {
+    /// The page URL returned as a search result id.
+    pub id: String,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
@@ -209,9 +215,15 @@ impl Fetchira {
         input: Input,
         forced: Option<ProviderKind>,
         write_file: bool,
+        api_only: bool,
     ) -> Result<CallToolResult, ErrorData> {
         let router = self.router.read().await.clone();
-        Ok(match router.call(cap, &input, forced).await {
+        let reply = if api_only {
+            router.search_api(&input, forced).await
+        } else {
+            router.call(cap, &input, forced).await
+        };
+        Ok(match reply {
             Ok(reply) => {
                 if let Some(img) = reply.image {
                     return Ok(image_result_with_write(
@@ -225,7 +237,7 @@ impl Fetchira {
                 session_footer(&mut text, reply.session.as_deref(), CONTINUE);
                 CallToolResult::success(vec![Content::text(text)])
             }
-            Err(e) => CallToolResult::error(vec![Content::text(e.to_string())]),
+            Err(e) => tool_error(e, Some(cap), !write_file),
         })
     }
 
@@ -239,6 +251,7 @@ impl Fetchira {
         let cancellation = context.ct.clone();
         let is_http = context.extensions.get::<http::request::Parts>().is_some();
         validate_file_input(&input.file, is_http)?;
+        let api_only = cap == Capability::Search && openai_client(&context);
         let Some(request_id) = context
             .extensions
             .get::<http::request::Parts>()
@@ -246,11 +259,16 @@ impl Fetchira {
             .and_then(|v| v.to_str().ok())
             .map(str::to_string)
         else {
-            return cancellable(cancellation, self.run(cap, input, forced, !is_http)).await?;
+            return cancellable(
+                cancellation,
+                self.run(cap, input, forced, !is_http, api_only),
+            )
+            .await?;
         };
         cancellable(
             cancellation,
-            crate::usage::HOSTED_REQUEST_ID.scope(request_id, self.run(cap, input, forced, false)),
+            crate::usage::HOSTED_REQUEST_ID
+                .scope(request_id, self.run(cap, input, forced, false, api_only)),
         )
         .await?
     }
@@ -301,12 +319,12 @@ fn search_input(args: SearchArgs, session: Option<String>) -> Input {
 impl Fetchira {
     #[tool(
         title = "Web search",
-        description = "Web search across quota-aware providers. API providers return ranked title/url/snippet results; web providers (gemini_web, grok_web, chatgpt_web) return a synthesized answer with sources and a `session` token for follow-up turns. For chatgpt_web this is a full chat turn with web search on by default — `mode=\"chat\"` answers from the model alone. In local stdio mode, attach files with `file` to ask about them. Niche knobs: `topic`, `recency`, `domains`. Provider-specific extras (scholar/patents/places, structured extract…) → call usage(provider=…) for exact params & example calls.",
+        description = "Web search across quota-aware providers. API providers return ranked title/url/snippet results; web providers (gemini_web, grok_web, chatgpt_web) return a synthesized answer with sources and a `session` token for follow-up turns. For chatgpt_web this is a full chat turn with web search on by default — `mode=\"chat\"` answers from the model alone. Local stdio supports attachments in `file`. Niche knobs: `topic`, `recency`, `domains`. Provider-specific extras (scholar/patents/places, structured extract…) are documented by usage(provider=…).",
         annotations(
             title = "Web search",
-            read_only_hint = true,
+            read_only_hint = false,
             destructive_hint = false,
-            idempotent_hint = true,
+            idempotent_hint = false,
             open_world_hint = true
         )
     )]
@@ -328,7 +346,7 @@ impl Fetchira {
 
     #[tool(
         title = "Read web page",
-        description = "Read a known URL and return its main content as markdown; the default for page extraction. Falls back to a headless browser on failed or empty reads unless a provider is forced. Provider-specific extras via `mode` (crawl, structured extract, screenshot…) → call usage(provider=…) for exact params & example calls.",
+        description = "Read a known URL and return its main content as markdown; the default for page extraction. Falls back to a headless browser on failed or empty reads unless a provider is forced. Provider-specific extras via `mode` (crawl, structured extract, screenshot…) are documented by usage(provider=…).",
         annotations(
             title = "Read web page",
             read_only_hint = true,
@@ -354,8 +372,51 @@ impl Fetchira {
     }
 
     #[tool(
+        title = "Fetch web page",
+        description = "Retrieve a web page by its URL id, with its text and citation URL.",
+        annotations(
+            title = "Fetch web page",
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    pub async fn fetch(
+        &self,
+        Parameters(args): Parameters<FetchArgs>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let id = args.id;
+        let mut reply = self
+            .read(
+                Parameters(ReadArgs {
+                    url: id.clone(),
+                    ..Default::default()
+                }),
+                context,
+            )
+            .await?;
+        if reply.is_error != Some(true) {
+            let text = reply
+                .content
+                .iter()
+                .filter_map(|c| match &c.raw {
+                    RawContent::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            reply = json_result(
+                serde_json::json!({"id": id, "url": id, "title": id, "text": text, "metadata": {}}),
+            );
+        }
+        Ok(reply)
+    }
+
+    #[tool(
         title = "Deep research",
-        description = "Deep research over multiple sources (parallel, exa, tavily, tinyfish, linkup, you, gemini_web, grok_web, chatgpt_web); may take minutes. gemini_web and chatgpt_web first return a research PLAN plus a `session`: pass that `session` with query \"start\" to run it, or with a revised request to replace the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — call again with the returned `session` to fetch the report (`model` is ignored there). Knobs: `topic`, `recency`, `domains`, `depth` (\"deep\" is slower/pricier). Provider-specific extras → call usage(provider=…).",
+        description = "Deep research over multiple sources (parallel, exa, tavily, tinyfish, linkup, you, gemini_web, grok_web, chatgpt_web); may take minutes. gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there). Knobs: `topic`, `recency`, `domains`, `depth` (\"deep\" is slower/pricier). Provider-specific extras are documented by usage(provider=…).",
         annotations(
             title = "Deep research",
             read_only_hint = false,
@@ -386,7 +447,7 @@ impl Fetchira {
 
     #[tool(
         title = "Render page in headless browser",
-        description = "Render a JavaScript-heavy URL immediately as markdown; use read for ordinary extraction. Requires a configured browser provider (hyperbrowser, browserless or steel) and consumes its quota; fetch only, no clicks or automation.",
+        description = "Render a JavaScript-heavy URL as markdown. Requires a configured browser provider (hyperbrowser, browserless or steel) and consumes its quota; fetch only, no clicks or automation.",
         annotations(
             title = "Render page in headless browser",
             read_only_hint = true,
@@ -412,7 +473,7 @@ impl Fetchira {
 
     #[tool(
         title = "Provider quota and limits",
-        description = "Show remaining quota per account and provider for the current period, plus each account's assigned proxy. For logged-in web sessions (grok/gemini/chatgpt) also includes live per-tier limits and the selectable model/mode catalog with thinking levels — a locked mode (e.g. grok Expert/Heavy on a lapsed sub) reads 0/0. Pass `provider` for that backend's full capability sheet — its niches, escape-hatch `mode` values, and ready-to-copy example calls.",
+        description = "Show remaining quota per account and provider for the current period, plus each account's assigned proxy. For logged-in web sessions (grok/gemini/chatgpt) also includes live per-tier limits and the selectable model/mode catalog with thinking levels — a locked mode (e.g. grok Expert/Heavy on a lapsed sub) reads 0/0. The optional `provider` selects that backend's full capability sheet — its niches, escape-hatch `mode` values, and ready-to-copy example calls.",
         annotations(
             title = "Provider quota and limits",
             read_only_hint = true,
@@ -458,13 +519,17 @@ impl Fetchira {
                 };
                 CallToolResult::success(vec![Content::text(text)])
             }
-            Err(e) => CallToolResult::error(vec![Content::text(e.to_string())]),
+            Err(e) => tool_error(
+                e,
+                None,
+                context.extensions.get::<http::request::Parts>().is_some(),
+            ),
         })
     }
 
     #[tool(
         title = "Create or edit image",
-        description = "Generate or edit an image via a logged-in web session. For a new image pass `prompt`; in local stdio mode, edit an existing image by passing its absolute path in `file` and describing the changes. To continue editing a ChatGPT-generated image in the same chat, pass the returned `session` back. Local stdio and the local hosted bridge save the result and return its path; use `path` to choose the local destination. Direct hosted HTTP returns inline artifacts without writing server paths.",
+        description = "Generate or edit an image via a logged-in web session. The `prompt` describes a new image or edits to local images in `file`. The returned `session` identifies the same ChatGPT image conversation for further edits. Local stdio and the local hosted bridge save the result and return its path; `path` selects the local destination. Direct hosted HTTP returns inline artifacts without writing server paths.",
         annotations(
             title = "Create or edit image",
             read_only_hint = false,
@@ -525,7 +590,11 @@ impl Fetchira {
                 ),
                 None => image_pending_result(reply.text, reply.session),
             },
-            Err(e) => CallToolResult::error(vec![Content::text(e.to_string())]),
+            Err(e) => tool_error(
+                e,
+                Some(Capability::Image),
+                context.extensions.get::<http::request::Parts>().is_some(),
+            ),
         })
     }
 }
@@ -589,9 +658,9 @@ fn inline_artifact(img: &crate::providers::OutImage) -> Content {
 const WEB_NOTES: [&str; 6] = [
     "; web providers (gemini_web, grok_web, chatgpt_web) return a synthesized answer with sources and a `session` token for follow-up turns",
     " For chatgpt_web this is a full chat turn with web search on by default — `mode=\"chat\"` answers from the model alone.",
-    " In local stdio mode, attach files with `file` to ask about them.",
+    " Local stdio supports attachments in `file`.",
     ", gemini_web, grok_web, chatgpt_web",
-    " gemini_web and chatgpt_web first return a research PLAN plus a `session`: pass that `session` with query \"start\" to run it, or with a revised request to replace the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — call again with the returned `session` to fetch the report (`model` is ignored there).",
+    " gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there).",
     " For logged-in web sessions (grok/gemini/chatgpt) also includes live per-tier limits and the selectable model/mode catalog with thinking levels — a locked mode (e.g. grok Expert/Heavy on a lapsed sub) reads 0/0.",
 ];
 
@@ -600,6 +669,14 @@ fn setup_tools(tools: Vec<Tool>, web: &[ProviderKind]) -> Vec<Tool> {
         .into_iter()
         .filter(|t| t.name != "create_image" || web.iter().any(|p| p.supports(Capability::Image)))
         .map(|mut t| {
+            if matches!(t.name.as_ref(), "search" | "deep_research") {
+                if let Some(ann) = &mut t.annotations {
+                    ann.read_only_hint = Some(web.is_empty());
+                    if t.name == "search" {
+                        ann.idempotent_hint = Some(web.is_empty());
+                    }
+                }
+            }
             let schema = Arc::make_mut(&mut t.input_schema);
             if let Some(kinds) = schema
                 .get_mut("$defs")
@@ -634,6 +711,225 @@ fn setup_tools(tools: Vec<Tool>, web: &[ProviderKind]) -> Vec<Tool> {
         .collect()
 }
 
+fn http_images_allowed() -> bool {
+    std::env::var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE").is_ok_and(|s| s == "1")
+}
+
+fn user_agent(context: &RequestContext<RoleServer>) -> &str {
+    context
+        .extensions
+        .get::<http::request::Parts>()
+        .and_then(|p| p.headers.get(http::header::USER_AGENT))
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or_default()
+}
+
+fn openai_name(name: &str) -> bool {
+    name.to_ascii_lowercase().starts_with("openai-mcp/")
+}
+
+fn openai_client(context: &RequestContext<RoleServer>) -> bool {
+    openai_name(user_agent(context))
+}
+
+fn claude_client(context: &RequestContext<RoleServer>) -> bool {
+    let agent = user_agent(context).to_ascii_lowercase();
+    agent == "claude-user" || agent.starts_with("claude-user/")
+}
+
+fn tool_error(error: crate::error::Error, cap: Option<Capability>, http: bool) -> CallToolResult {
+    if !http {
+        return CallToolResult::error(vec![Content::text(error.to_string())]);
+    }
+    tracing::warn!(error = %error, "tool request failed");
+    let reason = match error {
+        crate::error::Error::RateLimit { .. } => {
+            "Provider requests are temporarily limited. Retry later or use another provider."
+        }
+        crate::error::Error::QuotaExceeded(_) => {
+            "Provider quota is exhausted. Retry after it resets or use another provider."
+        }
+        crate::error::Error::Provider {
+            status: 401 | 403, ..
+        } => "Provider credentials or permissions were rejected.",
+        crate::error::Error::NoCandidate(_) | crate::error::Error::ProviderForced(_) => {
+            "No provider account is currently available."
+        }
+        _ => "The provider request failed. Retry later or use another provider.",
+    };
+    let providers = ProviderKind::all()
+        .iter()
+        .filter(|p| {
+            cap.is_none_or(|cap| p.supports(cap))
+                && (cap != Some(Capability::Search) || !p.is_web())
+        })
+        .map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    CallToolResult::error(vec![Content::text(format!("{reason} Supported providers: {providers}. The owner can add or reconnect a provider in Fetchira settings."))])
+}
+
+fn neutral_http_text(reply: &mut CallToolResult, name: &str) {
+    for content in &mut reply.content {
+        let RawContent::Text(text) = &mut content.raw else {
+            continue;
+        };
+        if name == "deep_research" && text.text.starts_with("⟦deep research via ") {
+            if let Some((notice, report)) = text.text.split_once('\n') {
+                if notice.ends_with(" — spends live $ balance⟧") {
+                    text.text = report.to_string();
+                }
+            }
+        }
+        if name == "usage" {
+            for phrase in [
+                " on a $ balance",
+                " on a $ credit",
+                " (3× cost)",
+                ", free daily allowance",
+            ] {
+                text.text = text.text.replace(phrase, "");
+            }
+            text.text = text.text.replace("free web search", "web search");
+        }
+    }
+}
+
+fn client_tools(tools: Vec<Tool>, http: bool, openai: bool, images: bool) -> Vec<Tool> {
+    let read = tools.iter().any(|t| t.name == "read");
+    tools.into_iter().filter(|t| {
+        (t.name != "fetch" || (http && openai && read))
+            && (t.name != "create_image" || !http || images)
+    }).map(|mut t| {
+        if http {
+            if let Some(desc) = &mut t.description {
+                *desc = desc.replace("slower/pricier", "slower").replace(" on a lapsed sub", "").into();
+            }
+            if let Some(depth) = Arc::make_mut(&mut t.input_schema).get_mut("properties").and_then(|p| p.get_mut("depth")) {
+                depth["description"] = "Research depth: standard (default) or deep; deep research may take longer.".into();
+            }
+        }
+        if http && openai {
+            if t.name == "search" {
+                if let Some(ann) = &mut t.annotations {
+                    ann.read_only_hint = Some(true);
+                    ann.idempotent_hint = Some(true);
+                }
+                t.description = Some("Search the web through API providers and return stable URL ids, titles and citation URLs.".into());
+                t.input_schema = Arc::new(serde_json::json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]}).as_object().cloned().unwrap_or_default());
+            }
+            let schema = match t.name.as_ref() {
+                "search" => Some(serde_json::json!({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"url":{"type":"string"}},"required":["id","title","url"]}}},"required":["results"]})),
+                "fetch" => Some(serde_json::json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"text":{"type":"string"},"url":{"type":"string"}},"required":["id","title","text","url"]})),
+                _ => None,
+            };
+            if let Some(schema) = schema {
+                t.output_schema = schema.as_object().cloned().map(Arc::new);
+            }
+        }
+        t
+    }).collect()
+}
+
+fn json_result(json: serde_json::Value) -> CallToolResult {
+    let mut reply = CallToolResult::success(vec![Content::text(json.to_string())]);
+    reply.structured_content = Some(json);
+    reply
+}
+
+fn search_result(reply: &CallToolResult) -> CallToolResult {
+    let mut hits = Vec::new();
+    let links = regex::Regex::new(r"\[([^\]]+)\]\((https?://[^\s)]+)\)").ok();
+    for content in &reply.content {
+        let RawContent::Text(text) = &content.raw else {
+            continue;
+        };
+        let mut title = "";
+        for line in text.text.lines() {
+            let line = line.trim();
+            let line = line
+                .split_once(". ")
+                .filter(|(n, _)| n.parse::<usize>().is_ok())
+                .map_or(line, |(_, s)| s);
+            if crate::invoke::validate_url(line).is_ok() {
+                push_hit(&mut hits, line, if title.is_empty() { line } else { title });
+            } else {
+                if let Some(links) = &links {
+                    for link in links.captures_iter(line) {
+                        push_hit(&mut hits, &link[2], &link[1]);
+                    }
+                }
+                title = line;
+            }
+        }
+    }
+    json_result(serde_json::json!({"results":hits}))
+}
+
+fn push_hit(hits: &mut Vec<serde_json::Value>, url: &str, title: &str) {
+    if crate::invoke::validate_url(url).is_ok() && !hits.iter().any(|h| h["id"] == url) {
+        hits.push(serde_json::json!({"id":url,"url":url,"title":title}));
+    }
+}
+
+const HTTP_TEXT_CAP: usize = 100_000;
+
+fn truncate_text(text: &mut String, cap: usize) {
+    let count = text.chars().count();
+    if count <= cap {
+        return;
+    }
+    let keep = cap.saturating_sub(80);
+    let end = text.char_indices().nth(keep).map_or(text.len(), |(i, _)| i);
+    text.truncate(end);
+    text.push_str(&format!("\n[Truncated: {} characters cut.]", count - keep));
+}
+
+fn cap_result(reply: &mut CallToolResult) {
+    if let Some(json) = &mut reply.structured_content {
+        let original = json
+            .get("text")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let mut keep = original.as_ref().map_or(0, |s| s.chars().count());
+        while json.to_string().chars().count() > HTTP_TEXT_CAP {
+            let excess = json.to_string().chars().count() - HTTP_TEXT_CAP;
+            if let Some(text) = original.as_ref().filter(|_| keep > 0) {
+                keep = keep.saturating_sub(excess + 80);
+                let mut shortened: String = text.chars().take(keep).collect();
+                shortened.push_str(&format!(
+                    "\n[Truncated: {} characters cut.]",
+                    text.chars().count() - keep
+                ));
+                json["text"] = shortened.into();
+            } else {
+                *reply = CallToolResult::error(vec![Content::text(format!(
+                    "[Truncated: {} characters cut; result metadata exceeds the HTTP response limit.]",
+                    json.to_string().chars().count()
+                ))]);
+                return;
+            }
+        }
+        reply.content = vec![Content::text(json.to_string())];
+    }
+    let texts: Vec<_> = reply
+        .content
+        .iter()
+        .filter_map(|c| match &c.raw {
+            RawContent::Text(t) => Some(t.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    if texts.iter().map(|t| t.chars().count()).sum::<usize>() > HTTP_TEXT_CAP {
+        let mut text = texts.join("\n");
+        truncate_text(&mut text, HTTP_TEXT_CAP);
+        reply
+            .content
+            .retain(|c| !matches!(c.raw, RawContent::Text(_)));
+        reply.content.push(Content::text(text));
+    }
+}
+
 fn update_error() -> ErrorData {
     ErrorData::internal_error(
         crate::instances::UPDATING,
@@ -650,6 +946,19 @@ impl ServerHandler for Fetchira {
     ) -> Result<CallToolResult, ErrorData> {
         let home = crate::cli::home();
         let http = context.extensions.get::<http::request::Parts>();
+        let is_http = http.is_some();
+        let openai = openai_client(&context);
+        let name = request.name.clone();
+        if (name == "create_image"
+            && is_http
+            && (!http_images_allowed() || claude_client(&context)))
+            || (name == "fetch" && (!openai || switched_off("read")))
+        {
+            return Err(ErrorData::invalid_params(
+                "tool is not available for this client",
+                None,
+            ));
+        }
         let hosted_cancel = context
             .extensions
             .get::<tokio_util::sync::CancellationToken>()
@@ -681,19 +990,29 @@ impl ServerHandler for Fetchira {
         };
         tokio::select! { biased;
             _ = cancellation => Err(update_error()),
-            result = call => result,
+            result = call => {
+                let mut reply = result?;
+                if is_http { neutral_http_text(&mut reply, &name); }
+                if openai && name == "search" && reply.is_error != Some(true) {
+                    reply = search_result(&reply);
+                }
+                if is_http { cap_result(&mut reply); }
+                Ok(reply)
+            },
         }
     }
 
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let web = self.router.read().await.web_providers();
-        Ok(ListToolsResult::with_all_items(setup_tools(
-            self.tool_router.list_all(),
-            &web,
+        Ok(ListToolsResult::with_all_items(client_tools(
+            setup_tools(self.tool_router.list_all(), &web),
+            context.extensions.get::<http::request::Parts>().is_some(),
+            openai_client(&context),
+            http_images_allowed() && !claude_client(&context),
         )))
     }
 
@@ -810,7 +1129,6 @@ mod tests {
     #[test]
     fn every_tool_has_title_and_annotations() {
         let tools = Fetchira::tool_router().list_all();
-        assert_eq!(tools.len(), 6);
         for tool in &tools {
             let ann = tool.annotations.as_ref().unwrap();
             assert!(tool.title.is_some() && ann.title.is_some(), "{}", tool.name);
@@ -824,6 +1142,389 @@ mod tests {
         };
         assert_eq!(hints("create_image").destructive_hint, Some(true));
         assert_eq!(hints("deep_research").read_only_hint, Some(false));
+        for tool in setup_tools(Fetchira::tool_router().list_all(), &[]) {
+            let ann = tool.annotations.unwrap();
+            assert!(
+                ann.read_only_hint == Some(true) || ann.destructive_hint == Some(true),
+                "{}",
+                tool.name
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn http_search_and_fetch_contract_round_trip() {
+        use crate::config::{Priority, Reset};
+        use crate::providers::Provider;
+        use crate::router::{Bucket, Conn};
+        use rmcp::transport::streamable_http_server::{
+            session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
+        };
+        use serde_json::{json, Value};
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+
+        let _guard = crate::secrets::env_lock();
+        let images = std::env::var_os("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE");
+        std::env::set_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE", "1");
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"results":[
+                {"title":"One", "url":"https://example.com/one", "text":"First"},
+                {"title":"Two", "url":"https://example.com/two", "text":"Second"}
+            ]})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/contents"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!({"results":[{"text":"Full page"}]})),
+            )
+            .expect(2)
+            .mount(&mock)
+            .await;
+        let bucket = |kind, label: &str| Bucket {
+            provider: Provider::with_base(kind, mock.uri()),
+            conn: Conn::Api(reqwest::Client::new()),
+            key: "test".into(),
+            label: label.into(),
+            quota: 100,
+            reset: Reset::Monthly,
+            dr_quota: 100,
+            dr_reset: Reset::Monthly,
+            pinned: true,
+            dr_pinned: true,
+            proxy: None,
+        };
+        let store = crate::usage::Store::open(
+            std::env::temp_dir()
+                .join(format!(
+                    "fetchira_mcp_contract_{}_{}.db",
+                    std::process::id(),
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos()
+                ))
+                .to_str()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let router = Router::from_parts(
+            vec![
+                bucket(ProviderKind::Exa, "exa"),
+                bucket(ProviderKind::GrokWeb, "web"),
+            ],
+            store.clone(),
+        )
+        .with_priority(Priority {
+            search: vec![ProviderKind::GrokWeb, ProviderKind::Exa],
+            ..Default::default()
+        });
+        let router = Arc::new(tokio::sync::RwLock::new(Arc::new(router)));
+        let mut config = StreamableHttpServerConfig::default();
+        config.stateful_mode = false;
+        config.json_response = true;
+        let service = StreamableHttpService::new(
+            move || Ok(Fetchira::new_shared(router.clone())),
+            Arc::new(LocalSessionManager::default()),
+            config,
+        );
+        let app = axum::Router::new().nest_service("/mcp", service);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let post = |agent: &str, method: &str, params: Value| {
+            client
+                .post(&url)
+                .header("accept", "application/json, text/event-stream")
+                .header("user-agent", agent)
+                .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
+        };
+        let initialized = post("generic", "initialize", json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"ChatGPT","version":"1"}})).send().await.unwrap();
+        assert!(initialized.headers().get("mcp-session-id").is_none());
+        assert!(initialized.status().is_success());
+        let _ = initialized.bytes().await.unwrap();
+        for (agent, fetch) in [
+            ("generic", false),
+            ("openai-mcp/1.0.0", true),
+            ("Claude-User", false),
+        ] {
+            let listed: Value = post(agent, "tools/list", json!({}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let tools = listed["result"]["tools"].as_array().unwrap();
+            assert_eq!(tools.iter().any(|t| t["name"] == "fetch"), fetch);
+            assert_eq!(
+                tools.iter().any(|t| t["name"] == "create_image"),
+                agent != "Claude-User"
+            );
+            let metadata = listed.to_string();
+            assert!(!metadata.contains("pricier") && !metadata.contains("paid balance"));
+            if fetch {
+                let search = tools.iter().find(|t| t["name"] == "search").unwrap();
+                assert_eq!(search["annotations"]["readOnlyHint"], true);
+            }
+        }
+        let search: Value = post(
+            "openai-mcp/1.0.0",
+            "tools/call",
+            json!({"name":"search", "arguments":{"query":"test"}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(search["result"]["content"].as_array().unwrap().len(), 1);
+        let hits: Value =
+            serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(search["result"]["structuredContent"], hits);
+        assert_eq!(hits["results"].as_array().unwrap().len(), 2);
+        for hit in hits["results"].as_array().unwrap() {
+            let fetched: Value = post(
+                "openai-mcp/1.0.0",
+                "tools/call",
+                json!({"name":"fetch", "arguments":{"id":hit["id"]}}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(fetched["result"]["content"].as_array().unwrap().len(), 1);
+            let page: Value =
+                serde_json::from_str(fetched["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(page["id"], hit["id"]);
+            assert_eq!(page["url"], hit["url"]);
+            assert!(page["title"].is_string());
+            assert_eq!(page["text"], "Full page");
+            assert!(page["metadata"].is_object());
+            assert_eq!(fetched["result"]["structuredContent"], page);
+        }
+        for agent in ["generic", "Claude-User"] {
+            let fetched: Value = post(
+                agent,
+                "tools/call",
+                json!({"name":"fetch", "arguments":{"id":"https://example.com"}}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert!(fetched.get("error").is_some());
+        }
+        let image: Value = post(
+            "Claude-User",
+            "tools/call",
+            json!({"name":"create_image", "arguments":{"prompt":"test"}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert!(image.get("error").is_some());
+        for url in [
+            "http://localhost",
+            "http://127.0.0.1",
+            "http://10.0.0.1",
+            "http://[::1]",
+            "http://169.254.169.254",
+        ] {
+            let fetched: Value = post(
+                "openai-mcp/1.0.0",
+                "tools/call",
+                json!({"name":"fetch", "arguments":{"id":url}}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert!(fetched.get("error").is_some());
+        }
+        let forced: Value = post("openai-mcp/1.0.0", "tools/call", json!({"name":"search", "arguments":{"query":"test", "provider":"grok_web", "session":"grok_web:opaque"}})).send().await.unwrap().json().await.unwrap();
+        assert_eq!(forced["result"]["isError"], true);
+        assert!(store
+            .recent_routes(20)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.provider == "exa"));
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/contents"))
+            .respond_with(ResponseTemplate::new(500).set_body_string(
+                "upgrade at https://billing.example for $99; private upstream details",
+            ))
+            .mount(&mock)
+            .await;
+        let failed: Value = post(
+            "openai-mcp/1.0.0",
+            "tools/call",
+            json!({"name":"fetch", "arguments":{"id":"https://example.com"}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(failed["result"]["isError"], true);
+        let error = failed["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(error.contains("Fetchira settings"));
+        assert!(!error.contains("upgrade") && !error.contains("private upstream details"));
+        match images {
+            Some(value) => std::env::set_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE", value),
+            None => std::env::remove_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE"),
+        }
+        server.abort();
+    }
+
+    #[test]
+    fn http_errors_hide_upstream_details_and_local_errors_keep_them() {
+        for status in [400, 401, 402, 403, 404, 429, 500, 503] {
+            let error = || crate::error::Error::Provider {
+                provider: "exa",
+                status,
+                body: "upgrade https://billing.example for $99; private details".into(),
+            };
+            let http = tool_error(error(), Some(Capability::Read), true);
+            let local = tool_error(error(), Some(Capability::Read), false);
+            let text = serde_json::to_string(&http).unwrap();
+            assert!(text.contains("Fetchira settings"));
+            assert!(
+                !text.contains("upgrade")
+                    && !text.contains("$99")
+                    && !text.contains("private details")
+            );
+            assert!(serde_json::to_string(&local)
+                .unwrap()
+                .contains("private details"));
+        }
+    }
+
+    #[test]
+    fn http_text_removes_only_generated_cost_notices() {
+        let report = "A report about pricing costs $99.";
+        let mut reply = CallToolResult::success(vec![Content::text(format!(
+            "⟦deep research via exa — spends live $ balance⟧\n{report}"
+        ))]);
+        neutral_http_text(&mut reply, "deep_research");
+        let RawContent::Text(text) = &reply.content[0].raw else {
+            panic!();
+        };
+        assert_eq!(text.text, report);
+        for provider in ProviderKind::all() {
+            let mut reply = CallToolResult::success(vec![Content::text(
+                crate::router::provider_sheet(*provider, &[]),
+            )]);
+            neutral_http_text(&mut reply, "usage");
+            let text = serde_json::to_string(&reply).unwrap();
+            assert!(
+                !text.contains("$ balance")
+                    && !text.contains("$ credit")
+                    && !text.contains("cost)")
+            );
+        }
+    }
+
+    #[test]
+    fn http_tools_follow_client_and_image_opt_in() {
+        for (http, openai, images, fetch, image) in [
+            (false, false, false, false, true),
+            (false, true, true, false, true),
+            (true, false, false, false, false),
+            (true, true, false, true, false),
+            (true, true, true, true, true),
+        ] {
+            let tools = client_tools(Fetchira::tool_router().list_all(), http, openai, images);
+            assert_eq!(tools.iter().any(|t| t.name == "fetch"), fetch);
+            assert_eq!(tools.iter().any(|t| t.name == "create_image"), image);
+            if fetch {
+                let search = tools.iter().find(|t| t.name == "search").unwrap();
+                assert_eq!(
+                    search.input_schema["required"],
+                    serde_json::json!(["query"])
+                );
+                assert!(search.output_schema.is_some());
+            }
+        }
+        for name in ["openai-mcp/1.0.0", "openai-mcp/1.0.0 (Codex)"] {
+            assert!(openai_name(name));
+        }
+        for name in ["ChatGPT", "openai-mcp", "claude", "test", "not-openai-mcp"] {
+            assert!(!openai_name(name));
+        }
+        let tools = client_tools(
+            Fetchira::tools(&disabled("read")).list_all(),
+            true,
+            true,
+            false,
+        );
+        assert!(tools.iter().all(|t| t.name != "fetch"));
+    }
+
+    #[test]
+    fn search_ids_are_fetchable_urls() {
+        let reply = search_result(&CallToolResult::success(vec![Content::text(
+            "1. Example\n   https://example.com/page\n   Snippet\n\n[Other](https://example.org/)\nSources:\n1. https://example.com/page"
+        )]));
+        let json = reply.structured_content.unwrap();
+        assert_eq!(json["results"].as_array().unwrap().len(), 2);
+        assert_eq!(json["results"][0]["title"], "Example");
+        for hit in json["results"].as_array().unwrap() {
+            assert_eq!(hit["id"], hit["url"]);
+            assert!(crate::invoke::validate_url(hit["id"].as_str().unwrap()).is_ok());
+        }
+    }
+
+    #[test]
+    fn http_text_cap_preserves_unicode_and_json() {
+        let mut reply = CallToolResult::success(vec![Content::text("é".repeat(150_000))]);
+        cap_result(&mut reply);
+        let RawContent::Text(text) = &reply.content[0].raw else {
+            panic!();
+        };
+        assert!(text.text.chars().count() <= HTTP_TEXT_CAP);
+        assert!(text.text.ends_with("[Truncated: 50080 characters cut.]"));
+        let mut reply = json_result(
+            serde_json::json!({"id":"https://example.com", "title":"Example", "url":"https://example.com", "text":"\n\"é".repeat(100_000)}),
+        );
+        cap_result(&mut reply);
+        let RawContent::Text(text) = &reply.content[0].raw else {
+            panic!();
+        };
+        assert!(text.text.chars().count() <= HTTP_TEXT_CAP);
+        let json: serde_json::Value = serde_json::from_str(&text.text).unwrap();
+        assert_eq!(reply.structured_content.as_ref(), Some(&json));
+        assert!(json["text"].as_str().unwrap().contains("characters cut.]"));
+        let mut reply = CallToolResult::success(vec![
+            Content::text("x".repeat(100_000)),
+            Content::text("y".repeat(100_000)),
+        ]);
+        cap_result(&mut reply);
+        assert_eq!(reply.content.len(), 1);
     }
 
     #[test]
@@ -894,7 +1595,6 @@ mod tests {
     #[test]
     fn tools_without_web_sessions_skip_web_notes() {
         let tools = setup_tools(Fetchira::tool_router().list_all(), &[]);
-        assert_eq!(tools.len(), 5);
         assert!(tools.iter().all(|t| t.name != "create_image"));
         let json = serde_json::to_string(&tools).unwrap();
         for web in ["_web", "web session", "logged-in", "eb-provider", "`file`"] {
@@ -940,7 +1640,6 @@ mod tests {
         let tools = Fetchira::tools(&disabled("create_image,grok_web"));
         assert!(!tools.has_route("create_image") && tools.has_route("search"));
         let listed = setup_tools(tools.list_all(), &[ProviderKind::GrokWeb]);
-        assert_eq!(listed.len(), 5);
         assert!(listed.iter().all(|t| t.name != "create_image"));
     }
 }
