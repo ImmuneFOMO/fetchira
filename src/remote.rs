@@ -1,15 +1,24 @@
-use std::path::Path;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use futures_util::StreamExt;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 use anyhow::{bail, Context};
 use rmcp::transport::{
-    streamable_http_client::StreamableHttpClientTransportConfig, StreamableHttpClientTransport,
+    common::client_side_sse::BoxedSseResponse,
+    streamable_http_client::{
+        StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
+        StreamableHttpPostResponse,
+    },
+    StreamableHttpClientTransport,
 };
 use rmcp::{
     model::{
-        CallToolRequestParams, CallToolResult, ClientNotification, ClientRequest, Content,
-        RawContent, ResourceContents, ServerInfo, ServerResult,
+        CallToolRequestParams, CallToolResult, ClientJsonRpcMessage, ClientNotification,
+        ClientRequest, Content, RawContent, RequestId, ResourceContents, ServerInfo, ServerResult,
     },
     service::{NotificationContext, RequestContext},
     transport::stdio,
@@ -147,7 +156,118 @@ pub fn disconnect(home: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub fn transport(cfg: &Config) -> anyhow::Result<StreamableHttpClientTransport<reqwest::Client>> {
+#[derive(Clone)]
+pub struct CancellableClient {
+    client: reqwest::Client,
+    active: Arc<Mutex<HashMap<RequestId, CancellationToken>>>,
+}
+
+impl CancellableClient {
+    fn cancellation(&self, id: &RequestId) -> CancellationToken {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(id.clone())
+            .or_default()
+            .clone()
+    }
+}
+
+struct RemoteRequest {
+    client: CancellableClient,
+    id: RequestId,
+}
+
+impl Drop for RemoteRequest {
+    fn drop(&mut self) {
+        self.client
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
+    }
+}
+
+impl StreamableHttpClient for CancellableClient {
+    type Error = reqwest::Error;
+
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let request = match &message {
+            ClientJsonRpcMessage::Request(request) => Some((
+                self.cancellation(&request.id),
+                RemoteRequest {
+                    client: self.clone(),
+                    id: request.id.clone(),
+                },
+            )),
+            _ => None,
+        };
+        let token = request
+            .as_ref()
+            .map(|(token, _)| token.clone())
+            .unwrap_or_default();
+        let response = tokio::select! {
+            _ = token.cancelled() => return Err(StreamableHttpError::UnexpectedServerResponse("request cancelled".into())),
+            response = self.client.post_message(uri, message, session_id, auth_header, custom_headers) => response?,
+        };
+        Ok(match response {
+            StreamableHttpPostResponse::Sse(stream, session) => StreamableHttpPostResponse::Sse(
+                stream
+                    .take_until(token.cancelled_owned())
+                    .map(move |event| {
+                        let _ = &request;
+                        event
+                    })
+                    .boxed(),
+                session,
+            ),
+            response => response,
+        })
+    }
+
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.client
+            .delete_session(uri, session_id, auth_header, custom_headers)
+            .await
+    }
+
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        custom_headers: HashMap<http::HeaderName, http::HeaderValue>,
+    ) -> Result<BoxedSseResponse, StreamableHttpError<Self::Error>> {
+        self.client
+            .get_stream(uri, session_id, last_event_id, auth_header, custom_headers)
+            .await
+    }
+}
+
+pub fn transport(cfg: &Config) -> anyhow::Result<StreamableHttpClientTransport<CancellableClient>> {
+    Ok(bridge_transport(cfg)?.0)
+}
+
+fn bridge_transport(
+    cfg: &Config,
+) -> anyhow::Result<(
+    StreamableHttpClientTransport<CancellableClient>,
+    CancellableClient,
+)> {
     let endpoint = cfg
         .remote
         .endpoint
@@ -164,13 +284,17 @@ pub fn transport(cfg: &Config) -> anyhow::Result<StreamableHttpClientTransport<r
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
-    let transport = StreamableHttpClientTransport::with_client(
+    let client = CancellableClient {
         client,
+        active: Default::default(),
+    };
+    let transport = StreamableHttpClientTransport::with_client(
+        client.clone(),
         StreamableHttpClientTransportConfig::with_uri(Arc::<str>::from(endpoint))
             .auth_header(key)
             .reinit_on_expired_session(true),
     );
-    Ok(transport)
+    Ok((transport, client))
 }
 
 /// Call one hosted MCP tool and close the short-lived client connection.
@@ -201,9 +325,8 @@ pub async fn validate_config(cfg: &Config) -> anyhow::Result<String> {
 pub async fn serve_stdio(cfg: &Config) -> anyhow::Result<()> {
     let _run = crate::instances::register(&crate::cli::home(), "mcp");
     let local_peer = Arc::new(std::sync::OnceLock::new());
-    let remote = ListChanged(local_peer.clone())
-        .serve(transport(cfg)?)
-        .await?;
+    let (transport, client) = bridge_transport(cfg)?;
+    let remote = ListChanged(local_peer.clone()).serve(transport).await?;
     let info = remote
         .peer()
         .peer_info()
@@ -212,6 +335,8 @@ pub async fn serve_stdio(cfg: &Config) -> anyhow::Result<()> {
     let bridge = StdioBridge {
         peer: remote.peer().clone(),
         info,
+        client,
+        home: crate::cli::home(),
     };
     let (input, output) = stdio();
     let local = bridge
@@ -238,19 +363,21 @@ impl ClientHandler for ListChanged {
 struct StdioBridge {
     peer: Peer<RoleClient>,
     info: ServerInfo,
+    client: CancellableClient,
+    home: PathBuf,
 }
 
 impl Service<RoleServer> for StdioBridge {
     async fn handle_request(
         &self,
         request: ClientRequest,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ServerResult, ErrorData> {
         if matches!(request, ClientRequest::InitializeRequest(_)) {
             return Ok(ServerResult::InitializeResult(self.info.clone()));
         }
-        let home = crate::cli::home();
-        let _admission = crate::instances::admit_request(&home)
+        let home = &self.home;
+        let _admission = crate::instances::admit_request(home)
             .map_err(|_| ErrorData::internal_error(crate::instances::UPDATING, None))?;
         let image_path = match &request {
             ClientRequest::CallToolRequest(call) if call.params.name.as_ref() == "create_image" => {
@@ -263,10 +390,35 @@ impl Service<RoleServer> for StdioBridge {
             }
             _ => None,
         };
-        let result = tokio::select! { biased;
-            _ = crate::instances::forced(&home) => return Err(ErrorData::internal_error(crate::instances::UPDATING, None)),
-            result = self.peer.send_request(request) => result.map_err(remote_error)?,
+        let request = self
+            .peer
+            .send_cancellable_request(request, Default::default())
+            .await
+            .map_err(remote_error)?;
+        let id = request.id.clone();
+        let token = self.client.cancellation(&id);
+        let cancellation = token.clone().drop_guard();
+        let cancelled = async {
+            tokio::select! {
+                _ = context.ct.cancelled() => "request cancelled",
+                _ = crate::instances::forced(home) => crate::instances::UPDATING,
+            }
         };
+        let result = tokio::select! { biased;
+            reason = cancelled => {
+                token.cancel();
+                let _ = self.peer.notify_cancelled(rmcp::model::CancelledNotificationParam { request_id: id, reason: Some(reason.into()) }).await;
+                return Err(ErrorData::internal_error(reason, None));
+            },
+            result = request.await_response() => result,
+        };
+        drop(cancellation);
+        self.client
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        let result = result.map_err(remote_error)?;
         Ok(match (image_path, result) {
             (Some(path), ServerResult::CallToolResult(result)) => {
                 ServerResult::CallToolResult(materialize_remote_artifacts(result, Some(path)))
@@ -285,7 +437,11 @@ impl Service<RoleServer> for StdioBridge {
     ) -> Result<(), ErrorData> {
         // The hosted peer already completed its own initialized handshake. Forwarding a second
         // initialized notification is unnecessary; other notifications remain useful upstream.
-        if matches!(notification, ClientNotification::InitializedNotification(_)) {
+        if matches!(
+            notification,
+            ClientNotification::InitializedNotification(_)
+                | ClientNotification::CancelledNotification(_)
+        ) {
             return Ok(());
         }
         self.peer
@@ -625,6 +781,96 @@ mod tests {
     };
     use rmcp::{RoleServer, Service};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cancelling_bridge_request_closes_only_its_http_stream() {
+        use axum::{body::Body, response::IntoResponse, routing::post, Json};
+        use serde_json::json;
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let disconnected = CancellationToken::new();
+        let app = axum::Router::new().route("/mcp", post({
+            let started = started.clone();
+            let disconnected = disconnected.clone();
+            move |Json(body): Json<serde_json::Value>| {
+                let started = started.clone();
+                let disconnected = disconnected.clone();
+                async move {
+                    match body["method"].as_str().unwrap() {
+                        "initialize" => Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"test","version":"1"}}})).into_response(),
+                        "tools/call" => {
+                            started.add_permits(1);
+                            let stream = futures_util::stream::unfold(disconnected.drop_guard(), |guard| async move {
+                                std::future::pending::<()>().await;
+                                Some((Ok::<_, std::io::Error>(""), guard))
+                            });
+                            ([("content-type", "text/event-stream")], Body::from_stream(stream)).into_response()
+                        }
+                        "tools/list" => Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{"tools":[]}})).into_response(),
+                        _ => http::StatusCode::ACCEPTED.into_response(),
+                    }
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = Config {
+            remote: config::RemoteConfig {
+                endpoint: Some(format!("http://{}/mcp", listener.local_addr().unwrap())),
+                api_key: Some("test".into()),
+            },
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let (transport, client) = bridge_transport(&cfg).unwrap();
+        let remote = ().serve(transport).await.unwrap();
+        let home =
+            std::env::temp_dir().join(format!("fetchira_bridge_cancel_{}", rand::random::<u64>()));
+        std::fs::create_dir(&home).unwrap();
+        let bridge = StdioBridge {
+            peer: remote.peer().clone(),
+            info: (*remote.peer().peer_info().unwrap()).clone(),
+            client: client.clone(),
+            home: home.clone(),
+        };
+        let (input, output) = tokio::io::duplex(8192);
+        let bridge_task = tokio::spawn(async move { bridge.serve(output).await.unwrap() });
+        let local = ().serve(input).await.unwrap();
+        let bridge = bridge_task.await.unwrap();
+        let request = local
+            .peer()
+            .send_cancellable_request(
+                ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
+                    CallToolRequestParams::new("slow"),
+                )),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        request.cancel(None).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), disconnected.cancelled())
+            .await
+            .expect("local cancellation closes HTTP response");
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), local.peer().list_all_tools())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_empty()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(client.active.lock().unwrap().is_empty());
+        local.cancel().await.unwrap();
+        bridge.cancel().await.unwrap();
+        remote.cancel().await.unwrap();
+        server.abort();
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn bridge_preserves_hosted_protocol_errors() {

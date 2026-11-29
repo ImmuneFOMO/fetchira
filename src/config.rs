@@ -483,6 +483,24 @@ fn env_secret(name: &str) -> Option<String> {
         .get(name, |name| std::env::var(name).ok())
 }
 
+pub fn public_url() -> anyhow::Result<Option<reqwest::Url>> {
+    let Some(value) = std::env::var_os("FETCHIRA_PUBLIC_URL") else {
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(&value.to_string_lossy())?;
+    anyhow::ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.path() == "/"
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "FETCHIRA_PUBLIC_URL must be https://host[:port]"
+    );
+    Ok(Some(url))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,7 +2,11 @@
 
 [Home](../README.md) · [Local setup](setup.md) · [CLI](cli.md) · [Configuration](configuration.md)
 
-Hosted mode runs the same router and MCP tools as local stdio, but exposes them at one private HTTPS endpoint. There is no signup, billing or multi-owner tenancy: one administrator owns the server and issues scoped keys to trusted users.
+Hosted mode runs the same router and MCP tools as local stdio, but exposes them at one private HTTPS endpoint. The `/mcp` endpoint is stateless: it issues no `Mcp-Session-Id`, and GET/DELETE return 405. POST responses use SSE with 15-second keep-alives for long calls; disconnecting cancels the call. rmcp currently ignores stateless cancellation notifications, so close the connection to cancel. Tool-list changes are fetched with `tools/list`.
+
+Set `FETCHIRA_PUBLIC_URL=https://host[:port]` to restrict MCP Host headers to that hostname and loopback hosts. Without it, Host validation remains open for compatibility. Browser Origins must match that exact public origin, or a loopback HTTP(S) origin when unset; requests without Origin are accepted.
+
+There is no signup, billing or multi-owner tenancy: one administrator owns the server and issues scoped keys to trusted users.
 
 ## Docker Compose
 

@@ -40,7 +40,7 @@ struct HostedState {
     store: Store,
     active: Arc<tokio::sync::Semaphore>,
     key_active: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
-    mcp_sessions: Arc<tokio::sync::Mutex<HashMap<String, String>>>,
+    public_url: Option<reqwest::Url>,
     updates: crate::hosted_update::UpdateState,
     last_warm: Arc<tokio::sync::Mutex<Option<Instant>>>,
     home: PathBuf,
@@ -81,6 +81,24 @@ impl Drop for HostedRequestLease {
     }
 }
 
+struct HostedResponse {
+    stream: Option<axum::body::BodyDataStream>,
+    cancellation: CancellationToken,
+}
+
+impl Drop for HostedResponse {
+    fn drop(&mut self) {
+        self.cancellation.cancel();
+        if let Some(mut stream) = self.stream.take() {
+            // Keep RMCP's receiver alive until its terminal send signals service termination.
+            tokio::spawn(async move {
+                use futures_util::StreamExt;
+                while stream.next().await.is_some() {}
+            });
+        }
+    }
+}
+
 pub async fn run(home: &std::path::Path, bind: &str) -> anyhow::Result<()> {
     let updates = crate::hosted_update::UpdateState::load(home)?;
     let result = run_inner(home, bind, updates.clone()).await;
@@ -98,6 +116,7 @@ async fn run_inner(
     updates: crate::hosted_update::UpdateState,
 ) -> anyhow::Result<()> {
     updates.validate_startup().await?;
+    let public_url = config::public_url()?;
     crate::web::require_browser()?;
     let config_path = home.join("fetchira.toml");
     let cfg = config::load_hosted(&config_path)?;
@@ -113,7 +132,7 @@ async fn run_inner(
         store: store.clone(),
         active: Arc::new(tokio::sync::Semaphore::new(64)),
         key_active: Default::default(),
-        mcp_sessions: Default::default(),
+        public_url,
         updates,
         last_warm: Default::default(),
         home: home.to_path_buf(),
@@ -129,9 +148,7 @@ async fn run_inner(
     }
 
     let cancellation = CancellationToken::new();
-    let mut http_config = StreamableHttpServerConfig::default();
-    http_config.cancellation_token = cancellation.clone();
-    http_config.allowed_hosts.clear();
+    let http_config = mcp_http_config(cancellation.clone(), state.public_url.as_ref());
     let mcp = StreamableHttpService::new(
         {
             let shared_router = shared_router.clone();
@@ -1829,12 +1846,63 @@ fn maintenance_response() -> Response {
         .into_response()
 }
 
+fn mcp_http_config(
+    cancellation: CancellationToken,
+    public_url: Option<&reqwest::Url>,
+) -> StreamableHttpServerConfig {
+    let mut config = StreamableHttpServerConfig::default();
+    config.cancellation_token = cancellation;
+    config.stateful_mode = false;
+    if let Some(url) = public_url {
+        config
+            .allowed_hosts
+            .push(url.host_str().unwrap_or_default().into());
+    } else {
+        config.allowed_hosts.clear();
+    }
+    config
+}
+
+fn origin_allowed(origin: &str, public_url: Option<&reqwest::Url>) -> bool {
+    let Ok(url) = reqwest::Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    match public_url {
+        Some(public) => url.origin() == public.origin(),
+        None => url.host_str().is_some_and(|host| {
+            host == "localhost"
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        }),
+    }
+}
+
 async fn authenticate(
     State(state): State<HostedState>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    if path.starts_with("/mcp")
+        && req.headers().get_all("origin").iter().any(|origin| {
+            !origin
+                .to_str()
+                .is_ok_and(|origin| origin_allowed(origin, state.public_url.as_ref()))
+        })
+    {
+        return (StatusCode::FORBIDDEN, "Origin is not allowed").into_response();
+    }
     let health = matches!(path, "/healthz" | "/readyz" | "/version" | "/admin/update");
     let api = path.starts_with("/mcp")
         || path.starts_with("/admin/")
@@ -1907,19 +1975,6 @@ async fn authenticate(
         )
             .into_response();
     }
-    let session = match req.headers().get("mcp-session-id") {
-        Some(value) => match value.to_str() {
-            Ok(value) => Some(value.to_string()),
-            Err(_) => return (StatusCode::BAD_REQUEST, "invalid MCP session ID").into_response(),
-        },
-        None => None,
-    };
-    if let Some(session) = &session {
-        let sessions = state.mcp_sessions.lock().await;
-        if sessions.get(session) != Some(&key.id) {
-            return (StatusCode::NOT_FOUND, "MCP session not found").into_response();
-        }
-    }
     let global_permit = match tokio::time::timeout(
         std::time::Duration::from_secs(1),
         state.active.clone().acquire_owned(),
@@ -1971,7 +2026,9 @@ async fn authenticate(
             return (StatusCode::SERVICE_UNAVAILABLE, "quota store unavailable").into_response();
         }
     };
-    req.extensions_mut().insert(state.updates.token().await);
+    let cancellation = state.updates.token().await.child_token();
+    let guard = cancellation.clone().drop_guard();
+    req.extensions_mut().insert(cancellation.clone());
     let key_sem = {
         let mut active = state.key_active.lock().await;
         active
@@ -1995,7 +2052,6 @@ async fn authenticate(
     };
     let _ = state.store.touch_api_key(&key.id).await;
     let started = Instant::now();
-    let method = req.method().clone();
     let (status_tx, status_rx) = tokio::sync::oneshot::channel();
     req.extensions_mut().insert(Arc::new(HostedRequestLease {
         store: state.store.clone(),
@@ -2009,25 +2065,28 @@ async fn authenticate(
     let response = crate::usage::HOSTED_REQUEST_ID
         .scope(request_id.clone(), next.run(req))
         .await;
-    if response.status().is_success() {
-        if let Some(created) = response
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|value| value.to_str().ok())
-        {
-            state
-                .mcp_sessions
-                .lock()
-                .await
-                .insert(created.to_string(), key.id.clone());
-        } else if method == axum::http::Method::DELETE {
-            if let Some(session) = &session {
-                state.mcp_sessions.lock().await.remove(session);
-            }
-        }
-    }
     let _ = status_tx.send(response.status().as_u16());
-    with_rate_limit_headers(response, quota)
+    let (parts, body) = response.into_parts();
+    let stream = futures_util::stream::unfold(
+        HostedResponse {
+            stream: Some(body.into_data_stream()),
+            cancellation: guard.disarm(),
+        },
+        |mut response| async move {
+            use futures_util::StreamExt;
+            match response.stream.as_mut()?.next().await {
+                Some(chunk) => Some((chunk, response)),
+                None => {
+                    response.stream.take();
+                    None
+                }
+            }
+        },
+    );
+    with_rate_limit_headers(
+        Response::from_parts(parts, axum::body::Body::from_stream(stream)),
+        quota,
+    )
 }
 
 /// Cancellation must be able to reach RMCP even when the request it targets owns the last permit.
@@ -2132,13 +2191,16 @@ mod tests {
                         .expect("RMCP request parts");
                     assert!(parts.extensions.get::<Arc<HostedRequestLease>>().is_some());
                     self.started.add_permits(1);
-                    let result = crate::mcp::cancellable(context.ct.clone(), async {
-                        let permit = self.release.acquire().await;
-                        permit.expect("release semaphore").forget();
-                        ServerResult::CallToolResult(CallToolResult::success(vec![Content::text(
-                            "done",
-                        )]))
-                    })
+                    let result = crate::mcp::cancellable(
+                        parts.extensions.get::<CancellationToken>().unwrap().clone(),
+                        async {
+                            let permit = self.release.acquire().await;
+                            permit.expect("release semaphore").forget();
+                            ServerResult::CallToolResult(CallToolResult::success(vec![
+                                Content::text("done"),
+                            ]))
+                        },
+                    )
                     .await;
                     if result.is_err() {
                         self.cancelled.add_permits(1);
@@ -2187,7 +2249,7 @@ mod tests {
             store,
             active: Arc::new(tokio::sync::Semaphore::new(64)),
             key_active: Default::default(),
-            mcp_sessions: Default::default(),
+            public_url: None,
             updates: Default::default(),
             last_warm: Default::default(),
             home: std::env::temp_dir(),
@@ -2239,7 +2301,7 @@ mod tests {
         let mcp = StreamableHttpService::new(
             move || Ok(service.clone()),
             Arc::new(LocalSessionManager::default()),
-            StreamableHttpServerConfig::default(),
+            mcp_http_config(CancellationToken::new(), state.public_url.as_ref()),
         );
         let app = axum::Router::new()
             .nest_service("/mcp", mcp)
@@ -2248,7 +2310,7 @@ mod tests {
         (app, state)
     }
 
-    async fn initialize_mcp(client: &reqwest::Client, url: &str, key: &str) -> String {
+    async fn initialize_mcp(client: &reqwest::Client, url: &str, key: &str) {
         let response = client
             .post(url)
             .bearer_auth(key)
@@ -2268,22 +2330,14 @@ mod tests {
             .await
             .expect("initialize response");
         assert_eq!(response.status(), StatusCode::OK);
-        let session = response
-            .headers()
-            .get("mcp-session-id")
-            .expect("session header")
-            .to_str()
-            .expect("session text")
-            .to_string();
+        assert!(response.headers().get("mcp-session-id").is_none());
         let _ = response.bytes().await.expect("initialize body");
-        session
     }
 
     fn mcp_post(
         client: &reqwest::Client,
         url: &str,
         key: &str,
-        session: &str,
         body: serde_json::Value,
     ) -> reqwest::RequestBuilder {
         client
@@ -2292,8 +2346,111 @@ mod tests {
             .header("accept", "application/json, text/event-stream")
             .header("content-type", "application/json")
             .header("mcp-protocol-version", "2025-11-25")
-            .header("mcp-session-id", session)
             .json(&body)
+    }
+
+    #[test]
+    fn mcp_origins_match_exactly() {
+        let public = reqwest::Url::parse("https://fetchira.example:8443").unwrap();
+        assert!(origin_allowed(
+            "https://fetchira.example:8443",
+            Some(&public)
+        ));
+        for origin in [
+            "https://fetchira.example",
+            "http://fetchira.example:8443",
+            "https://other.example:8443",
+            "null",
+            "https://fetchira.example:8443/path",
+            "https://fetchira.example:8443?x",
+            "https://user@fetchira.example:8443",
+        ] {
+            assert!(!origin_allowed(origin, Some(&public)), "{origin}");
+        }
+        for origin in [
+            "http://localhost:1234",
+            "https://127.0.0.1",
+            "http://[::1]:3456",
+        ] {
+            assert!(origin_allowed(origin, None));
+        }
+        for origin in [
+            "https://foreign.example",
+            "null",
+            "http://localhost.foreign.example",
+            "file:///",
+            "http://192.168.0.1",
+        ] {
+            assert!(!origin_allowed(origin, None));
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_rejects_foreign_host_and_origin() {
+        let store = fresh_store("mcp_headers").await;
+        let key = auth::generate_key("headers", [auth::Scope::Mcp]).unwrap();
+        store
+            .save_api_key_with_limits(&key, "test", 20, 0, 0, 1, None)
+            .await
+            .unwrap();
+        let mut state = test_state(store);
+        state.public_url = Some(reqwest::Url::parse("https://fetchira.example:8443").unwrap());
+        let service = BlockingMcp {
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            cancelled: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let mcp = StreamableHttpService::new(
+            move || Ok(service.clone()),
+            Arc::new(LocalSessionManager::default()),
+            mcp_http_config(CancellationToken::new(), state.public_url.as_ref()),
+        );
+        let app = axum::Router::new()
+            .nest_service("/mcp", mcp)
+            .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        for (host, origin, expected) in [
+            ("foreign.example", None, StatusCode::FORBIDDEN),
+            (
+                "fetchira.example",
+                Some("https://foreign.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            ("fetchira.example", Some("null"), StatusCode::FORBIDDEN),
+            (
+                "fetchira.example",
+                Some("https://fetchira.example"),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "fetchira.example",
+                Some("https://fetchira.example:8443"),
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            ("fetchira.example", None, StatusCode::METHOD_NOT_ALLOWED),
+            ("localhost:1234", None, StatusCode::METHOD_NOT_ALLOWED),
+            ("[::1]:1234", None, StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let mut request = client
+                .get(&url)
+                .bearer_auth(&key.plaintext)
+                .header("host", host);
+            if let Some(origin) = origin {
+                request = request.header("origin", origin);
+            }
+            assert_eq!(
+                request.send().await.unwrap().status(),
+                expected,
+                "{host} {origin:?}"
+            );
+        }
+        server.abort();
     }
 
     #[test]
@@ -2316,7 +2473,55 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rmcp_permit_tracks_tool_after_disconnect_and_releases_on_cancel() {
+    async fn rmcp_disconnections_do_not_leak_tasks() {
+        let store = fresh_store("rmcp_tasks").await;
+        let key = auth::generate_key("tasks", [auth::Scope::Mcp]).unwrap();
+        store
+            .save_api_key_with_limits(&key, "test", 100, 0, 0, 1, None)
+            .await
+            .unwrap();
+        let service = BlockingMcp {
+            started: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            cancelled: Arc::new(tokio::sync::Semaphore::new(0)),
+        };
+        let (app, _) = test_mcp_app(store, service.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        initialize_mcp(&client, &url, &key.plaintext).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let metrics = tokio::runtime::Handle::current().metrics();
+        let before = metrics.num_alive_tasks();
+        for id in 2..8 {
+            let response = mcp_post(&client, &url, &key.plaintext, json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"slow","arguments":{}}})).send().await.unwrap();
+            service.started.acquire().await.unwrap().forget();
+            drop(response);
+            tokio::time::timeout(Duration::from_secs(1), service.cancelled.acquire())
+                .await
+                .unwrap()
+                .unwrap()
+                .forget();
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while metrics.num_alive_tasks() > before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("disconnected request tasks terminate");
+        eprintln!(
+            "six disconnects: live tasks {before} -> {}",
+            metrics.num_alive_tasks()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rmcp_disconnect_cancels_tool_and_releases_permits() {
         let store = fresh_store("rmcp_lease").await;
         let key = auth::generate_key("rmcp-lease", [auth::Scope::Mcp]).expect("key");
         store
@@ -2338,13 +2543,12 @@ mod tests {
         });
         let client = reqwest::Client::new();
         let url = format!("http://{addr}/mcp");
-        let session = initialize_mcp(&client, &url, &key.plaintext).await;
+        initialize_mcp(&client, &url, &key.plaintext).await;
 
         let first = mcp_post(
             &client,
             &url,
             &key.plaintext,
-            &session,
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}}),
         )
         .send()
@@ -2357,13 +2561,10 @@ mod tests {
             .await
             .expect("tool started")
             .forget();
-        drop(first);
-
         let blocked = mcp_post(
             &client,
             &url,
             &key.plaintext,
-            &session,
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slow","arguments":{}}}),
         )
         .send()
@@ -2377,7 +2578,12 @@ mod tests {
             .iter()
             .any(|row| row["status"] == 0));
 
-        service.release.add_permits(1);
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(1), service.cancelled.acquire())
+            .await
+            .expect("disconnect cancels handler")
+            .unwrap()
+            .forget();
         for _ in 0..100 {
             let available = state
                 .key_active
@@ -2399,7 +2605,7 @@ mod tests {
                 .expect("key semaphore")
                 .available_permits(),
             1,
-            "permit must release when the disconnected tool finishes"
+            "permit must release when the disconnected tool is cancelled"
         );
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -2420,7 +2626,6 @@ mod tests {
             &client,
             &url,
             &key.plaintext,
-            &session,
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"slow","arguments":{}}}),
         )
         .send()
@@ -2432,23 +2637,22 @@ mod tests {
             .await
             .expect("second tool started")
             .forget();
-        drop(cancelled_call);
         let cancellation = mcp_post(
             &client,
             &url,
             &key.plaintext,
-            &session,
             json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":4,"reason":"test"}}),
         )
         .send()
         .await
         .expect("cancellation response");
         assert!(cancellation.status().is_success());
-        service
-            .cancelled
-            .acquire()
+        assert!(service.cancelled.try_acquire().is_err());
+        drop(cancelled_call);
+        tokio::time::timeout(Duration::from_secs(1), service.cancelled.acquire())
             .await
-            .expect("handler cancelled")
+            .expect("handler cancelled on disconnect")
+            .unwrap()
             .forget();
         tokio::time::timeout(Duration::from_secs(1), async {
             loop {
@@ -2470,89 +2674,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rmcp_session_is_bound_to_the_key_that_initialized_it() {
-        let store = fresh_store("rmcp_key_session").await;
-        let key_a = auth::generate_key("key-a", [auth::Scope::Mcp]).expect("key A");
-        let key_b = auth::generate_key("key-b", [auth::Scope::Mcp]).expect("key B");
-        for key in [&key_a, &key_b] {
+    async fn rmcp_is_stateless_between_keys() {
+        let store = fresh_store("rmcp_stateless").await;
+        let keys = [
+            auth::generate_key("key-a", [auth::Scope::Mcp]).unwrap(),
+            auth::generate_key("key-b", [auth::Scope::Mcp]).unwrap(),
+        ];
+        for key in &keys {
             store
                 .save_api_key_with_limits(key, "test", 20, 0, 0, 1, None)
                 .await
-                .expect("save key");
+                .unwrap();
         }
         let service = BlockingMcp {
             started: Arc::new(tokio::sync::Semaphore::new(0)),
-            release: Arc::new(tokio::sync::Semaphore::new(0)),
+            release: Arc::new(tokio::sync::Semaphore::new(2)),
             cancelled: Arc::new(tokio::sync::Semaphore::new(0)),
         };
         let (app, _) = test_mcp_app(store.clone(), service);
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind listener");
-        let addr = listener.local_addr().expect("local addr");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
-            axum::serve(listener, app).await.expect("serve test app");
+            axum::serve(listener, app).await.unwrap();
         });
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/mcp");
-        let session = initialize_mcp(&client, &url, &key_a.plaintext).await;
-
-        let post = mcp_post(
-            &client,
-            &url,
-            &key_b.plaintext,
-            &session,
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}}),
-        )
-        .send()
-        .await
-        .expect("cross-key POST");
-        let get = client
-            .get(&url)
-            .bearer_auth(&key_b.plaintext)
-            .header("accept", "text/event-stream")
-            .header("mcp-protocol-version", "2025-11-25")
-            .header("mcp-session-id", &session)
-            .send()
-            .await
-            .expect("cross-key GET");
-        let delete = client
-            .delete(&url)
-            .bearer_auth(&key_b.plaintext)
-            .header("mcp-protocol-version", "2025-11-25")
-            .header("mcp-session-id", &session)
-            .send()
-            .await
-            .expect("cross-key DELETE");
-        assert_eq!(post.status(), StatusCode::NOT_FOUND);
-        assert_eq!(get.status(), StatusCode::NOT_FOUND);
-        assert_eq!(delete.status(), StatusCode::NOT_FOUND);
-        assert!(store
-            .recent_requests(Some(&key_b.id), 10)
-            .await
-            .expect("key B requests")
-            .is_empty());
-
-        let deleted = client
-            .delete(&url)
-            .bearer_auth(&key_a.plaintext)
-            .header("mcp-protocol-version", "2025-11-25")
-            .header("mcp-session-id", &session)
-            .send()
-            .await
-            .expect("owner DELETE");
-        assert!(deleted.status().is_success());
-        let stale = mcp_post(
-            &client,
-            &url,
-            &key_a.plaintext,
-            &session,
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slow","arguments":{}}}),
-        )
-        .send()
-        .await
-        .expect("stale session");
-        assert_eq!(stale.status(), StatusCode::NOT_FOUND);
+        initialize_mcp(&client, &url, &keys[0].plaintext).await;
+        for key in &keys {
+            let call = mcp_post(&client, &url, &key.plaintext, json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{}}})).send().await.unwrap();
+            assert_eq!(call.status(), StatusCode::OK);
+            assert!(call.headers().get("mcp-session-id").is_none());
+            assert!(call.text().await.unwrap().contains("done"));
+            for method in [reqwest::Method::GET, reqwest::Method::DELETE] {
+                let response = client
+                    .request(method, &url)
+                    .bearer_auth(&key.plaintext)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+            }
+        }
+        for key in &keys {
+            assert!(!store
+                .recent_requests(Some(&key.id), 10)
+                .await
+                .unwrap()
+                .is_empty());
+        }
         server.abort();
     }
 
@@ -2760,7 +2928,7 @@ mod tests {
             store,
             active: Arc::new(tokio::sync::Semaphore::new(64)),
             key_active: Default::default(),
-            mcp_sessions: Default::default(),
+            public_url: None,
             updates: Default::default(),
             last_warm: Default::default(),
             home: home.clone(),
