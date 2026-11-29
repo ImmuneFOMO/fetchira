@@ -1,0 +1,24 @@
+[Unit]
+Description=Fetchira node key unlock
+After=network-online.target
+Wants=network-online.target
+Before=data.mount
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/bin/fetchira node-unlock fetch /etc/fetchira/unlock.json /run/fetchira-unlock/keys
+RuntimeDirectory=fetchira-unlock
+RuntimeDirectoryMode=0700
+RemainAfterExit=yes
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/fetchira-unlock
+
+[Install]
+WantedBy=multi-user.target

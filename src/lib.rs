@@ -8,6 +8,7 @@ pub mod httptrace;
 pub mod instances;
 pub mod invoke;
 pub mod mcp;
+pub mod node;
 pub mod providers;
 pub mod proxy;
 pub mod remote;

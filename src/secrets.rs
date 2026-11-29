@@ -4,6 +4,7 @@ use aes_gcm::{
 };
 use base64::Engine;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 const PREFIX: &str = "enc:";
 const NONCE_LEN: usize = 12;
@@ -17,13 +18,27 @@ pub fn require_master_key() -> anyhow::Result<()> {
     master_key().map(|_| ())
 }
 
-fn master_key() -> anyhow::Result<String> {
+fn master_key() -> anyhow::Result<Zeroizing<String>> {
+    if std::env::var_os("FETCHIRA_HOSTED_WORKER").is_some() {
+        anyhow::ensure!(
+            std::env::var("FETCHIRA_HOSTED_WORKER").as_deref() == Ok("1"),
+            "invalid hosted worker mode"
+        );
+        anyhow::ensure!(
+            std::env::var_os("FETCHIRA_MASTER_KEY").is_none(),
+            "FETCHIRA_MASTER_KEY is forbidden in hosted workers"
+        );
+        let path = std::env::var("FETCHIRA_MASTER_KEY_FILE")?;
+        let value = Zeroizing::new(std::fs::read_to_string(path)?);
+        anyhow::ensure!(!value.is_empty(), "master key file is empty");
+        return Ok(value);
+    }
     let value = std::env::var("FETCHIRA_MASTER_KEY").ok().or_else(|| {
         std::env::var("FETCHIRA_MASTER_KEY_FILE")
             .ok()
             .and_then(|path| std::fs::read_to_string(path).ok())
     });
-    value
+    value.map(Zeroizing::new)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| {
             anyhow::anyhow!(
@@ -32,8 +47,8 @@ fn master_key() -> anyhow::Result<String> {
         })
 }
 
-fn key(master: &str) -> [u8; 32] {
-    Sha256::digest(master.as_bytes()).into()
+fn key(master: &str) -> Zeroizing<[u8; 32]> {
+    Zeroizing::new(Sha256::digest(master.as_bytes()).into())
 }
 
 pub fn encrypt(value: &str) -> anyhow::Result<String> {
@@ -56,7 +71,7 @@ fn seal(value: &str, master: &str) -> anyhow::Result<String> {
     if master.is_empty() {
         anyhow::bail!("FETCHIRA_MASTER_KEY cannot be empty");
     }
-    let cipher = Aes256Gcm::new_from_slice(&key(master))
+    let cipher = Aes256Gcm::new_from_slice(key(master).as_ref())
         .map_err(|_| anyhow::anyhow!("invalid master key"))?;
     let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let mut out = nonce.to_vec();
@@ -85,7 +100,7 @@ pub(crate) fn decrypt_with_master(value: &str, master: &str) -> anyhow::Result<S
         anyhow::bail!("invalid encrypted secret");
     }
     let (nonce, data) = raw.split_at(NONCE_LEN);
-    let cipher = Aes256Gcm::new_from_slice(&key(master))
+    let cipher = Aes256Gcm::new_from_slice(key(master).as_ref())
         .map_err(|_| anyhow::anyhow!("invalid master key"))?;
     #[allow(deprecated)]
     let nonce = Nonce::clone_from_slice(nonce);
@@ -116,6 +131,36 @@ pub(crate) fn env_lock() -> std::sync::MutexGuard<'static, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hosted_worker_requires_exact_file_key() {
+        let _guard = env_lock();
+        let saved: Vec<_> = [
+            "FETCHIRA_HOSTED_WORKER",
+            "FETCHIRA_MASTER_KEY",
+            "FETCHIRA_MASTER_KEY_FILE",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect();
+        let path = std::env::temp_dir().join(format!("master-key-{}", rand::random::<u64>()));
+        std::fs::write(&path, "exact-key\n").unwrap();
+        std::env::set_var("FETCHIRA_HOSTED_WORKER", "1");
+        std::env::remove_var("FETCHIRA_MASTER_KEY");
+        std::env::set_var("FETCHIRA_MASTER_KEY_FILE", &path);
+        assert_eq!(master_key().unwrap().as_str(), "exact-key\n");
+        std::env::set_var("FETCHIRA_MASTER_KEY", "override");
+        assert!(master_key().is_err());
+        std::env::remove_var("FETCHIRA_MASTER_KEY");
+        std::fs::remove_file(&path).unwrap();
+        assert!(master_key().is_err());
+        for (name, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
 
     #[test]
     fn roundtrip() {

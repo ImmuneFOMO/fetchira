@@ -907,6 +907,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rust-embed",
+ "rustls",
  "schemars",
  "self-replace",
  "semver",
@@ -917,6 +918,7 @@ dependencies = [
  "subtle",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "toml",
@@ -926,6 +928,7 @@ dependencies = [
  "wiremock",
  "wreq",
  "wreq-util",
+ "zeroize",
 ]
 
 [[package]]
@@ -2505,6 +2508,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b92b125634d9b795e7beca796cc790df15a7fb38323bf3196fda83292d06b1f"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "rustls-pki-types",
  "rustls-webpki",
@@ -4356,6 +4360,9 @@ name = "zeroize"
 version = "1.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e13c156562582aa81c60cb29407084cdb54c4164760106ab78e6c5b0858cf64e"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zerotrie"

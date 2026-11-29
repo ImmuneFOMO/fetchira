@@ -285,7 +285,16 @@ pub(crate) fn write_atomic(path: &Path, text: &str, private: bool) -> Result<()>
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temp, &target)
+        std::fs::rename(&temp, &target)?;
+        #[cfg(unix)]
+        std::fs::File::open(
+            target
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?
+        .sync_all()?;
+        Ok(())
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
