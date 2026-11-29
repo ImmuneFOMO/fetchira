@@ -45,7 +45,7 @@ impl Context {
         &self,
         provider: Option<ProviderKind>,
     ) -> Result<String, &'static str> {
-        if !self.allowed {
+        if !self.allowed || self.state.identity.is_some() {
             return Err("Ask the instance owner to configure provider credentials.");
         }
         let origin =
@@ -105,7 +105,7 @@ async fn headers(req: Request<axum::body::Body>, next: Next) -> Response {
 }
 
 async fn page(State(st): State<HostedState>) -> Response {
-    if st.public_url.is_none() {
+    if st.identity.is_some() || st.public_url.is_none() {
         return (StatusCode::NOT_FOUND, "Settings links are unavailable.").into_response();
     }
     let options = ProviderKind::all()
@@ -116,7 +116,10 @@ async fn page(State(st): State<HostedState>) -> Response {
     axum::response::Html(format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Provider settings</title><script src=\"/settings/script.js\" defer></script><body><h1>Provider settings</h1><p id=\"status\">Click to open your settings link.</p><button id=\"open\" type=\"button\">Open settings</button><form id=\"credentials\" hidden><label>Provider <select id=\"provider\">{options}</select></label><p><label>Account label (optional; use an existing label to replace its key) <input id=\"label\"></label></p><p><label>API key <input id=\"key\" type=\"password\" required autocomplete=\"off\"></label></p><button>Save credentials</button></form></body></html>")).into_response()
 }
 
-async fn script() -> Response {
+async fn script(State(st): State<HostedState>) -> Response {
+    if st.identity.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     (
         [("content-type", "text/javascript; charset=utf-8")],
         include_str!("../../webui/hosted/settings.js"),
@@ -165,6 +168,9 @@ async fn exchange(
     headers: HeaderMap,
     Json(input): Json<Exchange>,
 ) -> Response {
+    if st.identity.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if browser_origin(&st, &headers).is_err() || input.token.len() > 128 {
         return (StatusCode::FORBIDDEN, "Settings request rejected.").into_response();
     }
@@ -213,6 +219,9 @@ async fn save(
     headers: HeaderMap,
     Json(input): Json<Key>,
 ) -> Response {
+    if st.identity.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let id = match browser_session(&st, &headers) {
         Ok(id) => id,
         Err(message) => return (StatusCode::FORBIDDEN, message).into_response(),

@@ -11,6 +11,12 @@
 <button id="remove-others">Remove other passkeys and sign out other sessions</button>
 <button id="codes">Generate recovery codes</button>
 <label>Recovery code <input id="code" autocomplete="off"></label><button id="recover">Use recovery code</button>
+<section id="team" hidden><h2>Team</h2>
+<button id="members">Show members and usage</button><button id="invitations">Show pending invitations</button>
+<label>Display label or member/invitation ID <input id="value" autocomplete="off"></label>
+<label>Daily limit (0 means unlimited) <input id="limit" type="number" min="0" value="0"></label>
+<button id="approve">Approve pending member</button><button id="reject">Reject pending member</button><button id="invite">Create invitation</button><button id="revoke">Revoke invitation</button><button id="remove">Remove member</button><button id="limit-save">Save member limit</button></section>
+<button id="accept" hidden>Accept invitation with signed-in account</button>
 <pre id="status" aria-live="polite"></pre>
 <script nonce="nonce-fetchira">
 const csrf = 'CSRF_TOKEN', voucher = location.hash.slice(1);
@@ -47,6 +53,14 @@ async function ceremony(register) {
   if (next && next.startsWith('/oauth/authorize?')) location.assign(next);
 }
 function run(fn) { return () => { status.textContent = ''; fn().catch(e => status.textContent = e.message); }; }
+document.getElementById('team').hidden = location.pathname !== '/identity/team';
+document.getElementById('accept').hidden = location.pathname !== '/invite';
+for (const action of ['invite','invitations','revoke','remove','approve','reject','limit-save']) document.getElementById(action).onclick = run(async () => {
+  const result = await post('team/action', {action:action === 'limit-save' ? 'limit' : action,value:document.getElementById('value').value,limit:Number(document.getElementById('limit').value)});
+  status.textContent = JSON.stringify(result, null, 2);
+});
+document.getElementById('members').onclick = run(async () => { const response = await fetch('/identity/members'); status.textContent = JSON.stringify(await response.json(),null,2); });
+document.getElementById('accept').onclick = run(async () => { await post('team/action',{action:'accept',value:voucher}); status.textContent = 'Awaiting owner approval.'; });
 document.getElementById('login').onclick = run(() => ceremony(false));
 document.getElementById('register').onclick = run(() => ceremony(true));
 document.getElementById('logout').onclick = run(async () => { await post('logout', {}); status.textContent = 'Signed out.'; });

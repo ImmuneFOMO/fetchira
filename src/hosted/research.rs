@@ -52,8 +52,9 @@ impl Context {
             let charged = ctx.lease.charged.clone();
             tokio::spawn(crate::usage::HOSTED_REQUEST_ID.scope(request_id, crate::usage::HOSTED_CHARGE.scope(charged, async move {
                 let outcome = tokio::select! {
+                    biased;
+                    _ = ctx.cancellation.cancelled() => Err(ErrorData::internal_error(if ctx.lease._subject.as_ref().is_some_and(crate::gateway::team::SubjectLease::removed) { "Research cancelled because team membership was removed." } else { "Research interrupted by server update; start a new deep_research call." }, None)),
                     result = work => result,
-                    _ = ctx.cancellation.cancelled() => Err(ErrorData::internal_error("Research interrupted by server update; start a new deep_research call.", None)),
                 };
                 let (result, error) = match outcome {
                     Ok(reply) => match serde_json::to_string(&reply) {
@@ -62,7 +63,11 @@ impl Context {
                     },
                     Err(error) => (None, Some(error.message.to_string())),
                 };
-                let _ = ctx.lease.store.finish_research_job(&job, result.as_deref(), error.as_deref()).await;
+                if ctx.lease._subject.as_ref().is_some_and(crate::gateway::team::SubjectLease::removed) && ctx.cancellation.is_cancelled() {
+                    let _ = sqlx::query("UPDATE research_job SET status='cancelled',error='Research cancelled because team membership was removed.',finished_at=unixepoch() WHERE id=? AND status='running'").bind(&job).execute(ctx.lease.store.pool()).await;
+                } else {
+                    let _ = ctx.lease.store.finish_research_job(&job, result.as_deref(), error.as_deref()).await;
+                }
             })));
             Ok(())
         });

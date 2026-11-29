@@ -1003,6 +1003,22 @@ async fn consent_inner(
     let id = format!("oauth-{}", &random()[..20]);
     let now = Utc::now();
     let scope = req.scope.as_deref().unwrap_or_default();
+    if let Some(identity) = &st.identity {
+        identity
+            .bind_grant(
+                &id,
+                &subject,
+                &oauth
+                    .target(req.resource.as_deref())
+                    .unwrap_or_else(|| oauth.resource()),
+                &scope
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .map_err(|_| error(StatusCode::FORBIDDEN, "access_denied"))?;
+    }
     sqlx::query("INSERT INTO api_key (id,name,secret_hash,scopes,created_at,expires_at) VALUES (?,?,?,?,?,?)")
         .bind(&id)
         .bind(format!(
@@ -1113,6 +1129,11 @@ async fn exchange(st: &HostedState, req: TokenRequest) -> Result<Response, Box<R
         .bind(&hash).bind(kind).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or_else(||error(StatusCode::BAD_REQUEST,"invalid_grant"))?;
     let id: String = row.get("grant_id");
     let resource: String = row.get("resource");
+    if let Some(identity) = &st.identity {
+        if identity.grant(&id, Some(&resource), false).await.is_err() {
+            return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_grant")));
+        }
+    }
     if row.get::<String, _>("client_id") != req.client_id
         || oauth.target(Some(&resource)).is_none()
         || req
@@ -1292,6 +1313,12 @@ pub(super) async fn resolve_caller_for_resource(
     needed: auth::Scope,
     path: &str,
 ) -> Result<crate::usage::ApiKeyRow, Box<Response>> {
+    if st.identity.is_some()
+        && (crate::gateway::session(headers).is_some()
+            || headers.get_all("authorization").iter().count() != 1)
+    {
+        return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
+    }
     let sent = headers.contains_key("authorization");
     let value = headers
         .get("authorization")
@@ -1320,10 +1347,7 @@ pub(super) async fn resolve_caller_for_resource(
                 "expected bearer token",
             )
         })?;
-    if let Some(key_id) = token
-        .strip_prefix("fk_live_")
-        .and_then(|key| key.split('_').next())
-    {
+    if token.starts_with("fk_live_") {
         let key = st
             .store
             .find_api_key_by_hash(&auth::hash_key(token))
@@ -1340,7 +1364,23 @@ pub(super) async fn resolve_caller_for_resource(
                     "invalid API key",
                 )
             })?;
-        let invalid = key.id != key_id
+        let bound = if let Some(identity) = &st.identity {
+            let resource = st
+                .public_url
+                .as_ref()
+                .map(|url| format!("{}{path}", url.origin().ascii_serialization()));
+            identity
+                .grant(
+                    &key.id,
+                    resource.as_deref(),
+                    needed == auth::Scope::AccountsManage,
+                )
+                .await
+                .is_ok()
+        } else {
+            true
+        };
+        let invalid = !bound
             || key.revoked
             || key
                 .expires_at
@@ -1376,6 +1416,19 @@ pub(super) async fn resolve_caller_for_resource(
     };
     let row=sqlx::query("SELECT g.id,g.subject,g.resource,g.expires_at AS grant_expiry,t.scope,t.expires_at FROM oauth_token t JOIN oauth_grant g ON g.id=t.grant_id WHERE t.hash=? AND t.kind='access'")
         .bind(auth::hash_key(token)).fetch_optional(st.store.pool()).await.ok().flatten().ok_or_else(||challenge_for_resource(st, path,needed,StatusCode::UNAUTHORIZED,true,"invalid token"))?;
+    if let Some(identity) = &st.identity {
+        if identity
+            .grant(
+                &row.get::<String, _>("id"),
+                Some(&row.get::<String, _>("resource")),
+                needed == auth::Scope::AccountsManage,
+            )
+            .await
+            .is_err()
+        {
+            return Err(Box::new(StatusCode::UNAUTHORIZED.into_response()));
+        }
+    }
     let now = Utc::now().timestamp();
     if !resource_matches(
         &row.get::<String, _>("resource"),

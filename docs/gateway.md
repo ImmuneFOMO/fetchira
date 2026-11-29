@@ -35,5 +35,46 @@ admin cookies cannot authenticate that flow in gateway mode. Browser mutations
 require a browser-bound CSRF token and the exact configured Origin. Identity
 pages contain no analytics and use no-store, no-referrer and a restrictive CSP.
 
-Tenant routing, team membership and grant revocation belong to later slices;
-this module supplies the immutable subject-to-tenant binding they consume.
+`Identity::set_entitlement(tenant_id, plan)` is an administrative API for the
+control plane. New tenants default to `personal` (one seat). `team` permits five
+active subjects including exactly one owner. Downgrading requires removing all
+active members first. Approved subject bindings are permanent, including after removal.
+
+Owners use `/identity/team` to create or revoke pending invitations, list members
+and daily admission counters, set member daily limits, or remove a member.
+A zero daily limit means no additional member cap. Members can query
+`/identity/members` for their own counters only. Invitation display labels must
+not be email addresses. Links use `/invite#token`, contain 256 random bits, are
+stored hashed and expire after 24 hours. Opening a link does not redeem it.
+Register a passkey on the invitation page, or explicitly accept using an existing
+unbound subject session. Acceptance consumes the invitation and creates a pending
+membership with no access or seat. The owner verifies the intended recipient and approves the
+subject ID on the members page; this approval binds acceptance to the intended
+recipient. Approval atomically checks seat capacity. Pending memberships expire
+at the invitation deadline. Rejection deletes the subject binding and passkeys.
+A bound subject cannot accept another invitation.
+
+Hosted OAuth grants and API keys have identity records containing the subject,
+tenant, exact resource and revocation generation. Hash lookup verifies keys;
+the visible key ID is not used for routing. `/admin/keys` lists and creates only
+the signed-in subject's keys; key IDs are generated globally. Key creation and
+revocation require the identity session, CSRF token and exact Origin. Members
+can grant MCP and their own usage access. The gateway rejects all shared admin,
+provider and settings access, including owner sessions. Tenant settings belong
+to the tenant worker through the gateway proxy.
+
+Entitlements follow the plan: `personal` allows 30 requests per minute and `team`
+60, both with two concurrent requests per key and no daily or monthly cap. Key
+creation clamps requested limits to these ceilings and any member daily cap; zero
+cannot bypass a positive ceiling. Owners cannot set a member daily cap above a
+tenant daily entitlement when one is set.
+Aggregate tenant admission across subjects and keys is pending the limits slice.
+
+Removal increments the member generation, revokes all identity grants and
+deletes their sessions and recovery codes atomically. All access-token,
+refresh-token and key use checks the identity record. Removal cancels tracked
+requests, streams and durable research jobs and waits up to ten seconds for termination before reporting success. A timeout reports
+failure and can be retried. Research jobs reach a cancelled state with a fixed
+membership removal reason before success. A new invitation creates a new
+subject and fresh grants rather than rebinding the removed identity. Tenant socket routing and
+export delivery remain separate implementation slices.

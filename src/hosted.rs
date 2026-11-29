@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{auth, cli, config, mcp::Fetchira, router::Router, usage::Store};
 
+mod identity;
 mod oauth;
 pub(crate) mod research;
 pub(crate) mod settings;
@@ -125,6 +126,7 @@ struct HostedRequestLease {
     _key: Option<tokio::sync::OwnedSemaphorePermit>,
     cancellation: CancellationToken,
     charged: Arc<std::sync::atomic::AtomicBool>,
+    _subject: Option<crate::gateway::team::SubjectLease>,
 }
 
 impl Drop for HostedRequestLease {
@@ -167,6 +169,8 @@ impl Drop for HostedRequestLease {
 struct HostedResponse {
     stream: Option<axum::body::BodyDataStream>,
     cancellation: CancellationToken,
+    cancel_stream: bool,
+    _lease: Option<Arc<HostedRequestLease>>,
 }
 
 impl Drop for HostedResponse {
@@ -1362,6 +1366,9 @@ fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
 }
 
 async fn challenge_key(st: &HostedState, headers: &axum::http::HeaderMap) -> Option<String> {
+    if st.identity.is_some() {
+        return None;
+    }
     let token = bearer(headers)?;
     let key = st
         .store
@@ -1519,6 +1526,15 @@ async fn challenge_upload(
 }
 
 async fn key_usage(State(st): State<HostedState>, headers: axum::http::HeaderMap) -> Response {
+    if st.identity.is_some() {
+        return match oauth::resolve_caller(&st, &headers, auth::Scope::UsageRead).await {
+            Ok(key) => match st.store.recent_requests(Some(&key.id), 200).await {
+                Ok(rows) => Json(json!({"ok":true,"keyId":key.id,"rows":rows})).into_response(),
+                Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            },
+            Err(response) => *response,
+        };
+    }
     let Some(value) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -1756,6 +1772,9 @@ async fn require_admin(st: &HostedState, headers: &axum::http::HeaderMap) -> boo
     st.store.valid_admin_session(&h).await.unwrap_or(false)
 }
 async fn require_admin_mut(st: &HostedState, headers: &axum::http::HeaderMap) -> bool {
+    if st.identity.is_some() {
+        return false;
+    }
     if !require_admin(st, headers).await {
         return false;
     }
@@ -1772,6 +1791,9 @@ async fn require_admin_or_scope(
 ) -> Result<(), Box<Response>> {
     if require_admin_mut(st, headers).await {
         return Ok(());
+    }
+    if st.identity.is_some() {
+        return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
     }
     if st.oauth.is_some() {
         return oauth::resolve_caller(st, headers, scope).await.map(|_| ());
@@ -1807,6 +1829,9 @@ async fn require_admin_or_scope(
 }
 
 async fn admin_keys(State(st): State<HostedState>, headers: axum::http::HeaderMap) -> Response {
+    if st.identity.is_some() {
+        return identity::keys(&st, &headers).await;
+    }
     if !require_admin(&st, &headers).await {
         return (StatusCode::UNAUTHORIZED, "admin login required").into_response();
     }
@@ -1838,6 +1863,9 @@ async fn admin_create_key(
     headers: axum::http::HeaderMap,
     Json(req): Json<CreateKeyRequest>,
 ) -> Response {
+    if st.identity.is_some() {
+        return identity::create(&st, &headers, req).await;
+    }
     if !require_admin_mut(&st, &headers).await {
         return (StatusCode::UNAUTHORIZED, "admin login required").into_response();
     };
@@ -1894,6 +1922,9 @@ async fn admin_revoke_key(
     headers: axum::http::HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
+    if st.identity.is_some() {
+        return identity::revoke(&st, &headers, &id).await;
+    }
     if !require_admin_mut(&st, &headers).await {
         return (StatusCode::UNAUTHORIZED, "admin login required").into_response();
     };
@@ -1999,6 +2030,12 @@ async fn admin_start_update(
 }
 
 async fn auth_check(State(st): State<HostedState>, headers: axum::http::HeaderMap) -> Response {
+    if st.identity.is_some() {
+        return match oauth::resolve_caller(&st, &headers, auth::Scope::Mcp).await {
+            Ok(key) => Json(json!({"ok":true,"keyId":key.id,"scopes":key.scopes})).into_response(),
+            Err(response) => *response,
+        };
+    }
     let Some(value) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -2030,6 +2067,12 @@ async fn auth_check(State(st): State<HostedState>, headers: axum::http::HeaderMa
 }
 
 async fn remote_check(State(st): State<HostedState>, headers: axum::http::HeaderMap) -> Response {
+    if st.identity.is_some() {
+        return match oauth::resolve_caller(&st, &headers, auth::Scope::Mcp).await {
+            Ok(key) => Json(json!({"ok":true,"keyId":key.id})).into_response(),
+            Err(response) => *response,
+        };
+    }
     let Some(value) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -2351,8 +2394,15 @@ async fn authenticate_inner(
         _key: None,
         cancellation: cancellation.clone(),
         charged: charged.clone(),
+        _subject: None,
     };
     let guard = cancellation.clone().drop_guard();
+    if let Some(identity) = &state.identity {
+        match identity.admit(&key.id, cancellation.clone()).await {
+            Ok(subject) => lease._subject = Some(subject),
+            Err(_) => return rate_limited("member quota exceeded or membership revoked", 60, None),
+        }
+    }
     let quota = match state
         .store
         .reserve_request(
@@ -2382,7 +2432,12 @@ async fn authenticate_inner(
     req.extensions_mut().insert(charged);
     req.extensions_mut().insert(settings::Context::new(
         state.clone(),
-        auth::has_scope(&key.scopes, auth::Scope::AccountsManage),
+        auth::has_scope(&key.scopes, auth::Scope::AccountsManage)
+            && if let Some(identity) = &state.identity {
+                identity.grant(&key.id, None, true).await.is_ok()
+            } else {
+                true
+            },
     ));
     let key_sem = {
         let mut active = state.key_active.lock().await;
@@ -2431,11 +2486,25 @@ async fn authenticate_inner(
     let lease = Arc::new(lease);
     req.extensions_mut().insert(research::Context {
         lease: lease.clone(),
-        cancellation: state.updates.token().await,
+        cancellation: if state.identity.is_some() {
+            cancellation.clone()
+        } else {
+            state.updates.token().await
+        },
     });
-    req.extensions_mut().insert(lease);
+    req.extensions_mut().insert(lease.clone());
     let response = crate::usage::HOSTED_REQUEST_ID
-        .scope(request_id.clone(), next.run(req))
+        .scope(request_id.clone(), async {
+            if state.identity.is_some() {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => StatusCode::UNAUTHORIZED.into_response(),
+                    response = next.run(req) => response,
+                }
+            } else {
+                next.run(req).await
+            }
+        })
         .await;
     let _ = status_tx.send(response.status().as_u16());
     let (parts, body) = response.into_parts();
@@ -2443,10 +2512,21 @@ async fn authenticate_inner(
         HostedResponse {
             stream: Some(body.into_data_stream()),
             cancellation: guard.disarm(),
+            cancel_stream: state.identity.is_some(),
+            _lease: state.identity.is_some().then_some(lease),
         },
         |mut response| async move {
             use futures_util::StreamExt;
-            match response.stream.as_mut()?.next().await {
+            let chunk = if response.cancel_stream {
+                tokio::select! {
+                    biased;
+                    _ = response.cancellation.cancelled() => None,
+                    chunk = response.stream.as_mut()?.next() => chunk,
+                }
+            } else {
+                response.stream.as_mut()?.next().await
+            };
+            match chunk {
                 Some(chunk) => Some((chunk, response)),
                 None => {
                     response.stream.take();
@@ -2455,10 +2535,43 @@ async fn authenticate_inner(
             }
         },
     );
-    with_rate_limit_headers(
-        Response::from_parts(parts, axum::body::Body::from_stream(stream)),
-        quota,
-    )
+    let body = if state.identity.is_some() {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let emission = cancellation.clone();
+        tokio::spawn(async move {
+            use futures_util::StreamExt;
+            tokio::pin!(stream);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => break,
+                    _ = sender.closed() => break,
+                    chunk = stream.next() => match chunk {
+                        Some(chunk) => tokio::select! {
+                            biased;
+                            _ = cancellation.cancelled() => break,
+                            sent = sender.send(chunk) => if sent.is_err() { break; },
+                        },
+                        None => break,
+                    }
+                }
+            }
+        });
+        let stream = futures_util::stream::unfold(
+            (receiver, emission),
+            |(mut receiver, emission)| async move {
+                tokio::select! {
+                    biased;
+                    _ = emission.cancelled() => None,
+                    chunk = receiver.recv() => chunk.map(|chunk| (chunk, (receiver, emission))),
+                }
+            },
+        );
+        axum::body::Body::from_stream(stream)
+    } else {
+        axum::body::Body::from_stream(stream)
+    };
+    with_rate_limit_headers(Response::from_parts(parts, body), quota)
 }
 
 /// Cancellation must be able to reach RMCP even when the request it targets owns the last permit.

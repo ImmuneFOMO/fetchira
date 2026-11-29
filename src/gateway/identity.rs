@@ -23,6 +23,8 @@ pub struct Identity {
     webauthn: Webauthn,
     pub(crate) pool: SqlitePool,
     pending: Mutex<Challenges>,
+    pub(super) admissions: Mutex<()>,
+    pub(super) active: std::sync::Mutex<HashMap<String, HashMap<String, super::team::ActiveWork>>>,
 }
 
 #[derive(Default)]
@@ -79,8 +81,13 @@ impl Identity {
             )
             .await?;
         for statement in [
-            "CREATE TABLE IF NOT EXISTS subject (id TEXT PRIMARY KEY, tenant TEXT NOT NULL UNIQUE)",
-            "CREATE TRIGGER IF NOT EXISTS immutable_binding BEFORE UPDATE ON subject BEGIN SELECT RAISE(ABORT,'immutable binding'); END",
+            "CREATE TABLE IF NOT EXISTS subject (id TEXT PRIMARY KEY, tenant TEXT, role TEXT NOT NULL DEFAULT 'owner' CHECK(role IN ('owner','member')), generation INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '', daily_limit INTEGER NOT NULL DEFAULT 0, pending_until INTEGER)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS tenant_owner ON subject(tenant) WHERE role='owner'",
+            "CREATE TABLE IF NOT EXISTS entitlement (tenant TEXT PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'personal' CHECK(plan IN ('personal','team')), seats INTEGER NOT NULL DEFAULT 1 CHECK(seats BETWEEN 1 AND 5), rpm INTEGER NOT NULL DEFAULT 30 CHECK(rpm>0), daily_limit INTEGER NOT NULL DEFAULT 0 CHECK(daily_limit>=0), monthly_limit INTEGER NOT NULL DEFAULT 0 CHECK(monthly_limit>=0), concurrency_limit INTEGER NOT NULL DEFAULT 2 CHECK(concurrency_limit>0))",
+            "CREATE TABLE IF NOT EXISTS invitation (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, label TEXT NOT NULL, expires INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS identity_grant (id TEXT PRIMARY KEY, subject TEXT NOT NULL, tenant TEXT NOT NULL, resource TEXT NOT NULL, generation INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE IF NOT EXISTS member_usage (subject TEXT NOT NULL, day TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY(subject,day))",
+            "CREATE TRIGGER IF NOT EXISTS immutable_binding BEFORE UPDATE OF tenant ON subject WHEN OLD.tenant IS NOT NULL AND NEW.tenant IS NOT OLD.tenant BEGIN SELECT RAISE(ABORT,'immutable binding'); END",
             "CREATE TABLE IF NOT EXISTS voucher (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL UNIQUE, expires INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS credential (id TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES subject(id), passkey TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS session (hash TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES subject(id), expires INTEGER NOT NULL, uv INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'passkey')",
@@ -91,11 +98,17 @@ impl Identity {
             webauthn,
             pool,
             pending: Default::default(),
+            admissions: Default::default(),
+            active: Default::default(),
         }))
     }
 
     pub async fn mint_voucher(&self, tenant: &str) -> anyhow::Result<String> {
         ensure!(!tenant.is_empty() && tenant.len() <= 256, "invalid tenant");
+        sqlx::query("INSERT OR IGNORE INTO entitlement(tenant) VALUES (?)")
+            .bind(tenant)
+            .execute(&self.pool)
+            .await?;
         let voucher = random();
         let inserted = sqlx::query("INSERT INTO voucher(hash,tenant,expires) SELECT ?,?,? WHERE NOT EXISTS(SELECT 1 FROM subject WHERE tenant=?) ON CONFLICT(tenant) DO UPDATE SET hash=excluded.hash,expires=excluded.expires")
             .bind(auth::hash_key(&voucher)).bind(tenant).bind(Utc::now().timestamp()+900).bind(tenant).execute(&self.pool).await?;
@@ -194,6 +207,20 @@ impl Identity {
             .bind(Utc::now().timestamp())
             .execute(&self.pool)
             .await?;
+        let mut tx = self.pool.begin().await?;
+        for statement in [
+            "DELETE FROM credential WHERE subject IN (SELECT id FROM subject WHERE pending_until<=unixepoch())",
+            "DELETE FROM session WHERE subject IN (SELECT id FROM subject WHERE pending_until<=unixepoch())",
+            "DELETE FROM recovery WHERE subject IN (SELECT id FROM subject WHERE pending_until<=unixepoch())",
+            "DELETE FROM subject WHERE pending_until<=unixepoch()",
+        ] {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        sqlx::query("DELETE FROM invitation WHERE expires<=?")
+            .bind(Utc::now().timestamp())
+            .execute(&self.pool)
+            .await?;
         sqlx::query("DELETE FROM voucher WHERE expires<=?")
             .bind(Utc::now().timestamp())
             .execute(&self.pool)
@@ -227,7 +254,7 @@ impl Identity {
         session: Option<&str>,
     ) -> anyhow::Result<(String, CreationChallengeResponse)> {
         let (subject, voucher, session) = if let Some(voucher) = voucher {
-            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM voucher v WHERE hash=? AND expires>? AND NOT EXISTS(SELECT 1 FROM subject s WHERE s.tenant=v.tenant))")
+            let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM (SELECT hash,expires FROM voucher v WHERE NOT EXISTS(SELECT 1 FROM subject s WHERE s.tenant=v.tenant) UNION ALL SELECT hash,expires FROM invitation) WHERE hash=? AND expires>?)")
                 .bind(auth::hash_key(voucher)).bind(Utc::now().timestamp()).fetch_one(&self.pool).await?;
             ensure!(valid, "invalid voucher");
             (
@@ -293,19 +320,23 @@ impl Identity {
             .finish_passkey_registration(credential, &state)?;
         let mut tx = self.pool.begin().await?;
         if let Some(hash) = expected {
-            let tenant: String = sqlx::query_scalar(
-                "DELETE FROM voucher WHERE hash=? AND expires>? RETURNING tenant",
-            )
-            .bind(hash)
-            .bind(Utc::now().timestamp())
-            .fetch_optional(&mut *tx)
-            .await?
-            .context("voucher expired or used")?;
-            sqlx::query("INSERT INTO subject(id,tenant) VALUES (?,?)")
-                .bind(&subject)
-                .bind(tenant)
+            sqlx::query("UPDATE invitation SET hash=hash WHERE hash=?")
+                .bind(&hash)
                 .execute(&mut *tx)
                 .await?;
+            let tenant: Option<String> = sqlx::query_scalar(
+                "DELETE FROM voucher WHERE hash=? AND expires>? RETURNING tenant",
+            )
+            .bind(&hash)
+            .bind(Utc::now().timestamp())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(tenant) = tenant {
+                sqlx::query("INSERT INTO subject(id,tenant) SELECT ?,? WHERE NOT EXISTS(SELECT 1 FROM subject WHERE tenant=?)")
+                    .bind(&subject).bind(&tenant).bind(&tenant).execute(&mut *tx).await?;
+            } else {
+                Self::accept_invitation(&mut tx, &hash, &subject).await?;
+            }
         } else {
             let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM session WHERE hash=? AND subject=? AND expires>? AND (kind='recovery' OR (kind='passkey' AND uv>?)))").bind(&session).bind(&subject).bind(Utc::now().timestamp()).bind(Utc::now().timestamp()-300).fetch_one(&mut *tx).await?;
             ensure!(valid, "fresh verification required");
@@ -393,18 +424,22 @@ impl Identity {
         let token = random();
         sqlx::query("INSERT INTO session(hash,subject,expires,uv) VALUES (?,?,?,?)")
             .bind(auth::hash_key(&token))
-            .bind(subject)
+            .bind(&subject)
             .bind(Utc::now().timestamp() + 3600)
             .bind(Utc::now().timestamp())
             .execute(&mut *tx)
             .await?;
+        ensure!(
+            self::active_subject(&mut tx, &subject).await?,
+            "member removed"
+        );
         tx.commit().await?;
         Ok(token)
     }
 
     pub async fn subject(&self, token: &str) -> anyhow::Result<Option<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT subject FROM session WHERE hash=? AND expires>? AND kind='passkey'",
+            "SELECT subject FROM session WHERE hash=? AND expires>? AND kind='passkey' AND subject IN (SELECT id FROM subject WHERE removed=0 AND pending_until IS NULL)",
         )
         .bind(auth::hash_key(token))
         .bind(Utc::now().timestamp())
@@ -419,7 +454,7 @@ impl Identity {
             .execute(&mut *tx)
             .await?;
         let subject: String = sqlx::query_scalar(
-            "SELECT subject FROM session WHERE hash=? AND expires>? AND kind='passkey' AND uv>?",
+            "SELECT subject FROM session WHERE hash=? AND expires>? AND kind='passkey' AND subject IN (SELECT id FROM subject WHERE removed=0 AND pending_until IS NULL) AND uv>?",
         )
         .bind(auth::hash_key(token))
         .bind(Utc::now().timestamp())
@@ -466,12 +501,24 @@ impl Identity {
     }
 
     pub(crate) async fn has_subject(&self, subject: &str) -> bool {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subject WHERE id=?)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subject WHERE id=? AND removed=0 AND pending_until IS NULL)")
             .bind(subject)
             .fetch_one(&self.pool)
             .await
             .unwrap_or(false)
     }
+}
+
+async fn active_subject(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    subject: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM subject WHERE id=? AND removed=0 AND pending_until IS NULL)",
+    )
+    .bind(subject)
+    .fetch_one(&mut **tx)
+    .await?)
 }
 
 #[cfg(test)]
@@ -853,6 +900,273 @@ mod tests {
             .await
             .unwrap();
         assert!(login(&st, &mut device, &subject).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn invitations_capacity_expiry_and_immutable_binding() {
+        let st = identity().await;
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let (_, owner) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        assert!(st.invite(&owner, "Member").await.is_err());
+        st.set_entitlement("tenant", "team").await.unwrap();
+        let revoked = st.invite(&owner, "Revoked").await.unwrap();
+        let invitations = st.invitations(&owner).await.unwrap();
+        st.revoke_invitation(&owner, invitations[0]["id"].as_str().unwrap())
+            .await
+            .unwrap();
+        assert!(claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            revoked.split_once('#').unwrap().1
+        )
+        .await
+        .is_err());
+        let other_link = st.mint_voucher("other").await.unwrap();
+        let (_, other_session) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            other_link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        let cross_tenant = st.invite(&owner, "Cross tenant").await.unwrap();
+        assert!(st
+            .accept(&other_session, cross_tenant.split_once('#').unwrap().1)
+            .await
+            .is_err());
+        let mut subjects = Vec::new();
+        for i in 0..4 {
+            let link = st.invite(&owner, &format!("Member {i}")).await.unwrap();
+            let (subject, token) = claim(
+                &st,
+                &mut SoftPasskey::new(true),
+                link.split_once('#').unwrap().1,
+            )
+            .await
+            .unwrap();
+            assert!(st.member(&subject).await.is_err());
+            assert!(st.subject(&token).await.unwrap().is_none());
+            assert!(st
+                .bind_grant("pending", &subject, "resource", &["mcp".into()])
+                .await
+                .is_err());
+            st.approve(&owner, &subject).await.unwrap();
+            assert!(st.invite(&token, "Other").await.is_err());
+            assert_eq!(st.members(&token).await.unwrap().len(), 1);
+            assert!(st.owner(&token, true).await.is_err());
+            subjects.push(subject);
+            assert!(claim(
+                &st,
+                &mut SoftPasskey::new(true),
+                link.split_once('#').unwrap().1
+            )
+            .await
+            .is_err());
+        }
+        assert_eq!(st.members(&owner).await.unwrap().len(), 5);
+        st.pending.lock().await.starts.clear();
+        let link = st.invite(&owner, "Full").await.unwrap();
+        let (pending, _) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        assert!(st.approve(&owner, &pending).await.is_err());
+        st.reject(&owner, &pending).await.unwrap();
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subject WHERE id=?)")
+            .bind(&pending)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert!(!exists);
+        let credentials: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM credential WHERE subject=?")
+                .bind(&pending)
+                .fetch_one(&st.pool)
+                .await
+                .unwrap();
+        assert_eq!(credentials, 0);
+        assert!(st.set_entitlement("tenant", "personal").await.is_err());
+        assert!(sqlx::query("UPDATE subject SET tenant='other' WHERE id=?")
+            .bind(&subjects[0])
+            .execute(&st.pool)
+            .await
+            .is_err());
+        for subject in subjects {
+            st.remove_member(&owner, &subject).await.unwrap();
+        }
+        st.set_entitlement("tenant", "personal").await.unwrap();
+        st.set_entitlement("tenant", "team").await.unwrap();
+        let link = st.invite(&owner, "Expired").await.unwrap();
+        let voucher = link.split_once('#').unwrap().1;
+        let (pending, options) = st
+            .register_start("expiry", Some(voucher), None)
+            .await
+            .unwrap();
+        let credential = SoftPasskey::new(true)
+            .do_registration(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        sqlx::query("UPDATE invitation SET expires=0")
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert!(st
+            .register_finish("expiry", &pending, Some(voucher), &credential)
+            .await
+            .is_err());
+        assert!(claim(&st, &mut SoftPasskey::new(true), voucher)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn last_seat_acceptance_has_one_winner() {
+        let st = identity().await;
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let (_, owner) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        st.set_entitlement("tenant", "team").await.unwrap();
+        for i in 0..3 {
+            let link = st.invite(&owner, &format!("Member {i}")).await.unwrap();
+            let (subject, _) = claim(
+                &st,
+                &mut SoftPasskey::new(true),
+                link.split_once('#').unwrap().1,
+            )
+            .await
+            .unwrap();
+            st.approve(&owner, &subject).await.unwrap();
+        }
+        let a = st.invite(&owner, "First").await.unwrap();
+        let b = st.invite(&owner, "Second").await.unwrap();
+        let a = a.split_once('#').unwrap().1;
+        let b = b.split_once('#').unwrap().1;
+        let (first, options) = st.register_start("first", Some(a), None).await.unwrap();
+        let first_credential = SoftPasskey::new(true)
+            .do_registration(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        let (second, options) = st.register_start("second", Some(b), None).await.unwrap();
+        let second_credential = SoftPasskey::new(true)
+            .do_registration(Url::parse(ORIGIN).unwrap(), options)
+            .unwrap();
+        let (a, b) = tokio::join!(
+            st.register_finish("first", &first, Some(a), &first_credential),
+            st.register_finish("second", &second, Some(b), &second_credential)
+        );
+        let a = a.unwrap().0;
+        let b = b.unwrap().0;
+        let (first, second) = tokio::join!(st.approve(&owner, &a), st.approve(&owner, &b));
+        assert_ne!(first.is_ok(), second.is_ok());
+        assert!(st.member(&a).await.is_ok() != st.member(&b).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn pending_members_expire_without_taking_a_seat() {
+        let st = identity().await;
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let (_, owner) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        st.set_entitlement("tenant", "team").await.unwrap();
+        let link = st.invite(&owner, "Pending").await.unwrap();
+        let (subject, session) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        assert!(st.subject(&session).await.unwrap().is_none());
+        st.set_entitlement("tenant", "personal").await.unwrap();
+        st.set_entitlement("tenant", "team").await.unwrap();
+        sqlx::query("UPDATE subject SET pending_until=0 WHERE id=?")
+            .bind(&subject)
+            .execute(&st.pool)
+            .await
+            .unwrap();
+        assert!(st.approve(&owner, &subject).await.is_err());
+        st.cleanup().await.unwrap();
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM subject WHERE id=?)")
+            .bind(&subject)
+            .fetch_one(&st.pool)
+            .await
+            .unwrap();
+        assert!(!exists);
+    }
+
+    #[tokio::test]
+    async fn member_removal_revokes_identity_and_cancels_requests() {
+        let st = identity().await;
+        let link = st.mint_voucher("tenant").await.unwrap();
+        let (_, owner) = claim(
+            &st,
+            &mut SoftPasskey::new(true),
+            link.split_once('#').unwrap().1,
+        )
+        .await
+        .unwrap();
+        st.set_entitlement("tenant", "team").await.unwrap();
+        let link = st.invite(&owner, "Member").await.unwrap();
+        let mut device = SoftPasskey::new(true);
+        let (subject, session) = claim(&st, &mut device, link.split_once('#').unwrap().1)
+            .await
+            .unwrap();
+        assert!(st
+            .accept(&session, link.split_once('#').unwrap().1)
+            .await
+            .is_err());
+        st.approve(&owner, &subject).await.unwrap();
+        for id in ["oauth", "key"] {
+            st.bind_grant(id, &subject, "resource", &["mcp".into()])
+                .await
+                .unwrap();
+        }
+        assert!(st
+            .bind_grant(
+                "elevated",
+                &subject,
+                "resource",
+                &["accounts:manage".into()]
+            )
+            .await
+            .is_err());
+        st.set_member_limit(&owner, &subject, 1).await.unwrap();
+        let token = tokio_util::sync::CancellationToken::new();
+        let lease = st.admit("oauth", token.clone()).await.unwrap();
+        assert!(st
+            .admit("key", tokio_util::sync::CancellationToken::new())
+            .await
+            .is_err());
+        assert!(st.grant("key", Some("other"), false).await.is_err());
+        let task = tokio::spawn(async move {
+            token.cancelled().await;
+            drop(lease);
+        });
+        st.remove_member(&owner, &subject).await.unwrap();
+        task.await.unwrap();
+        assert!(st.subject(&session).await.unwrap().is_none());
+        assert!(login(&st, &mut device, &subject).await.is_err());
+        for id in ["oauth", "key"] {
+            assert!(st.grant(id, Some("resource"), false).await.is_err());
+        }
+        assert!(st.active.lock().unwrap().is_empty());
     }
 
     fn json_value(text: &str) -> serde_json::Value {

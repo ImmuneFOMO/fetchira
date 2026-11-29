@@ -1,4 +1,5 @@
 pub mod identity;
+pub(crate) mod team;
 
 use std::sync::Arc;
 
@@ -41,6 +42,10 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(
     };
     Router::new()
         .route("/claim", get(page))
+        .route("/invite", get(page))
+        .route("/identity/team", get(page))
+        .route("/identity/members", get(members))
+        .route("/identity/team/action", post(team_action))
         .route("/identity/login", get(page))
         .route("/identity/factors", get(page))
         .route("/identity/register/start", post(register_start))
@@ -60,17 +65,18 @@ async fn protect(
     req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
-    let valid = req.method() == axum::http::Method::GET
-        || (req.headers().get_all("origin").iter().count() == 1
-            && req.headers().get("origin").and_then(|h| h.to_str().ok()) == Some(&st.origin)
-            && cookie(req.headers(), "__Host-fetchira_csrf").is_some_and(|csrf| {
-                csrf.len() == 43
-                    && req
-                        .headers()
-                        .get("x-csrf-token")
-                        .and_then(|h| h.to_str().ok())
-                        .is_some_and(|h| crate::auth::constant_time_eq(h, &csrf))
-            }));
+    let valid = !req.headers().contains_key("authorization")
+        && (req.method() == axum::http::Method::GET
+            || (req.headers().get_all("origin").iter().count() == 1
+                && req.headers().get("origin").and_then(|h| h.to_str().ok()) == Some(&st.origin)
+                && cookie(req.headers(), "__Host-fetchira_csrf").is_some_and(|csrf| {
+                    csrf.len() == 43
+                        && req
+                            .headers()
+                            .get("x-csrf-token")
+                            .and_then(|h| h.to_str().ok())
+                            .is_some_and(|h| crate::auth::constant_time_eq(h, &csrf))
+                })));
     let mut response = if valid {
         next.run(req).await
     } else {
@@ -385,4 +391,62 @@ mod tests {
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
         }
     }
+}
+
+async fn members(State(st): State<Arc<Identity>>, headers: HeaderMap) -> Response {
+    reply(
+        st.members(&session(&headers).unwrap_or_default())
+            .await
+            .map(|members| json!({"members":members})),
+    )
+}
+
+#[derive(Deserialize)]
+struct TeamAction {
+    action: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    limit: i64,
+}
+
+async fn team_action(
+    State(st): State<Arc<Identity>>,
+    headers: HeaderMap,
+    Json(input): Json<TeamAction>,
+) -> Response {
+    let token = session(&headers).unwrap_or_default();
+    reply(
+        async {
+            match input.action.as_str() {
+                "invite" => return Ok(json!({"link":st.invite(&token, &input.value).await?})),
+                "invitations" => return Ok(json!({"invitations":st.invitations(&token).await?})),
+                "revoke" => st.revoke_invitation(&token, &input.value).await?,
+                "accept" => st.accept(&token, &input.value).await?,
+                "approve" => st.approve(&token, &input.value).await?,
+                "reject" => st.reject(&token, &input.value).await?,
+                "remove" => st.remove_member(&token, &input.value).await?,
+                "limit" => {
+                    st.set_member_limit(&token, &input.value, input.limit)
+                        .await?
+                }
+                _ => anyhow::bail!("invalid action"),
+            }
+            Ok(json!({"ok":true}))
+        }
+        .await,
+    )
+}
+
+pub(crate) fn mutation(identity: &Identity, headers: &HeaderMap) -> bool {
+    !headers.contains_key("authorization")
+        && headers.get_all("origin").iter().count() == 1
+        && headers.get("origin").and_then(|v| v.to_str().ok()) == Some(&identity.origin)
+        && cookie(headers, "__Host-fetchira_csrf").is_some_and(|csrf| {
+            csrf.len() == 43
+                && headers
+                    .get("x-csrf-token")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|value| crate::auth::constant_time_eq(value, &csrf))
+        })
 }
