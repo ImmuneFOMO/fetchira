@@ -137,10 +137,11 @@ a production runtime.
 
 Run `fetchira node-supervise /etc/fetchira/runtime.json` as root with
 `deploy/fetchira-node-supervisor.service`. The service stops running tenant
-containers on every supervisor startup, including after a restart. Startup fails if
-a tenant's stopped state cannot be confirmed. Provision tenants and
-keys with `node-tenant` first. Only the supervisor should start or stop tenants
-while the gateway is running.
+containers on every supervisor startup, including after a restart. Startup fails
+if a tenant's stopped state cannot be confirmed. Provision tenants and keys with
+`node-tenant` first. Only the supervisor should start tenants while the gateway
+is running. Backups may stop a tenant under its runtime lock and durable fence;
+they never restart it.
 
 Set `FETCHIRA_SUPERVISOR_SOCKET=/run/fetchira-supervisor/control.sock` in both
 services. The containing directory must be root-owned and unwritable by other
@@ -179,3 +180,19 @@ without a gateway member request, the gateway stops the worker regardless of
 its reported state, even while a request, stream, export or research job is busy.
 A dedicated gateway-only `internal:status` scope grants
 only `GET /internal/status`, returning `busy` and `idle_seconds`.
+
+## Backups and restore fences
+
+Use `fetchira node-backup RUNTIME BACKUP_CONFIG run` with the six-hour timer in
+`deploy/backup/`. See [backup configuration and
+recovery](../deploy/backup/README.md). Restore leaves a durable root-owned
+`.fenced-ID` marker beside tenant allocations. Both direct starts and supervisor
+wakes use the runtime start check and refuse it. Only `node-backup RUNTIME
+BACKUP_CONFIG unfence ID` clears it after operator reconciliation. Backup
+snapshots use tenant mappings and separate working-quota scratch space; root
+never traverses their contents. Backup checks available working quota before
+stopping, clears staging and unfences on failure, and leaves restart to the next
+supervisor wake.
+Interrupted backups use a separate `.backup-fenced-ID` marker. The next backup or
+operator unfence removes surviving backup helpers and abandoned scratch space
+before clearing that marker. This cleanup never clears a restore fence.

@@ -1,0 +1,10 @@
+[Unit]
+Description=Six-hour tenant backup schedule
+
+[Timer]
+OnCalendar=*-*-* 00,06,12,18:00:00 UTC
+Persistent=true
+Unit=fetchira-node-backup.service
+
+[Install]
+WantedBy=timers.target

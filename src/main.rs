@@ -128,6 +128,12 @@ async fn run() -> anyhow::Result<()> {
         );
     }
     #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("node-backup") {
+        return fetchira::node::backup::command(std::env::args().skip(2).collect())
+            .await
+            .map_err(|_| anyhow::anyhow!("node backup failed"));
+    }
+    #[cfg(unix)]
     if std::env::args().nth(1).as_deref() == Some("node-tenant") {
         return fetchira::node::runtime::command(std::env::args().skip(2).collect());
     }

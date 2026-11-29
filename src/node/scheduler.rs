@@ -456,6 +456,49 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
+    async fn externally_stopped_tenant_retries_fenced_wake() {
+        let root = PathBuf::from(format!("/tmp/sched-{}", rand::random::<u64>()));
+        std::fs::create_dir(&root).unwrap();
+        let s = scheduler(root.clone(), Duration::from_secs(2));
+        let tenant = s.tenant("tenant");
+        tenant.reconciled.store(true, Ordering::SeqCst);
+        let dead = worker(&root, "tenant", false).await;
+        dead.abort();
+        let _ = dead.await;
+        let listener = tokio::net::UnixListener::bind(&s.control).unwrap();
+        let path = root.clone();
+        let supervisor = tokio::spawn(async move {
+            let mut task = None;
+            for reply in ["error", "running"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut command = String::new();
+                BufReader::new(&mut stream)
+                    .read_line(&mut command)
+                    .await
+                    .unwrap();
+                assert_eq!(command, "start tenant\n");
+                if reply == "running" {
+                    std::fs::remove_file(path.join("tenant/worker.sock")).unwrap();
+                    task = Some(worker(&path, "tenant", false).await);
+                }
+                stream
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            vec![task.unwrap()]
+        });
+        assert!(s.ready("tenant").await.is_err());
+        assert!(!tenant.activity.status().busy);
+        assert!(!tenant.reconciled.load(Ordering::SeqCst));
+        assert!(!tenant.stopping.load(Ordering::SeqCst));
+        assert_eq!(unavailable().status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(s.ready("tenant").await.is_ok());
+        supervisor.await.unwrap().pop().unwrap().abort();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
     async fn timeout_is_retryable() {
         let root = PathBuf::from(format!("/tmp/sched-{}", rand::random::<u64>()));
         std::fs::create_dir(&root).unwrap();

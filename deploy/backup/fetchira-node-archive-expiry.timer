@@ -1,0 +1,10 @@
+[Unit]
+Description=Hourly recovery archive expiry
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=fetchira-node-archive-expiry.service
+
+[Install]
+WantedBy=timers.target

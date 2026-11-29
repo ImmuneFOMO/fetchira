@@ -42,8 +42,8 @@ pub struct Settings {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Tenant {
-    slot: u32,
-    plan: Plan,
+    pub(super) slot: u32,
+    pub(super) plan: Plan,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -327,12 +327,12 @@ impl Settings {
         Ok(settings)
     }
 
-    fn tenant_lock(&self, id: &str) -> Result<std::fs::File> {
+    pub(super) fn tenant_lock(&self, id: &str) -> Result<std::fs::File> {
         ensure!(crate::gateway::proxy::valid_tenant(id), "invalid tenant ID");
         self.lock_file(&format!(".tenant-{id}.lock"))
     }
 
-    fn lock(&self) -> Result<std::fs::File> {
+    pub(super) fn lock(&self) -> Result<std::fs::File> {
         self.lock_file(".runtime.lock")
     }
 
@@ -395,7 +395,7 @@ impl Settings {
         Ok(())
     }
 
-    fn podman(&self) -> Command {
+    pub(super) fn podman(&self) -> Command {
         let mut command = Command::new("podman");
         command
             .arg("--remote=false")
@@ -601,6 +601,7 @@ impl Settings {
         self.record(id)?;
         let _lock = self.tenant_lock(id)?;
         let tenant = self.record(id)?;
+        super::backup::ensure_unfenced(self, id)?;
         ensure!(
             execute(self.podman().args([
                 "network",
@@ -692,6 +693,10 @@ impl Settings {
     pub fn stop(&self, id: &str) -> Result<()> {
         self.record(id)?;
         let _lock = self.tenant_lock(id)?;
+        self.stop_locked(id)
+    }
+
+    fn stop_locked(&self, id: &str) -> Result<()> {
         self.record(id)?;
         if inactive(&self.container_status(id)?) {
             return Ok(());
@@ -702,6 +707,18 @@ impl Settings {
         }
         result?;
         anyhow::bail!("tenant stop outcome unknown")
+    }
+
+    pub(super) fn fence_and_stop(&self, id: &str, fenced: &mut bool) -> Result<()> {
+        let _tenant = self.tenant_lock(id)?;
+        {
+            let _allocation = self.lock()?;
+            self.record(id)?;
+            super::backup::ensure_unfenced(self, id)?;
+            *fenced = true;
+            super::backup::backup_fence(self, id)?;
+        }
+        self.stop_locked(id)
     }
 
     pub fn status(&self, id: &str) -> Result<String> {
@@ -771,6 +788,24 @@ impl Settings {
             Some(1) => {}
             _ => anyhow::bail!("cannot inspect tenant network"),
         }
+        let stage = self.data_root.join(id).join("backup-stage");
+        if stage.try_exists()? {
+            execute(
+                self.podman()
+                    .args(super::backup::container_args(
+                        self,
+                        id,
+                        tenant.slot,
+                        &self.image,
+                    )?)
+                    .arg("--volume")
+                    .arg(format!("{}:/stage:rw,nodev,nosuid,noexec", stage.display()))
+                    .arg("--entrypoint=/usr/local/bin/fetchira")
+                    .arg(&self.image)
+                    .args(["node-backup", "worker", "clear"]),
+            )?;
+            std::fs::remove_dir(stage)?;
+        }
         remove_storage(
             &self.data_root.join(id),
             &self.socket_root.join(id),
@@ -790,8 +825,9 @@ impl Settings {
         self.policy()
     }
 
-    fn policy(&self) -> Result<()> {
+    pub(super) fn policy(&self) -> Result<()> {
         use sha2::{Digest, Sha256};
+        let _lock = self.lock_file(".firewall.lock")?;
         let bridges: Vec<String> = (0..self.slots)
             .map(|slot| format!("\"{}\"", Self::bridge(slot)))
             .collect();
@@ -878,7 +914,7 @@ fn chown(path: &Path, uid: u32) -> Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn quota(path: &Path, project: u32, bytes: u64) -> Result<()> {
+pub(super) fn quota(path: &Path, project: u32, bytes: u64) -> Result<()> {
     use std::os::fd::AsRawFd;
     #[repr(C)]
     #[derive(Default)]
@@ -945,7 +981,41 @@ fn quota(path: &Path, project: u32, bytes: u64) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn quota(_: &Path, _: u32, _: u64) -> Result<()> {
+pub(super) fn quota(_: &Path, _: u32, _: u64) -> Result<()> {
+    anyhow::bail!("tenant quotas require Linux")
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn quota_available(path: &Path, project: u32) -> Result<(u64, u64)> {
+    let device = execute(
+        Command::new("findmnt")
+            .args(["-n", "-o", "SOURCE", "-T"])
+            .arg(path),
+    )?;
+    let device = std::ffi::CString::new(device)?;
+    let mut limits: libc::dqblk = unsafe { std::mem::zeroed() };
+    ensure!(
+        unsafe {
+            libc::quotactl(
+                (0x800007u32 << 8 | 2) as i32,
+                device.as_ptr(),
+                project as i32,
+                &mut limits as *mut _ as *mut libc::c_char,
+            )
+        } == 0,
+        "cannot read working quota"
+    );
+    Ok((
+        limits
+            .dqb_bhardlimit
+            .saturating_mul(1024)
+            .saturating_sub(limits.dqb_curspace),
+        limits.dqb_ihardlimit.saturating_sub(limits.dqb_curinodes),
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn quota_available(_: &Path, _: u32) -> Result<(u64, u64)> {
     anyhow::bail!("tenant quotas require Linux")
 }
 

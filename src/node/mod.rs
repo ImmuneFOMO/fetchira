@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub mod backup;
 pub mod keys;
 #[cfg(unix)]
 pub mod runtime;

@@ -1,0 +1,10 @@
+[Unit]
+Description=Recovery archive expiry
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/bin/fetchira node-backup /etc/fetchira/runtime.json /etc/fetchira/backup.json expire
+TimeoutStartSec=2h
+LimitCORE=0

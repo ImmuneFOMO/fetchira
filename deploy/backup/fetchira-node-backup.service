@@ -1,0 +1,12 @@
+[Unit]
+Description=Encrypted tenant backups
+After=fetchira-node-supervisor.service
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/bin/fetchira node-backup /etc/fetchira/runtime.json /etc/fetchira/backup.json run
+TimeoutStartSec=6h
+Nice=15
+LimitCORE=0
