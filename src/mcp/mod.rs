@@ -225,7 +225,7 @@ impl Fetchira {
     ) -> Result<CallToolResult, ErrorData> {
         let router = self.router.read().await.clone();
         let reply = if api_only {
-            router.search_api(&input, forced).await
+            router.call_api(cap, &input, forced).await
         } else {
             router.call(cap, &input, forced).await
         };
@@ -243,7 +243,7 @@ impl Fetchira {
                 session_footer(&mut text, reply.session.as_deref(), CONTINUE);
                 CallToolResult::success(vec![Content::text(text)])
             }
-            Err(e) => tool_error(e, Some(cap), !write_file),
+            Err(e) => tool_error(e, Some(cap), !write_file, api_only),
         })
     }
 
@@ -257,7 +257,7 @@ impl Fetchira {
         let cancellation = context.ct.clone();
         let is_http = context.extensions.get::<http::request::Parts>().is_some();
         validate_file_input(&input.file, is_http)?;
-        let api_only = cap == Capability::Search && openai_client(&context);
+        let api_only = profile(&context).directory();
         let Some(request_id) = context
             .extensions
             .get::<http::request::Parts>()
@@ -467,6 +467,7 @@ impl Fetchira {
         Parameters(args): Parameters<ResearchArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let api_only = profile(&context).directory();
         let hosted = context
             .extensions
             .get::<http::request::Parts>()
@@ -479,7 +480,7 @@ impl Fetchira {
                 .as_deref()
                 .and_then(|s| s.strip_prefix("research:"))
             {
-                return hosted.poll(id).await;
+                return hosted.poll(id, profile(&context)).await;
             }
         }
         let (forced, session) = route(args.base.provider, args.base.session.clone())
@@ -497,11 +498,15 @@ impl Fetchira {
             validate_file_input(&input.file, true)?;
             let service = Self::new_shared(self.router.clone());
             return hosted
-                .start(forced.map_or("auto", |p| p.as_str()), async move {
-                    service
-                        .run(Capability::DeepResearch, input, forced, false, false)
-                        .await
-                })
+                .start(
+                    profile(&context),
+                    forced.map_or("auto", |p| p.as_str()),
+                    async move {
+                        service
+                            .run(Capability::DeepResearch, input, forced, false, api_only)
+                            .await
+                    },
+                )
                 .await;
         }
         self.run_http(context, Capability::DeepResearch, input, forced)
@@ -558,7 +563,7 @@ impl Fetchira {
         }
         let cancellation = context.ct.clone();
         let router = self.router.read().await.clone();
-        let future = router.usage_snapshot();
+        let future = router.usage_snapshot_api(profile(&context).directory());
         let snapshot = if let Some(request_id) = context
             .extensions
             .get::<http::request::Parts>()
@@ -586,6 +591,7 @@ impl Fetchira {
                 e,
                 None,
                 context.extensions.get::<http::request::Parts>().is_some(),
+                profile(&context).directory(),
             ),
         })
     }
@@ -657,6 +663,7 @@ impl Fetchira {
                 e,
                 Some(Capability::Image),
                 context.extensions.get::<http::request::Parts>().is_some(),
+                profile(&context).directory(),
             ),
         })
     }
@@ -777,29 +784,63 @@ fn http_images_allowed() -> bool {
     std::env::var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE").is_ok_and(|s| s == "1")
 }
 
-fn user_agent(context: &RequestContext<RoleServer>) -> &str {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Profile {
+    #[default]
+    Full,
+    Anthropic,
+    Openai,
+}
+
+impl Profile {
+    pub(crate) fn from_path(path: &str) -> Option<Self> {
+        match path {
+            "/mcp" => Some(Self::Full),
+            "/mcp/directory/anthropic" => Some(Self::Anthropic),
+            "/mcp/directory/openai" => Some(Self::Openai),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn path(self) -> &'static str {
+        match self {
+            Self::Full => "/mcp",
+            Self::Anthropic => "/mcp/directory/anthropic",
+            Self::Openai => "/mcp/directory/openai",
+        }
+    }
+
+    fn directory(self) -> bool {
+        self != Self::Full
+    }
+}
+
+fn profile(context: &RequestContext<RoleServer>) -> Profile {
     context
         .extensions
         .get::<http::request::Parts>()
-        .and_then(|p| p.headers.get(http::header::USER_AGENT))
-        .and_then(|h| h.to_str().ok())
+        .and_then(|parts| parts.extensions.get::<Profile>())
+        .copied()
         .unwrap_or_default()
 }
 
-fn openai_name(name: &str) -> bool {
-    name.to_ascii_lowercase().starts_with("openai-mcp/")
+fn openai_compat(context: &RequestContext<RoleServer>) -> bool {
+    profile(context) == Profile::Openai
+        || (profile(context) == Profile::Full
+            && context
+                .extensions
+                .get::<http::request::Parts>()
+                .and_then(|parts| parts.headers.get(http::header::USER_AGENT))
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|agent| agent.to_ascii_lowercase().starts_with("openai-mcp/")))
 }
 
-fn openai_client(context: &RequestContext<RoleServer>) -> bool {
-    openai_name(user_agent(context))
-}
-
-fn claude_client(context: &RequestContext<RoleServer>) -> bool {
-    let agent = user_agent(context).to_ascii_lowercase();
-    agent == "claude-user" || agent.starts_with("claude-user/")
-}
-
-fn tool_error(error: crate::error::Error, cap: Option<Capability>, http: bool) -> CallToolResult {
+fn tool_error(
+    error: crate::error::Error,
+    cap: Option<Capability>,
+    http: bool,
+    api_only: bool,
+) -> CallToolResult {
     if !http {
         return CallToolResult::error(vec![Content::text(error.to_string())]);
     }
@@ -823,7 +864,7 @@ fn tool_error(error: crate::error::Error, cap: Option<Capability>, http: bool) -
         .iter()
         .filter(|p| {
             cap.is_none_or(|cap| p.supports(cap))
-                && (cap != Some(Capability::Search) || !p.is_web())
+                && ((!api_only && cap != Some(Capability::Search)) || !p.is_web())
         })
         .map(|p| p.as_str())
         .collect::<Vec<_>>()
@@ -857,12 +898,20 @@ fn neutral_http_text(reply: &mut CallToolResult, name: &str) {
     }
 }
 
-fn client_tools(tools: Vec<Tool>, http: bool, openai: bool, images: bool) -> Vec<Tool> {
+fn client_tools(
+    tools: Vec<Tool>,
+    http: bool,
+    profile: Profile,
+    images: bool,
+    compat: bool,
+) -> Vec<Tool> {
+    let openai = profile == Profile::Openai || compat;
     let read = tools.iter().any(|t| t.name == "read");
     tools.into_iter().filter(|t| {
-        (t.name != "setup" || (http && !openai))
+        (t.name != "setup" || (http && profile != Profile::Openai))
             && (t.name != "fetch" || (http && openai && read))
-            && (t.name != "create_image" || !http || images)
+            && (t.name != "create_image" || !http || (images && !profile.directory()))
+            && (t.name != "read" || profile != Profile::Openai)
     }).map(|mut t| {
         if http {
             if let Some(desc) = &mut t.description {
@@ -877,8 +926,20 @@ fn client_tools(tools: Vec<Tool>, http: bool, openai: bool, images: bool) -> Vec
                 props.entry("session").or_insert_with(|| serde_json::json!({"type":"string","description":"Hosted research job token returned by an earlier call; pass it to poll."}));
             }
         }
+        if profile.directory() {
+            if let Some(props) = Arc::make_mut(&mut t.input_schema).get_mut("properties").and_then(serde_json::Value::as_object_mut) {
+                if let Some(mode) = props.get_mut("mode").filter(|_| matches!(t.name.as_ref(), "search" | "deep_research")) {
+                    mode["description"] = "Provider-specific mode; see usage(provider=…) for available values.".into();
+                }
+            }
+            if let Some(ann) = &mut t.annotations {
+                ann.read_only_hint = Some(!matches!(t.name.as_ref(), "deep_research" | "setup"));
+                ann.destructive_hint = Some(false);
+                ann.open_world_hint = Some(!matches!(t.name.as_ref(), "usage" | "setup"));
+            }
+        }
         if http && openai {
-            if t.name == "search" {
+            if t.name == "search" && profile.directory() {
                 if let Some(ann) = &mut t.annotations {
                     ann.read_only_hint = Some(true);
                     ann.idempotent_hint = Some(true);
@@ -1021,18 +1082,42 @@ impl ServerHandler for Fetchira {
         let home = crate::cli::home();
         let http = context.extensions.get::<http::request::Parts>();
         let is_http = http.is_some();
-        let openai = openai_client(&context);
+        let profile = profile(&context);
+        let openai = openai_compat(&context);
         let name = request.name.clone();
-        if (name == "setup" && (!is_http || openai))
+        if (name == "setup" && (!is_http || profile == Profile::Openai))
             || (name == "create_image"
                 && is_http
-                && (!http_images_allowed() || claude_client(&context)))
+                && (!http_images_allowed() || profile.directory()))
+            || (name == "read" && profile == Profile::Openai)
             || (name == "fetch" && (!openai || switched_off("read")))
         {
             return Err(ErrorData::invalid_params(
                 "tool is not available for this client",
                 None,
             ));
+        }
+        if profile.directory() {
+            let args = request.arguments.as_ref();
+            if args
+                .and_then(|a| a.get("provider"))
+                .and_then(|p| p.as_str())
+                .is_some_and(|p| {
+                    ProviderKind::all()
+                        .iter()
+                        .any(|kind| kind.is_web() && kind.as_str() == p)
+                })
+                || args
+                    .and_then(|a| a.get("session"))
+                    .and_then(|s| s.as_str())
+                    .is_some_and(|s| !s.starts_with("research:"))
+                || args.and_then(|a| a.get("file")).is_some()
+            {
+                return Err(ErrorData::invalid_params(
+                    "provider or session is not available on this route",
+                    None,
+                ));
+            }
         }
         let charged = http
             .and_then(|parts| parts.extensions.get::<Arc<std::sync::atomic::AtomicBool>>())
@@ -1091,12 +1176,18 @@ impl ServerHandler for Fetchira {
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let web = self.router.read().await.web_providers();
+        let profile = profile(&context);
+        let web = if profile.directory() {
+            Vec::new()
+        } else {
+            self.router.read().await.web_providers()
+        };
         Ok(ListToolsResult::with_all_items(client_tools(
             setup_tools(self.tool_router.list_all(), &web),
             context.extensions.get::<http::request::Parts>().is_some(),
-            openai_client(&context),
-            http_images_allowed() && !claude_client(&context),
+            profile,
+            http_images_allowed(),
+            openai_compat(&context),
         )))
     }
 
@@ -1321,28 +1412,42 @@ mod tests {
             Arc::new(LocalSessionManager::default()),
             config,
         );
-        let app = axum::Router::new().nest_service("/mcp", service);
+        let app = axum::Router::new()
+            .route_service("/mcp/directory/openai", service.clone())
+            .route_service("/mcp/directory/anthropic", service.clone())
+            .route_service("/mcp", service)
+            .layer(axum::middleware::from_fn(
+                |mut req: axum::extract::Request, next: axum::middleware::Next| async move {
+                    let Some(profile) = Profile::from_path(req.uri().path()) else {
+                        return axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::NOT_FOUND,
+                        );
+                    };
+                    req.extensions_mut().insert(profile);
+                    next.run(req).await
+                },
+            ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();
         });
         let client = reqwest::Client::new();
-        let post = |agent: &str, method: &str, params: Value| {
+        let post = |route: &str, method: &str, params: Value| {
             client
-                .post(&url)
+                .post(format!("{url}{route}"))
                 .header("accept", "application/json, text/event-stream")
-                .header("user-agent", agent)
+                .header("user-agent", "openai-mcp/1.0.0")
                 .json(&json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params}))
         };
-        let initialized = post("generic", "initialize", json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"ChatGPT","version":"1"}})).send().await.unwrap();
+        let initialized = post("", "initialize", json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"ChatGPT","version":"1"}})).send().await.unwrap();
         assert!(initialized.headers().get("mcp-session-id").is_none());
         assert!(initialized.status().is_success());
         let _ = initialized.bytes().await.unwrap();
         for (agent, fetch) in [
-            ("generic", false),
-            ("openai-mcp/1.0.0", true),
-            ("Claude-User", false),
+            ("", true),
+            ("/directory/openai", true),
+            ("/directory/anthropic", false),
         ] {
             let listed: Value = post(agent, "tools/list", json!({}))
                 .send()
@@ -1355,17 +1460,79 @@ mod tests {
             assert_eq!(tools.iter().any(|t| t["name"] == "fetch"), fetch);
             assert_eq!(
                 tools.iter().any(|t| t["name"] == "create_image"),
-                agent != "Claude-User"
+                agent.is_empty()
             );
             let metadata = listed.to_string();
             assert!(!metadata.contains("pricier") && !metadata.contains("paid balance"));
-            if fetch {
+            if agent == "/directory/openai" {
                 let search = tools.iter().find(|t| t["name"] == "search").unwrap();
                 assert_eq!(search["annotations"]["readOnlyHint"], true);
             }
         }
+        for route in ["", "/directory/anthropic", "/directory/openai"] {
+            for agent in [
+                None,
+                Some("Claude-User"),
+                Some("openai-mcp/1.0.0"),
+                Some("spoofed"),
+            ] {
+                let mut request = post(route, "tools/list", json!({})).build().unwrap();
+                request.headers_mut().remove("user-agent");
+                if let Some(agent) = agent {
+                    request
+                        .headers_mut()
+                        .insert("user-agent", agent.parse().unwrap());
+                }
+                let listed: Value = client.execute(request).await.unwrap().json().await.unwrap();
+                let tools = listed["result"]["tools"].as_array().unwrap();
+                assert_eq!(
+                    tools.iter().any(|t| t["name"] == "create_image"),
+                    route.is_empty()
+                );
+                assert_eq!(
+                    tools.iter().any(|t| t["name"] == "read"),
+                    route != "/directory/openai"
+                );
+                assert_eq!(
+                    tools.iter().any(|t| t["name"] == "fetch"),
+                    route == "/directory/openai"
+                        || (route.is_empty() && agent == Some("openai-mcp/1.0.0"))
+                );
+            }
+        }
+        for (route, names) in [
+            ("/directory/anthropic", vec!["create_image", "fetch"]),
+            ("/directory/openai", vec!["create_image", "read", "setup"]),
+        ] {
+            for name in names {
+                let denied: Value = post(route, "tools/call", json!({"name":name,"arguments":{}}))
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                assert!(denied.get("error").is_some());
+            }
+            for name in ["search", "deep_research", "usage"] {
+                for provider in ["chatgpt_web", "gemini_web", "grok_web"] {
+                    let denied: Value = post(
+                        route,
+                        "tools/call",
+                        json!({"name":name,"arguments":{"query":"test","provider":provider}}),
+                    )
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                    assert!(denied.get("error").is_some());
+                }
+            }
+        }
         let search: Value = post(
-            "openai-mcp/1.0.0",
+            "/directory/openai",
             "tools/call",
             json!({"name":"search", "arguments":{"query":"test"}}),
         )
@@ -1382,7 +1549,7 @@ mod tests {
         assert_eq!(hits["results"].as_array().unwrap().len(), 2);
         for hit in hits["results"].as_array().unwrap() {
             let fetched: Value = post(
-                "openai-mcp/1.0.0",
+                "/directory/openai",
                 "tools/call",
                 json!({"name":"fetch", "arguments":{"id":hit["id"]}}),
             )
@@ -1403,22 +1570,8 @@ mod tests {
             assert!(page["metadata"].is_object());
             assert_eq!(fetched["result"]["structuredContent"], page);
         }
-        for agent in ["generic", "Claude-User"] {
-            let fetched: Value = post(
-                agent,
-                "tools/call",
-                json!({"name":"fetch", "arguments":{"id":"https://example.com"}}),
-            )
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-            assert!(fetched.get("error").is_some());
-        }
         let image: Value = post(
-            "Claude-User",
+            "/directory/anthropic",
             "tools/call",
             json!({"name":"create_image", "arguments":{"prompt":"test"}}),
         )
@@ -1437,7 +1590,7 @@ mod tests {
             "http://169.254.169.254",
         ] {
             let fetched: Value = post(
-                "openai-mcp/1.0.0",
+                "/directory/openai",
                 "tools/call",
                 json!({"name":"fetch", "arguments":{"id":url}}),
             )
@@ -1449,8 +1602,8 @@ mod tests {
             .unwrap();
             assert!(fetched.get("error").is_some());
         }
-        let forced: Value = post("openai-mcp/1.0.0", "tools/call", json!({"name":"search", "arguments":{"query":"test", "provider":"grok_web", "session":"grok_web:opaque"}})).send().await.unwrap().json().await.unwrap();
-        assert_eq!(forced["result"]["isError"], true);
+        let forced: Value = post("/directory/openai", "tools/call", json!({"name":"search", "arguments":{"query":"test", "provider":"grok_web", "session":"grok_web:opaque"}})).send().await.unwrap().json().await.unwrap();
+        assert!(forced.get("error").is_some());
         assert!(store
             .recent_routes(20)
             .await
@@ -1466,7 +1619,7 @@ mod tests {
             .mount(&mock)
             .await;
         let failed: Value = post(
-            "openai-mcp/1.0.0",
+            "/directory/openai",
             "tools/call",
             json!({"name":"fetch", "arguments":{"id":"https://example.com"}}),
         )
@@ -1480,6 +1633,37 @@ mod tests {
         let error = failed["result"]["content"][0]["text"].as_str().unwrap();
         assert!(error.contains("Fetchira settings"));
         assert!(!error.contains("upgrade") && !error.contains("private upstream details"));
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&mock)
+            .await;
+        for route in ["/directory/anthropic", "/directory/openai"] {
+            let failed: Value = post(
+                route,
+                "tools/call",
+                json!({"name":"search", "arguments":{"query":"failover"}}),
+            )
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+            assert_eq!(failed["result"]["isError"], true);
+        }
+        assert!(store
+            .recent_routes(100)
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| r.provider != "grok_web"));
+        assert!(mock
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .all(|r| matches!(r.url.path(), "/search" | "/contents")));
         match images {
             Some(value) => std::env::set_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE", value),
             None => std::env::remove_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE"),
@@ -1495,8 +1679,8 @@ mod tests {
                 status,
                 body: "upgrade https://billing.example for $99; private details".into(),
             };
-            let http = tool_error(error(), Some(Capability::Read), true);
-            let local = tool_error(error(), Some(Capability::Read), false);
+            let http = tool_error(error(), Some(Capability::Read), true, false);
+            let local = tool_error(error(), Some(Capability::Read), false, false);
             let text = serde_json::to_string(&http).unwrap();
             assert!(text.contains("Fetchira settings"));
             assert!(
@@ -1542,9 +1726,19 @@ mod tests {
             (false, true, true, false, true),
             (true, false, false, false, false),
             (true, true, false, true, false),
-            (true, true, true, true, true),
+            (true, true, true, true, false),
         ] {
-            let tools = client_tools(Fetchira::tool_router().list_all(), http, openai, images);
+            let tools = client_tools(
+                Fetchira::tool_router().list_all(),
+                http,
+                if openai {
+                    Profile::Openai
+                } else {
+                    Profile::Full
+                },
+                images,
+                false,
+            );
             assert_eq!(tools.iter().any(|t| t.name == "fetch"), fetch);
             assert_eq!(tools.iter().any(|t| t.name == "create_image"), image);
             if fetch {
@@ -1556,19 +1750,95 @@ mod tests {
                 assert!(search.output_schema.is_some());
             }
         }
-        for name in ["openai-mcp/1.0.0", "openai-mcp/1.0.0 (Codex)"] {
-            assert!(openai_name(name));
-        }
-        for name in ["ChatGPT", "openai-mcp", "claude", "test", "not-openai-mcp"] {
-            assert!(!openai_name(name));
-        }
         let tools = client_tools(
             Fetchira::tools(&disabled("read")).list_all(),
             true,
-            true,
+            Profile::Openai,
+            false,
             false,
         );
         assert!(tools.iter().all(|t| t.name != "fetch"));
+    }
+
+    #[test]
+    fn manual_compatibility_only_adds_fetch() {
+        let tools = || setup_tools(Fetchira::tool_router().list_all(), &[ProviderKind::GrokWeb]);
+        let full = client_tools(tools(), true, Profile::Full, true, false);
+        let compat = client_tools(tools(), true, Profile::Full, true, true);
+        assert_eq!(compat.len(), full.len() + 1);
+        for tool in full {
+            let shaped = compat.iter().find(|t| t.name == tool.name).unwrap();
+            assert_eq!(shaped.input_schema, tool.input_schema);
+            assert_eq!(shaped.annotations, tool.annotations);
+        }
+        assert!(compat.iter().any(|t| t.name == "fetch"));
+    }
+
+    #[test]
+    fn directory_tool_snapshots() {
+        for (profile, expected) in [
+            (
+                Profile::Anthropic,
+                vec![
+                    "browser",
+                    "deep_research",
+                    "read",
+                    "search",
+                    "setup",
+                    "usage",
+                ],
+            ),
+            (
+                Profile::Openai,
+                vec!["browser", "deep_research", "fetch", "search", "usage"],
+            ),
+        ] {
+            let tools = client_tools(
+                setup_tools(Fetchira::tool_router().list_all(), &[]),
+                true,
+                profile,
+                true,
+                false,
+            );
+            let mut names = tools.iter().map(|t| t.name.as_ref()).collect::<Vec<_>>();
+            names.sort_unstable();
+            assert_eq!(names, expected);
+            for tool in tools {
+                let ann = tool.annotations.unwrap();
+                assert!(ann.title.is_some());
+                assert_eq!(
+                    ann.read_only_hint,
+                    Some(!matches!(tool.name.as_ref(), "deep_research" | "setup"))
+                );
+                assert_eq!(ann.destructive_hint, Some(false));
+                assert_eq!(
+                    ann.open_world_hint,
+                    Some(!matches!(tool.name.as_ref(), "usage" | "setup"))
+                );
+                let schema = serde_json::to_string(&tool.input_schema).unwrap();
+                assert!(!schema.contains("grok"));
+                for provider in ["chatgpt_web", "gemini_web", "grok_web"] {
+                    assert!(!schema.contains(provider));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn directory_errors_exclude_web_providers() {
+        for cap in [Some(Capability::DeepResearch), None] {
+            let reply = tool_error(
+                crate::error::Error::NoCandidate("exhausted".into()),
+                cap,
+                true,
+                true,
+            );
+            let text = serde_json::to_string(&reply).unwrap();
+            assert!(text.contains("Supported providers"));
+            for provider in ["gemini_web", "grok_web", "chatgpt_web"] {
+                assert!(!text.contains(provider));
+            }
+        }
     }
 
     #[test]
@@ -1709,7 +1979,17 @@ mod tests {
             (true, false, true),
             (true, true, false),
         ] {
-            let tools = client_tools(Fetchira::tool_router().list_all(), http, openai, false);
+            let tools = client_tools(
+                Fetchira::tool_router().list_all(),
+                http,
+                if openai {
+                    Profile::Openai
+                } else {
+                    Profile::Full
+                },
+                false,
+                false,
+            );
             assert_eq!(tools.iter().any(|tool| tool.name == "setup"), expected);
         }
     }
@@ -1717,8 +1997,8 @@ mod tests {
     #[test]
     fn hosted_research_always_advertises_poll_sessions() {
         let tools = || setup_tools(Fetchira::tool_router().list_all(), &[]);
-        let local = client_tools(tools(), false, false, false);
-        let hosted = client_tools(tools(), true, false, false);
+        let local = client_tools(tools(), false, Profile::Full, false, false);
+        let hosted = client_tools(tools(), true, Profile::Full, false, false);
         let schema = |tools: Vec<Tool>| {
             tools
                 .into_iter()

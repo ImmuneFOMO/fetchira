@@ -324,7 +324,9 @@ async fn run_inner(
             get(admin_update_status).post(admin_start_update),
         )
         .route("/usage", get(key_usage))
-        .nest_service("/mcp", mcp)
+        .route_service("/mcp/directory/anthropic", mcp.clone())
+        .route_service("/mcp/directory/openai", mcp.clone())
+        .route_service("/mcp", mcp)
         .fallback(hosted_static)
         .layer(middleware::from_fn_with_state(state.clone(), authenticate))
         .with_state(state);
@@ -2089,6 +2091,14 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    let profile = crate::mcp::Profile::from_path(path);
+    if path.starts_with("/mcp") && profile.is_none() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(profile) = profile {
+        req.extensions_mut().insert(profile);
+    }
+    let path = req.uri().path();
     if path.starts_with("/mcp")
         && req.headers().get_all("origin").iter().any(|origin| {
             !origin
@@ -2131,7 +2141,15 @@ async fn authenticate(
     if state.updates.rejecting_requests().await {
         return maintenance_response();
     }
-    let key = match oauth::resolve_caller(&state, req.headers(), auth::Scope::Mcp).await {
+    let profile = *req.extensions().get::<crate::mcp::Profile>().unwrap();
+    let key = match oauth::resolve_caller_for_resource(
+        &state,
+        req.headers(),
+        auth::Scope::Mcp,
+        profile.path(),
+    )
+    .await
+    {
         Ok(key) => key,
         Err(response) => return *response,
     };
@@ -2489,7 +2507,7 @@ mod tests {
         let state = test_state(store);
         axum::Router::new()
             .route(
-                "/mcp/slow",
+                "/mcp",
                 get(|| async {
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                     Json(json!({"ok": true}))
@@ -2510,7 +2528,7 @@ mod tests {
             mcp_http_config(CancellationToken::new(), state.public_url.as_ref()),
         );
         let app = axum::Router::new()
-            .nest_service("/mcp", mcp)
+            .route_service("/mcp", mcp)
             .layer(middleware::from_fn_with_state(state.clone(), authenticate))
             .with_state(state.clone());
         (app, state)
@@ -2612,7 +2630,7 @@ mod tests {
             mcp_http_config(CancellationToken::new(), state.public_url.as_ref()),
         );
         let app = axum::Router::new()
-            .nest_service("/mcp", mcp)
+            .route_service("/mcp", mcp)
             .layer(middleware::from_fn_with_state(state.clone(), authenticate))
             .with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2717,7 +2735,9 @@ mod tests {
             .route("/version", get(|| async { Json(json!({"server_version":env!("CARGO_PKG_VERSION"), "protocol_version":PROTOCOL_VERSION, "schema_version":crate::usage::SCHEMA})) }))
             .route("/auth/check", get(auth_check))
             .route("/remote/check", get(remote_check))
-            .nest_service("/mcp", mcp)
+            .route_service("/mcp/directory/anthropic", mcp.clone())
+            .route_service("/mcp/directory/openai", mcp.clone())
+            .route_service("/mcp", mcp)
             .layer(middleware::from_fn_with_state(state.clone(), authenticate))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2758,6 +2778,126 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_usage_errors_exclude_web_providers() {
+        let (url, key, state, server, _provider) = research_server(Duration::ZERO, 4).await;
+        sqlx::query("DROP TABLE usage")
+            .execute(state.store.pool())
+            .await
+            .unwrap();
+        for route in ["anthropic", "openai"] {
+            let response = mcp_post(
+                &reqwest::Client::new(), &format!("{url}/directory/{route}"), &key.plaintext,
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"usage","arguments":{}}}),
+            ).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let text = response.text().await.unwrap();
+            assert!(text.contains("Supported providers"));
+            for provider in ["gemini_web", "grok_web", "chatgpt_web"] {
+                assert!(!text.contains(provider));
+            }
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn directory_research_errors_exclude_web_providers() {
+        let (url, key, state, server, _provider) = research_server(Duration::ZERO, 4).await;
+        *state.router.write().await = Arc::new(Router::from_parts(Vec::new(), state.store.clone()));
+        for route in ["anthropic", "openai"] {
+            let reply = research_call(
+                &format!("{url}/directory/{route}"),
+                &key.plaintext,
+                json!({"query":"question"}),
+            )
+            .await;
+            assert_eq!(reply["result"]["isError"], true);
+            let text = reply.to_string();
+            assert!(text.contains("Supported providers"));
+            for provider in ["gemini_web", "grok_web", "chatgpt_web"] {
+                assert!(!text.contains(provider));
+            }
+        }
+        research_idle(&state).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn research_profiles_are_isolated() {
+        let (url, key, state, server, _provider) =
+            research_server(Duration::from_millis(400), 4).await;
+        for origin in ["", "/directory/anthropic", "/directory/openai"] {
+            let started = research_call(
+                &format!("{url}{origin}"),
+                &key.plaintext,
+                json!({"query":"question", "provider":"exa"}),
+            )
+            .await;
+            let session = research_session(&started);
+            for target in ["", "/directory/anthropic", "/directory/openai"] {
+                if origin == target {
+                    continue;
+                }
+                let target = format!("{url}{target}");
+                let denied =
+                    research_call(&target, &key.plaintext, json!({"session":session})).await;
+                let unknown = research_call(
+                    &target,
+                    &key.plaintext,
+                    json!({"session":"research:unknown"}),
+                )
+                .await;
+                assert_eq!(denied["error"], unknown["error"]);
+                assert_eq!(denied["error"]["message"], "research session not found");
+            }
+            research_idle(&state).await;
+            let done = research_call(
+                &format!("{url}{origin}"),
+                &key.plaintext,
+                json!({"session":session}),
+            )
+            .await;
+            assert_eq!(done["result"]["content"][0]["text"], "durable report");
+        }
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_raw_path_variants_are_not_found() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (url, key, _state, server, _provider) = research_server(Duration::ZERO, 4).await;
+        let addr = url
+            .strip_prefix("http://")
+            .unwrap()
+            .strip_suffix("/mcp")
+            .unwrap();
+        for path in [
+            "/mcp/directory/%6fpenai",
+            "/mcp/directory/OpenAI",
+            "/mcp/",
+            "/mcp/directory/openai/",
+            "/mcp/directory/anthropic/",
+            "/mcp//directory/openai",
+            "/mcp/directory/../openai",
+            "/mcp/directory/%2e%2e/openai",
+            "/mcp/unknown",
+        ] {
+            for authorization in [
+                String::new(),
+                format!("Authorization: Bearer {}\r\n", key.plaintext),
+            ] {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
+                stream.write_all(format!("POST {path} HTTP/1.1\r\nHost: {addr}\r\n{authorization}Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).await.unwrap();
+                assert!(response.starts_with("HTTP/1.1 404"), "{path}: {response}");
+                assert!(!response.contains("create_image"));
+            }
+        }
+        server.abort();
     }
 
     #[tokio::test]
@@ -2909,7 +3049,7 @@ mod tests {
             .unwrap();
         let row = state
             .store
-            .research_job(session.strip_prefix("research:").unwrap(), &key.id)
+            .research_job(session.strip_prefix("research:").unwrap(), &key.id, "/mcp")
             .await
             .unwrap()
             .unwrap();
@@ -2964,7 +3104,7 @@ mod tests {
                         .with_json_response(json_response),
                 );
                 let app = axum::Router::new()
-                    .nest_service("/mcp", mcp)
+                    .route_service("/mcp", mcp)
                     .layer(middleware::from_fn_with_state(state.clone(), authenticate))
                     .with_state(state.clone());
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3290,7 +3430,7 @@ mod tests {
             axum::serve(listener, app).await.expect("serve test app");
         });
         let client = reqwest::Client::new();
-        let url = format!("http://{addr}/mcp/slow");
+        let url = format!("http://{addr}/mcp");
         let response = client
             .get(&url)
             .header("authorization", format!("Bearer {}", key.plaintext))

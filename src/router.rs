@@ -319,9 +319,13 @@ impl Router {
             .await
     }
 
-    pub async fn search_api(&self, input: &Input, forced: Option<ProviderKind>) -> Result<Reply> {
-        self.call_with_account(Capability::Search, input, forced, None, true)
-            .await
+    pub async fn call_api(
+        &self,
+        cap: Capability,
+        input: &Input,
+        forced: Option<ProviderKind>,
+    ) -> Result<Reply> {
+        self.call_with_account(cap, input, forced, None, true).await
     }
 
     async fn call_with_account(
@@ -712,7 +716,10 @@ impl Router {
 
         // Every read failed or came back empty: the page likely needs a real browser.
         if cap == Capability::Read && forced.is_none() && last_err.is_some() {
-            if let Ok(reply) = Box::pin(self.call(Capability::Browser, input, None)).await {
+            if let Ok(reply) =
+                Box::pin(self.call_with_account(Capability::Browser, input, None, None, api_only))
+                    .await
+            {
                 return Ok(reply);
             }
         }
@@ -834,6 +841,22 @@ impl Router {
             .clear_legacy_exhausted_and_release_cooldown(label, period, probe_until)
             .await?;
         Ok(cleared.then_some(ExhaustionRecovery { probe_until: None }))
+    }
+
+    pub async fn usage_snapshot_api(&self, api_only: bool) -> Result<Vec<UsageView>> {
+        if !api_only {
+            return self.usage_snapshot().await;
+        }
+        let futures = self
+            .buckets
+            .iter()
+            .filter(|b| !b.provider.kind.is_web())
+            .map(|b| self.bucket_views(b, true, false));
+        let mut out = Vec::new();
+        for views in futures_util::future::join_all(futures).await {
+            out.extend(views?);
+        }
+        Ok(out)
     }
 
     /// One-shot snapshot that fetches missing live figures inline (CLI `list`/`usage`, MCP usage).

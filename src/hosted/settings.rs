@@ -465,10 +465,11 @@ mod tests {
                 mcp_http_config(CancellationToken::new(), st.public_url.as_ref()),
             );
             let app = AxumRouter::new()
-                .nest_service("/mcp", service)
+                .route_service("/mcp/directory/openai", service.clone())
+                .route_service("/mcp", service)
                 .layer(middleware::from_fn_with_state(st.clone(), authenticate))
                 .with_state(st.clone());
-            let response = app.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "settings.example").header("authorization", format!("Bearer {}", key.plaintext)).header("accept", "application/json, text/event-stream").header("content-type", "application/json").body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"setup","arguments":{}}}).to_string())).unwrap()).await.unwrap();
+            let response = app.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "settings.example").header("user-agent", "openai-mcp/1.0.0").header("authorization", format!("Bearer {}", key.plaintext)).header("accept", "application/json, text/event-stream").header("content-type", "application/json").body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"setup","arguments":{}}}).to_string())).unwrap()).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = String::from_utf8(
                 to_bytes(response.into_body(), 100000)
@@ -477,6 +478,7 @@ mod tests {
                     .to_vec(),
             )
             .unwrap();
+            assert!(!body.contains("tool is not available"));
             assert_eq!(body.contains("/settings#"), allowed);
             if allowed {
                 let token = body
@@ -495,7 +497,7 @@ mod tests {
                 assert!(st.store.recent_debug(10).await.unwrap().is_empty());
                 assert!(st.store.recent_routes(10).await.unwrap().is_empty());
             }
-            let response = app.clone().oneshot(Request::builder().method("POST").uri("/mcp").header("host", "settings.example").header("user-agent", "openai-mcp/1.0.0").header("authorization", format!("Bearer {}", key.plaintext)).header("accept", "application/json, text/event-stream").header("content-type", "application/json").body(Body::from(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"setup","arguments":{}}}).to_string())).unwrap()).await.unwrap();
+            let response = app.clone().oneshot(Request::builder().method("POST").uri("/mcp/directory/openai").header("host", "settings.example").header("user-agent", "openai-mcp/1.0.0").header("authorization", format!("Bearer {}", key.plaintext)).header("accept", "application/json, text/event-stream").header("content-type", "application/json").body(Body::from(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"setup","arguments":{}}}).to_string())).unwrap()).await.unwrap();
             let body = String::from_utf8(
                 to_bytes(response.into_body(), 100000)
                     .await

@@ -51,6 +51,12 @@ impl OAuthState {
     fn resource(&self) -> String {
         format!("{}/mcp", self.public)
     }
+    fn target(&self, resource: Option<&str>) -> Option<String> {
+        ["/mcp", "/mcp/directory/anthropic", "/mcp/directory/openai"]
+            .into_iter()
+            .map(|path| format!("{}{path}", self.public))
+            .find(|target| resource.is_none_or(|raw| resource_matches(raw, target)))
+    }
 }
 
 pub(super) fn routes(enabled: bool) -> AxumRouter<HostedState> {
@@ -64,6 +70,14 @@ pub(super) fn routes(enabled: bool) -> AxumRouter<HostedState> {
         )
         .route(
             "/.well-known/oauth-protected-resource/mcp",
+            get(resource_metadata).options(preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/directory/anthropic",
+            get(resource_metadata).options(preflight),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/mcp/directory/openai",
             get(resource_metadata).options(preflight),
         )
         .route(
@@ -124,11 +138,16 @@ fn internal(_: impl std::fmt::Display) -> Response {
     error(StatusCode::INTERNAL_SERVER_ERROR, "server_error")
 }
 
-async fn resource_metadata(State(st): State<HostedState>) -> Response {
+async fn resource_metadata(State(st): State<HostedState>, uri: axum::http::Uri) -> Response {
     let Some(oauth) = &st.oauth else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    no_store(Json(json!({"resource":oauth.resource(),"authorization_servers":[oauth.public],"bearer_methods_supported":["header"],"scopes_supported":SCOPES,"resource_name":"Fetchira"})).into_response())
+    let path = uri
+        .path()
+        .strip_prefix("/.well-known/oauth-protected-resource")
+        .filter(|p| !p.is_empty())
+        .unwrap_or("/mcp");
+    no_store(Json(json!({"resource":format!("{}{path}", oauth.public),"authorization_servers":[oauth.public],"bearer_methods_supported":["header"],"scopes_supported":SCOPES,"resource_name":"Fetchira"})).into_response())
 }
 
 async fn server_metadata(State(st): State<HostedState>) -> Response {
@@ -525,7 +544,7 @@ async fn authorization_error(
     code: &str,
 ) -> Response {
     let approved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM oauth_grant g JOIN api_key k ON k.id=g.id WHERE g.client_id=? AND g.subject=? AND g.resource=? AND g.expires_at>? AND k.revoked=0 AND (k.expires_at IS NULL OR julianday(k.expires_at)>julianday('now')))")
-        .bind(&req.client_id).bind(OWNER).bind(oauth.resource()).bind(Utc::now().timestamp()).fetch_one(st.store.pool()).await.unwrap_or(false);
+        .bind(&req.client_id).bind(OWNER).bind(oauth.target(req.resource.as_deref()).unwrap_or_else(|| oauth.resource())).bind(Utc::now().timestamp()).fetch_one(st.store.pool()).await.unwrap_or(false);
     let response = redirect(req, oauth, "error", code);
     if approved {
         return response;
@@ -679,11 +698,7 @@ async fn authorize(
         })
     {
         Some("invalid_request")
-    } else if req
-        .resource
-        .as_deref()
-        .is_some_and(|resource| !resource_matches(resource, &oauth.resource()))
-    {
+    } else if oauth.target(req.resource.as_deref()).is_none() {
         Some("invalid_target")
     } else if req.scope.as_deref().is_some_and(|scope| {
         scope
@@ -923,7 +938,7 @@ async fn consent_inner(
         .await
         .map_err(internal)?;
     sqlx::query("INSERT INTO oauth_grant (id,client_id,subject,resource,scope,created_at,expires_at) VALUES (?,?,?,?,?,?,?)")
-        .bind(&id).bind(&req.client_id).bind(OWNER).bind(oauth.resource()).bind(scope).bind(now.timestamp()).bind(now.timestamp()+30*86400).execute(&mut *tx).await.map_err(internal)?;
+        .bind(&id).bind(&req.client_id).bind(OWNER).bind(oauth.target(req.resource.as_deref()).unwrap_or_else(|| oauth.resource())).bind(scope).bind(now.timestamp()).bind(now.timestamp()+30*86400).execute(&mut *tx).await.map_err(internal)?;
     let code = random();
     sqlx::query("INSERT INTO oauth_token (hash,kind,grant_id,expires_at,challenge,redirect_uri,scope) VALUES (?,'code',?,?,?,?,?)")
         .bind(auth::hash_key(&code)).bind(&id).bind(now.timestamp()+120).bind(&req.code_challenge).bind(&req.redirect_uri).bind(scope).execute(&mut *tx).await.map_err(internal)?;
@@ -987,11 +1002,7 @@ async fn exchange(st: &HostedState, req: TokenRequest) -> Result<Response, Box<R
         .oauth
         .as_ref()
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
-    if req
-        .resource
-        .as_deref()
-        .is_some_and(|resource| !resource_matches(resource, &oauth.resource()))
-    {
+    if oauth.target(req.resource.as_deref()).is_none() {
         return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_target")));
     }
     let (kind, secret) = match req.grant_type.as_str() {
@@ -1018,8 +1029,13 @@ async fn exchange(st: &HostedState, req: TokenRequest) -> Result<Response, Box<R
     let row=sqlx::query("SELECT t.*,g.client_id,g.subject,g.resource,g.expires_at AS grant_expiry,k.revoked,k.expires_at AS key_expiry FROM oauth_token t JOIN oauth_grant g ON g.id=t.grant_id JOIN api_key k ON k.id=g.id WHERE t.hash=? AND t.kind=?")
         .bind(&hash).bind(kind).fetch_optional(&mut *tx).await.map_err(internal)?.ok_or_else(||error(StatusCode::BAD_REQUEST,"invalid_grant"))?;
     let id: String = row.get("grant_id");
+    let resource: String = row.get("resource");
     if row.get::<String, _>("client_id") != req.client_id
-        || !resource_matches(&row.get::<String, _>("resource"), &oauth.resource())
+        || oauth.target(Some(&resource)).is_none()
+        || req
+            .resource
+            .as_deref()
+            .is_some_and(|target| !resource_matches(target, &resource))
         || row.get::<String, _>("subject") != OWNER
     {
         return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_grant")));
@@ -1157,8 +1173,9 @@ async fn revoke(
     }
 }
 
-fn challenge(
+fn challenge_for_resource(
     st: &HostedState,
+    path: &str,
     needed: auth::Scope,
     status: StatusCode,
     sent: bool,
@@ -1173,7 +1190,7 @@ fn challenge(
         } else {
             ""
         };
-        if let Ok(value)=format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"{}\"{code}",oauth.public,needed.as_str()).parse() { response.headers_mut().insert("www-authenticate",value); }
+        if let Ok(value)=format!("Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource{}\", scope=\"{}\"{code}",oauth.public,path,needed.as_str()).parse() { response.headers_mut().insert("www-authenticate",value); }
     }
     response
 }
@@ -1183,13 +1200,23 @@ pub(super) async fn resolve_caller(
     headers: &HeaderMap,
     needed: auth::Scope,
 ) -> Result<crate::usage::ApiKeyRow, Box<Response>> {
+    resolve_caller_for_resource(st, headers, needed, "/mcp").await
+}
+
+pub(super) async fn resolve_caller_for_resource(
+    st: &HostedState,
+    headers: &HeaderMap,
+    needed: auth::Scope,
+    path: &str,
+) -> Result<crate::usage::ApiKeyRow, Box<Response>> {
     let sent = headers.contains_key("authorization");
     let value = headers
         .get("authorization")
         .and_then(|value| value.to_str().ok())
         .ok_or_else(|| {
-            challenge(
+            challenge_for_resource(
                 st,
+                path,
                 needed,
                 StatusCode::UNAUTHORIZED,
                 sent,
@@ -1201,8 +1228,9 @@ pub(super) async fn resolve_caller(
         .filter(|(scheme, token)| scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty())
         .map(|(_, token)| token)
         .ok_or_else(|| {
-            challenge(
+            challenge_for_resource(
                 st,
+                path,
                 needed,
                 StatusCode::UNAUTHORIZED,
                 true,
@@ -1220,8 +1248,9 @@ pub(super) async fn resolve_caller(
             .ok()
             .flatten()
             .ok_or_else(|| {
-                challenge(
+                challenge_for_resource(
                     st,
+                    path,
                     needed,
                     StatusCode::UNAUTHORIZED,
                     true,
@@ -1241,8 +1270,9 @@ pub(super) async fn resolve_caller(
             } else {
                 StatusCode::UNAUTHORIZED
             };
-            return Err(Box::new(challenge(
+            return Err(Box::new(challenge_for_resource(
                 st,
+                path,
                 needed,
                 status,
                 true,
@@ -1252,8 +1282,9 @@ pub(super) async fn resolve_caller(
         return Ok(key);
     }
     let Some(oauth) = &st.oauth else {
-        return Err(Box::new(challenge(
+        return Err(Box::new(challenge_for_resource(
             st,
+            path,
             needed,
             StatusCode::UNAUTHORIZED,
             true,
@@ -1261,15 +1292,19 @@ pub(super) async fn resolve_caller(
         )));
     };
     let row=sqlx::query("SELECT g.id,g.subject,g.resource,g.expires_at AS grant_expiry,t.scope,t.expires_at FROM oauth_token t JOIN oauth_grant g ON g.id=t.grant_id WHERE t.hash=? AND t.kind='access'")
-        .bind(auth::hash_key(token)).fetch_optional(st.store.pool()).await.ok().flatten().ok_or_else(||challenge(st,needed,StatusCode::UNAUTHORIZED,true,"invalid token"))?;
+        .bind(auth::hash_key(token)).fetch_optional(st.store.pool()).await.ok().flatten().ok_or_else(||challenge_for_resource(st, path,needed,StatusCode::UNAUTHORIZED,true,"invalid token"))?;
     let now = Utc::now().timestamp();
     if row.get::<String, _>("subject") != OWNER
-        || !resource_matches(&row.get::<String, _>("resource"), &oauth.resource())
+        || !resource_matches(
+            &row.get::<String, _>("resource"),
+            &format!("{}{path}", oauth.public),
+        )
         || row.get::<i64, _>("expires_at") <= now
         || row.get::<i64, _>("grant_expiry") <= now
     {
-        return Err(Box::new(challenge(
+        return Err(Box::new(challenge_for_resource(
             st,
+            path,
             needed,
             StatusCode::UNAUTHORIZED,
             true,
@@ -1282,7 +1317,16 @@ pub(super) async fn resolve_caller(
         .await
         .ok()
         .flatten()
-        .ok_or_else(|| challenge(st, needed, StatusCode::UNAUTHORIZED, true, "invalid token"))?;
+        .ok_or_else(|| {
+            challenge_for_resource(
+                st,
+                path,
+                needed,
+                StatusCode::UNAUTHORIZED,
+                true,
+                "invalid token",
+            )
+        })?;
     if key.revoked
         || key.expires_at.as_deref().is_some_and(|expiry| {
             expiry
@@ -1290,8 +1334,9 @@ pub(super) async fn resolve_caller(
                 .map_or(true, |expiry| expiry <= Utc::now())
         })
     {
-        return Err(Box::new(challenge(
+        return Err(Box::new(challenge_for_resource(
             st,
+            path,
             needed,
             StatusCode::UNAUTHORIZED,
             true,
@@ -1302,8 +1347,9 @@ pub(super) async fn resolve_caller(
     key.scopes
         .retain(|s| scope.split_whitespace().any(|granted| granted == s));
     if !auth::has_scope(&key.scopes, needed) {
-        return Err(Box::new(challenge(
+        return Err(Box::new(challenge_for_resource(
             st,
+            path,
             needed,
             StatusCode::FORBIDDEN,
             true,

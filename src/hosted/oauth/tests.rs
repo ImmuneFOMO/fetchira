@@ -83,7 +83,6 @@ impl Server {
         );
         let app = AxumRouter::new()
             .merge(routes(enabled))
-            .route("/mcp/check", get(|| async { Json(json!({"ok":true})) }))
             .route(
                 "/admin/scoped",
                 get(
@@ -107,7 +106,9 @@ impl Server {
                 "/admin/keys/{id}/revoke",
                 post(super::super::admin_revoke_key),
             )
-            .nest_service("/mcp", mcp)
+            .route_service("/mcp/directory/anthropic", mcp.clone())
+            .route_service("/mcp/directory/openai", mcp.clone())
+            .route_service("/mcp", mcp)
             .layer(middleware::from_fn_with_state(
                 state.clone(),
                 super::super::authenticate,
@@ -167,8 +168,16 @@ impl Server {
             .to_string()
     }
     async fn begin(&mut self, id: &str, scope: &str) -> (String, String, String) {
+        self.begin_resource(id, scope, "/mcp").await
+    }
+    async fn begin_resource(
+        &mut self,
+        id: &str,
+        scope: &str,
+        path: &str,
+    ) -> (String, String, String) {
         let challenge = auth::hash_key(VERIFIER);
-        let resource = format!("{}/mcp", self.url);
+        let resource = format!("{}{path}", self.url);
         let response = self
             .client
             .get(format!(
@@ -201,7 +210,10 @@ impl Server {
         (hidden(&html, "ticket"), hidden(&html, "csrf"), html)
     }
     async fn code(&mut self, id: &str, scope: &str) -> String {
-        let (ticket, mut csrf, html) = self.begin(id, scope).await;
+        self.code_resource(id, scope, "/mcp").await
+    }
+    async fn code_resource(&mut self, id: &str, scope: &str, path: &str) -> String {
+        let (ticket, mut csrf, html) = self.begin_resource(id, scope, path).await;
         if html.contains("name=\"password\"") {
             let response = self
                 .post(
@@ -285,11 +297,121 @@ impl Server {
     }
     async fn check(&self, token: &str) -> reqwest::Response {
         self.client
-            .get(format!("{}/mcp/check", self.url))
+            .post(format!("{}/mcp", self.url))
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
             .bearer_auth(token)
             .send()
             .await
             .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn directory_audiences_and_discovery() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let tokens = server.tokens(&id).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let key = server.store.list_api_keys().await.unwrap().remove(0);
+    for path in ["/mcp", "/mcp/directory/anthropic", "/mcp/directory/openai"] {
+        let metadata: serde_json::Value = server
+            .client
+            .get(format!(
+                "{}/.well-known/oauth-protected-resource{path}",
+                server.url
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(metadata["resource"], format!("{}{path}", server.url));
+        sqlx::query("UPDATE oauth_grant SET resource=? WHERE id=?")
+            .bind(format!("{}{path}", server.url))
+            .bind(&key.id)
+            .execute(server.store.pool())
+            .await
+            .unwrap();
+        for target in ["/mcp", "/mcp/directory/anthropic", "/mcp/directory/openai"] {
+            let response = server
+                .client
+                .post(format!("{}{target}", server.url))
+                .bearer_auth(access)
+                .header("accept", "application/json, text/event-stream")
+                .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+                .send()
+                .await
+                .unwrap();
+            if path == target {
+                assert_eq!(response.status(), StatusCode::OK);
+            } else {
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+                assert!(response.headers()["www-authenticate"]
+                    .to_str()
+                    .unwrap()
+                    .contains(&format!("/.well-known/oauth-protected-resource{target}")));
+            }
+        }
+    }
+    for path in ["/mcp/directory/anthropic", "/mcp/directory/openai"] {
+        let code = server.code_resource(&id, "mcp", path).await;
+        let denied = server.exchange(&id, &code, VERIFIER).await;
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let response = server
+            .post(
+                "/oauth/token",
+                &[
+                    ("grant_type", "authorization_code"),
+                    ("client_id", &id),
+                    ("code", &code),
+                    ("redirect_uri", CALLBACK),
+                    ("code_verifier", VERIFIER),
+                    ("resource", &format!("{}{path}", server.url)),
+                ],
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let tokens: serde_json::Value = response.json().await.unwrap();
+        let headers = [(
+            "authorization".parse().unwrap(),
+            format!("Bearer {}", tokens["access_token"].as_str().unwrap())
+                .parse()
+                .unwrap(),
+        )]
+        .into_iter()
+        .collect();
+        assert!(
+            resolve_caller_for_resource(&server.state, &headers, auth::Scope::Mcp, path)
+                .await
+                .is_ok()
+        );
+        assert!(
+            resolve_caller_for_resource(&server.state, &headers, auth::Scope::Mcp, "/mcp")
+                .await
+                .is_err()
+        );
+        let refresh = tokens["refresh_token"].as_str().unwrap();
+        assert_eq!(
+            server.refresh(&id, refresh).await.status(),
+            StatusCode::BAD_REQUEST
+        );
+        let response = server
+            .post(
+                "/oauth/token",
+                &[
+                    ("grant_type", "refresh_token"),
+                    ("client_id", &id),
+                    ("refresh_token", refresh),
+                ],
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }
 
@@ -339,7 +461,7 @@ async fn discovery_login_consent_and_mcp_initialize() {
     assert_eq!(
         missing.headers()["www-authenticate"],
         format!(
-            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"mcp\"",
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\", scope=\"mcp\"",
             server.url
         )
     );
@@ -1251,7 +1373,9 @@ async fn defaults_scopes_optional_redirect_and_bounded_expiry() {
     assert_eq!(
         server
             .client
-            .get(format!("{}/mcp/check", server.url))
+            .post(format!("{}/mcp", server.url))
+            .header("accept", "application/json, text/event-stream")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
             .header("authorization", format!("bEaReR {access}"))
             .send()
             .await

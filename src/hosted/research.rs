@@ -27,6 +27,7 @@ fn store_error(_: crate::error::Error) -> ErrorData {
 impl Context {
     pub(crate) async fn start(
         &self,
+        profile: crate::mcp::Profile,
         provider: &'static str,
         work: impl std::future::Future<Output = Result<CallToolResult, ErrorData>> + Send + 'static,
     ) -> Result<CallToolResult, ErrorData> {
@@ -41,7 +42,7 @@ impl Context {
             if !ctx
                 .lease
                 .store
-                .create_research_job(&job, &ctx.lease.key_id, provider)
+                .create_research_job(&job, &ctx.lease.key_id, provider, profile.path())
                 .await
                 .map_err(store_error)?
             {
@@ -68,20 +69,29 @@ impl Context {
         admission
             .await
             .map_err(|_| ErrorData::internal_error("research admission interrupted", None))??;
-        self.poll(&id).await
+        self.poll(&id, profile).await
     }
 
-    pub(crate) async fn poll(&self, id: &str) -> Result<CallToolResult, ErrorData> {
-        self.wait(id, WAIT).await
+    pub(crate) async fn poll(
+        &self,
+        id: &str,
+        profile: crate::mcp::Profile,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.wait(id, profile, WAIT).await
     }
 
-    async fn wait(&self, id: &str, timeout: Duration) -> Result<CallToolResult, ErrorData> {
+    async fn wait(
+        &self,
+        id: &str,
+        profile: crate::mcp::Profile,
+        timeout: Duration,
+    ) -> Result<CallToolResult, ErrorData> {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let Some((status, result, error)) = self
                 .lease
                 .store
-                .research_job(id, &self.lease.key_id)
+                .research_job(id, &self.lease.key_id, profile.path())
                 .await
                 .map_err(store_error)?
             else {

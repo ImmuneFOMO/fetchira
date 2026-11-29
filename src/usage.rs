@@ -211,6 +211,15 @@ async fn usage_has_exhausted_kind(pool: &SqlitePool) -> Result<bool> {
         != 0)
 }
 
+async fn research_has_profile(pool: &SqlitePool) -> Result<bool> {
+    Ok(sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM pragma_table_info('research_job') WHERE name = 'profile'",
+    )
+    .fetch_one(pool)
+    .await?
+        != 0)
+}
+
 impl Store {
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
@@ -481,6 +490,18 @@ impl Store {
         )
         .execute(&pool)
         .await?;
+        if !research_has_profile(&pool).await? {
+            if let Err(err) = sqlx::query(
+                "ALTER TABLE research_job ADD COLUMN profile TEXT NOT NULL DEFAULT '/mcp'",
+            )
+            .execute(&pool)
+            .await
+            {
+                if !research_has_profile(&pool).await? {
+                    return Err(err.into());
+                }
+            }
+        }
         if bump {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {SCHEMA}"
@@ -515,9 +536,10 @@ impl Store {
         id: &str,
         key: &str,
         provider: &str,
+        profile: &str,
     ) -> Result<bool> {
-        let inserted = sqlx::query("INSERT INTO research_job (id,api_key_id,provider,status,created_at) SELECT ?,?,?,'running',? WHERE (SELECT COUNT(*) FROM research_job WHERE api_key_id = ? AND status = 'running') < 2")
-            .bind(id).bind(key).bind(provider).bind(Utc::now().timestamp()).bind(key)
+        let inserted = sqlx::query("INSERT INTO research_job (id,api_key_id,provider,profile,status,created_at) SELECT ?,?,?,?,'running',? WHERE (SELECT COUNT(*) FROM research_job WHERE api_key_id = ? AND status = 'running') < 2")
+            .bind(id).bind(key).bind(provider).bind(profile).bind(Utc::now().timestamp()).bind(key)
             .execute(&self.pool).await?;
         Ok(inserted.rows_affected() == 1)
     }
@@ -538,9 +560,10 @@ impl Store {
         &self,
         id: &str,
         key: &str,
+        profile: &str,
     ) -> Result<Option<(String, Option<String>, Option<String>)>> {
-        Ok(sqlx::query_as("SELECT status,result,error FROM research_job WHERE id = ? AND api_key_id = ? AND (finished_at IS NULL OR finished_at > ?)")
-            .bind(id).bind(key).bind(Utc::now().timestamp() - 86400)
+        Ok(sqlx::query_as("SELECT status,result,error FROM research_job WHERE id = ? AND api_key_id = ? AND profile = ? AND (finished_at IS NULL OR finished_at > ?)")
+            .bind(id).bind(key).bind(profile).bind(Utc::now().timestamp() - 86400)
             .fetch_optional(&self.pool).await?)
     }
 
@@ -1866,22 +1889,26 @@ mod tests {
         ));
         let store = Store::open(path.to_str().unwrap()).await.unwrap();
         assert!(store
-            .create_research_job("running", "owner", "exa")
+            .create_research_job("running", "owner", "exa", "/mcp")
             .await
             .unwrap());
         assert!(store
-            .create_research_job("done", "owner", "exa")
+            .create_research_job("done", "owner", "exa", "/mcp")
             .await
             .unwrap());
         store
             .finish_research_job("done", Some("private report"), None)
             .await
             .unwrap();
+        sqlx::query("ALTER TABLE research_job DROP COLUMN profile")
+            .execute(&store.pool)
+            .await
+            .unwrap();
         store.close().await;
         let store = Store::open(path.to_str().unwrap()).await.unwrap();
         store.recover_research_jobs().await.unwrap();
         let interrupted = store
-            .research_job("running", "owner")
+            .research_job("running", "owner", "/mcp")
             .await
             .unwrap()
             .unwrap();
@@ -1889,7 +1916,7 @@ mod tests {
         assert!(interrupted.2.unwrap().contains("interrupted"));
         assert_eq!(
             store
-                .research_job("done", "owner")
+                .research_job("done", "owner", "/mcp")
                 .await
                 .unwrap()
                 .unwrap()
@@ -1898,7 +1925,7 @@ mod tests {
             Some("private report")
         );
         assert!(store
-            .research_job("done", "foreign")
+            .research_job("done", "foreign", "/mcp")
             .await
             .unwrap()
             .is_none());
@@ -1907,7 +1934,11 @@ mod tests {
             .execute(&store.pool)
             .await
             .unwrap();
-        assert!(store.research_job("done", "owner").await.unwrap().is_none());
+        assert!(store
+            .research_job("done", "owner", "/mcp")
+            .await
+            .unwrap()
+            .is_none());
         store.cleanup_research_jobs().await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM research_job WHERE id = 'done'")
             .fetch_one(&store.pool)

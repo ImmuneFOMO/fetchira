@@ -85,6 +85,7 @@ with `fetchira remote set URL --key KEY` and use the host's subscriptions and qu
 | Search, research, generate images, or continue a session from a shell | [CLI](docs/cli.md) |
 | Manage accounts, quotas, proxies, or troubleshoot a failure | [Configuration](docs/configuration.md) |
 | Share one private server through CLI or MCP | [Hosted deployment](docs/hosted.md) |
+| Connect from claude.ai or ChatGPT without a listing | [Web connector guide](docs/claude-and-chatgpt.md) |
 | Build, test, contribute, or release | [Contributing](CONTRIBUTING.md) · [Releasing](docs/releasing.md) |
 
 ## Hosted

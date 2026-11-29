@@ -14,17 +14,23 @@ There is no signup, billing or multi-owner tenancy: one administrator owns the s
 
 ## HTTP tool profiles
 
-ChatGPT compatibility uses the `openai-mcp/` User-Agent on each request. Preserve that
-header through the proxy: initialize information is not retained by the stateless endpoint.
-Matching requests get `search(query)` and `fetch(id)` JSON results. Compatibility search
-uses only API providers, even when web sessions are configured; other clients keep the
-usual search output and provider routing.
+Manual connections use `/mcp` and retain the full configured product for every User-Agent.
+An `openai-mcp/` User-Agent adds `fetch` and the OpenAI search/fetch JSON envelopes as a
+compatibility shape; it does not hide tools or exclude providers.
+HTTP image generation is disabled by default; `FETCHIRA_HTTP_ALLOW_CREATE_IMAGE=1` enables it on `/mcp`.
 
-HTTP image generation is disabled by default. `FETCHIRA_HTTP_ALLOW_CREATE_IMAGE=1` enables
-it for private deployments, except requests with the `Claude-User` User-Agent, which never
-list or invoke `create_image`. Keep this variable unset on directory-listed deployments;
-User-Agent filtering is a compatibility hint, not an authenticated client identity.
-Local stdio image generation keeps its existing behavior.
+Directory listings use dedicated URLs:
+
+- `/mcp/directory/anthropic` exposes search, read, deep research, browser, usage and setup.
+- `/mcp/directory/openai` exposes search, fetch, deep research, browser and usage. Search and fetch return the OpenAI JSON envelopes.
+
+MCP routes require the exact paths shown above. Trailing slashes and other path variants return HTTP 404.
+
+Both directory routes exclude image generation and web-session providers, including failover.
+Their OAuth tokens are bound to the exact resource URL and cannot be used on another MCP route.
+Each route advertises metadata at `/.well-known/oauth-protected-resource` followed by its MCP path;
+the existing root and `/mcp` discovery URLs remain available for manual connections.
+Local stdio keeps its existing behavior.
 
 HTTP errors contain neutral recovery guidance; provider details remain in server logs and
 local stdio errors. HTTP metadata and generated status notices omit cost wording. Research
