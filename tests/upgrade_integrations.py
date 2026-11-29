@@ -69,7 +69,7 @@ command = "/user/other"
             claude = home / 'claude-profile'
             claude.mkdir()
             claude_registration = claude / '.claude.json'
-            claude_server = {'command': str(old), 'args': ['serve'], 'env': {'CUSTOM': 'keep'}}
+            claude_server = {'command': str(old), 'args': ['serve'], 'env': {'CUSTOM': 'keep', 'FETCHIRA_HOME': str(data)}}
             claude_registration.write_text(json.dumps({'mcpServers': {'fetchira': claude_server}}))
             env = isolated_env(home)
             env.update(CLAUDE_CONFIG_DIR=str(claude), FETCHIRA_HOME=str(data), FETCHIRA_NO_OPEN='1', PATH=str(stable.parent) + os.pathsep + env['PATH'])
@@ -152,6 +152,36 @@ command = "/user/other"
                 assert (data / 'agent-upgrade-complete').stat().st_mtime_ns == marker_time
                 assert len(list(home.rglob('custom.txt'))) == 1
                 assert opencode.stat().st_mtime_ns == opencode_time
+                if mode == 'finish':
+                    owned_skill = claude / 'skills/fetchira-cli'
+                    owned_skill.mkdir(parents=True)
+                    instructions = f"old instructions\n\n## Installation-specific command\n\n`FETCHIRA_HOME='{data}' '{old}'`"
+                    (owned_skill / 'SKILL.md').write_text(instructions)
+                    other_data = home / 'other-data'
+                    other_data.mkdir()
+                    other_env = dict(env, FETCHIRA_HOME=str(other_data))
+                    registration.write_text(before_registration)
+                    claude_registration.write_text(json.dumps({'mcpServers': {'fetchira': claude_server}}))
+                    opencode.write_bytes(before_opencode)
+                    opencode_json.write_text(json.dumps({'mcp': {'servers': servers} if opencode_v2 else servers}))
+                    snapshots = {path: path.read_bytes() for path in (registration, claude_registration, opencode, opencode_json, owned_skill / 'SKILL.md')}
+                    subprocess.run([str(stable), '--finish-upgrade'], env=other_env, cwd=home,
+                                   capture_output=True, check=True, timeout=15)
+                    for path, before in snapshots.items():
+                        assert path.read_bytes() == before, f'foreign installation changed {path}'
+                    (data / 'agent-upgrade-complete').unlink()
+                    subprocess.run([str(stable), '--finish-upgrade'], env=env, cwd=home,
+                                   capture_output=True, check=True, timeout=15)
+                    assert str(stable) in (owned_skill / 'SKILL.md').read_text()
+                    assert tomllib.loads(registration.read_text())['mcp_servers']['fetchira']['command'] == str(stable)
+                    moved = home / 'moved/fetchira'
+                    moved.parent.mkdir()
+                    shutil.copy2(source, moved)
+                    subprocess.run([str(moved), '--finish-upgrade'], env=env, cwd=home,
+                                   capture_output=True, check=True, timeout=15)
+                    assert str(moved) in (owned_skill / 'SKILL.md').read_text()
+                    assert tomllib.loads(registration.read_text())['mcp_servers']['fetchira']['command'] == str(moved)
+
                 if mode == 'finish':
                     second = home / 'second-profile'
                     second.mkdir()

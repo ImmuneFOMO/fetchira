@@ -288,6 +288,29 @@ pub(crate) fn refresh_existing(
     refresh_destinations(skill_destinations(home), config_home, bin, apply)
 }
 
+fn skill_owned(text: &str, home: &Path) -> anyhow::Result<bool> {
+    let Some((_, command)) = text.split_once("## Installation-specific command") else {
+        return Ok(true);
+    };
+    let pattern = if cfg!(windows) {
+        r"\$env:FETCHIRA_HOME = '((?:[^']|'')*)'"
+    } else {
+        r"FETCHIRA_HOME='((?:[^']|'\\'')*)'"
+    };
+    let pattern = regex::Regex::new(pattern)?;
+    Ok(pattern
+        .captures(command)
+        .and_then(|caps| caps.get(1))
+        .is_some_and(|recorded| {
+            let recorded = if cfg!(windows) {
+                recorded.as_str().replace("''", "'")
+            } else {
+                recorded.as_str().replace("'\\''", "'")
+            };
+            crate::cli::integration_home_matches(&recorded, home)
+        }))
+}
+
 fn refresh_destinations(
     destinations: Vec<SkillDestination>,
     config_home: &Path,
@@ -305,6 +328,12 @@ fn refresh_destinations(
             }).collect();
             if variants.len() != 1 {
                 bail!("conflicting Fetchira skills at {}; run `fetchira install` to choose one integration", dest.parent.display());
+            }
+            for path in &old {
+                let skill = path.join("SKILL.md");
+                if regular_file(&skill)? && !skill_owned(&fs::read_to_string(&skill)?, config_home)? {
+                    return Ok(None);
+                }
             }
             let variant = variants[0];
             let text = skill_text_for(variant, &crate::cli::absolute_path(config_home), bin);
@@ -641,6 +670,40 @@ fn install_destination(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refresh_keeps_skills_owned_by_another_data_directory() {
+        let home =
+            std::env::temp_dir().join(format!("fetchira-ownership-{}", rand::random::<u64>()));
+        let owned_home = home.join("owner's data");
+        let other_home = home.join("other");
+        fs::create_dir_all(&owned_home).unwrap();
+        fs::create_dir_all(&other_home).unwrap();
+        let legacy = home.join(".codex/skills/fetchira-cli");
+        fs::create_dir_all(&legacy).unwrap();
+        let old = skill_text_for(SkillVariant::Cli, &owned_home, Path::new("/old/fetchira"));
+        assert!(skill_owned(&old, &owned_home).unwrap());
+        assert!(!skill_owned(&old, &other_home).unwrap());
+        fs::write(legacy.join("SKILL.md"), &old).unwrap();
+        let run = |data: &Path| {
+            refresh_destinations(
+                skill_destinations_with(&home, None, None),
+                data,
+                Path::new("/new/fetchira"),
+                true,
+            )
+        };
+        assert!(run(&other_home).is_empty());
+        assert_eq!(fs::read_to_string(legacy.join("SKILL.md")).unwrap(), old);
+        let results = run(&owned_home);
+        assert_eq!(results.len(), 1);
+        assert!(results[0].ok, "{}", results[0].msg);
+        let updated =
+            fs::read_to_string(home.join(".agents/skills/fetchira-cli/SKILL.md")).unwrap();
+        assert!(updated.contains("/new/fetchira"));
+        assert!(skill_owned(&updated, &owned_home).unwrap());
+        fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn refresh_preserves_transport_migrates_old_skill_and_does_not_install_new_agents() {
         let home = std::env::temp_dir().join(format!(

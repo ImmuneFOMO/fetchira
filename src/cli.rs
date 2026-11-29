@@ -2150,7 +2150,7 @@ fn remove_codex_registration(path: &Path, backup_root: &Path) -> anyhow::Result<
     Ok(removed_message(path, &backup))
 }
 
-/// Repair only versioned launchers from this Homebrew installation, preserving all other options.
+/// Repair launchers owned by this data directory, preserving all other options.
 pub(crate) fn repair_mcp_launchers(backup_root: &Path, bin: &str) -> Vec<IntegrationResult> {
     mcp_target_list()
         .into_iter()
@@ -2182,6 +2182,26 @@ fn cellar_prefix(path: &Path) -> Option<&Path> {
         return None;
     }
     formula.parent()?.parent()
+}
+
+pub(crate) fn integration_home_matches(recorded: &str, home: &Path) -> bool {
+    let recorded = absolute_path(Path::new(recorded));
+    let home = absolute_path(home);
+    recorded.canonicalize().unwrap_or(recorded) == home.canonicalize().unwrap_or(home)
+}
+
+fn registration_owned(server: &Value, home: &Path) -> bool {
+    let Some(env) = server.get("env").or_else(|| server.get("environment")) else {
+        return true;
+    };
+    let Some(env) = env.as_object() else {
+        return false;
+    };
+    env.get("FETCHIRA_HOME").is_none_or(|recorded| {
+        recorded
+            .as_str()
+            .is_some_and(|recorded| integration_home_matches(recorded, home))
+    })
 }
 
 fn needs_launcher_repair(command: &str, bin: &str) -> bool {
@@ -2225,9 +2245,14 @@ fn repair_json_registration(
     else {
         return Ok("unchanged".into());
     };
-    if server.get("url").is_some() {
+    if !registration_owned(server, backup_root) || server.get("url").is_some() {
         return Ok("unchanged".into());
     }
+    let bound = server
+        .get("env")
+        .or_else(|| server.get("environment"))
+        .and_then(|env| env.get("FETCHIRA_HOME"))
+        .is_some();
     let Some(command) = server.get_mut("command") else {
         return Ok("unchanged".into());
     };
@@ -2239,10 +2264,15 @@ fn repair_json_registration(
     } else {
         command
     };
-    if !command
-        .as_str()
-        .is_some_and(|value| needs_launcher_repair(value, bin))
-    {
+    if !command.as_str().is_some_and(|value| {
+        needs_launcher_repair(value, bin)
+            || (bound
+                && value != bin
+                && Path::new(value).is_absolute()
+                && Path::new(value)
+                    .file_name()
+                    .is_some_and(|name| name == "fetchira"))
+    }) {
         return Ok("unchanged".into());
     }
     *command = json!(bin);
@@ -2267,6 +2297,18 @@ fn repair_opencode_registration(
         return Ok("unchanged".into());
     };
     let mut obj = read_obj(path)?;
+    if let Some(mcp) = obj.get("mcp").and_then(Value::as_object) {
+        let server = if opencode_server_map(mcp)? {
+            mcp["servers"]
+                .get("fetchira")
+                .or_else(|| mcp.get("fetchira"))
+        } else {
+            mcp.get("fetchira")
+        };
+        if server.is_some_and(|server| !registration_owned(server, backup_root)) {
+            return Ok("unchanged".into());
+        }
+    }
     let mut changed = false;
     if let Some(mcp) = obj.get_mut("mcp").and_then(Value::as_object_mut) {
         if opencode_server_map(mcp)? {
@@ -2321,16 +2363,34 @@ fn repair_codex_registration(path: &Path, backup_root: &Path, bin: &str) -> anyh
     else {
         return Ok("unchanged".into());
     };
+    if let Some(recorded) = server.get("env").and_then(|env| env.get("FETCHIRA_HOME")) {
+        if !recorded
+            .as_str()
+            .is_some_and(|recorded| integration_home_matches(recorded, backup_root))
+        {
+            return Ok("unchanged".into());
+        }
+    }
     if server.get("url").is_some() {
         return Ok("unchanged".into());
     }
+    let bound = server
+        .get("env")
+        .or_else(|| server.get("environment"))
+        .and_then(|env| env.get("FETCHIRA_HOME"))
+        .is_some();
     let Some(command) = server.get_mut("command") else {
         return Ok("unchanged".into());
     };
-    if !command
-        .as_str()
-        .is_some_and(|value| needs_launcher_repair(value, bin))
-    {
+    if !command.as_str().is_some_and(|value| {
+        needs_launcher_repair(value, bin)
+            || (bound
+                && value != bin
+                && Path::new(value).is_absolute()
+                && Path::new(value)
+                    .file_name()
+                    .is_some_and(|name| name == "fetchira"))
+    }) {
         return Ok("unchanged".into());
     }
     *command = toml::Value::String(bin.into());
@@ -2779,7 +2839,7 @@ mod tests {
         let stable = stable.to_str().unwrap();
         let config_path = home.join("mcp.json");
         let original = json!({"mcpServers": {
-            "fetchira": {"command": old, "args": ["serve"], "env": {"FETCHIRA_HOME": "/custom/home"}},
+            "fetchira": {"command": old, "args": ["serve"], "env": {"FETCHIRA_HOME": home}},
             "other": {"command": "keep"}
         }});
         std::fs::write(&config_path, original.to_string()).unwrap();
@@ -2851,6 +2911,14 @@ mod tests {
             ("OpenCode", xdg.join("opencode/opencode.json")),
             ("Codex CLI", home.join("custom-codex/config.toml")),
         ] {
+            if name == "OpenCode" {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(
+                    &path,
+                    r#"{"mcp":{"other":{"type":"local","command":["keep"]}}}"#,
+                )
+                .unwrap();
+            }
             let targets = mcp_targets(&home, &appsup, &xdg, &home.join("custom-codex"));
             let target = targets.iter().find(|t| t.name == name).unwrap();
             assert!(!target.installed);
@@ -2861,6 +2929,33 @@ mod tests {
             assert!(target.present && target.installed);
         }
         assert!(!home.join(".codex/config.toml").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn registration_ownership_checks_the_data_directory() {
+        let home = std::env::temp_dir().join(format!("fetchira-owner-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(registration_owned(
+            &json!({"env": {"FETCHIRA_HOME": home}}),
+            &home
+        ));
+        assert!(registration_owned(&json!({"command": "legacy"}), &home));
+        assert!(!registration_owned(
+            &json!({"environment": {"FETCHIRA_HOME": home.join("other")}}),
+            &home
+        ));
+        let path = home.join("opencode.json");
+        let original = json!({"mcp": {"servers": {"fetchira": {"type": "local", "command": ["old"], "enabled": true, "environment": {"FETCHIRA_HOME": home.join("other")}}}}});
+        std::fs::write(&path, original.to_string()).unwrap();
+        assert_eq!(
+            repair_opencode_registration(&path, &home, "new").unwrap(),
+            "unchanged"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            original.to_string()
+        );
         std::fs::remove_dir_all(home).unwrap();
     }
 

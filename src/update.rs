@@ -98,7 +98,15 @@ fn complete_integrations(home: &Path) -> anyhow::Result<Vec<crate::cli::Integrat
             roots.push(PathBuf::from(path));
         }
     }
-    let stamp = serde_json::to_string(&roots)?;
+    let roots: Vec<_> = roots
+        .into_iter()
+        .map(|root| {
+            let root = crate::cli::absolute_path(&root);
+            root.canonicalize().unwrap_or(root)
+        })
+        .collect();
+    let bin = crate::cli::installation_binary()?;
+    let stamp = serde_json::to_string(&(roots, &bin))?;
     let profile_marker = home.join("agent-upgrade-roots");
     if std::fs::read_to_string(&marker).ok().as_deref() == Some(env!("CARGO_PKG_VERSION"))
         && std::fs::read_to_string(&profile_marker).ok().as_deref() == Some(&stamp)
@@ -108,7 +116,6 @@ fn complete_integrations(home: &Path) -> anyhow::Result<Vec<crate::cli::Integrat
     if let Ok(cfg) = crate::cli::load_or_builtin(home) {
         crate::web::remove_unused_profiles(home, &cfg.accounts);
     }
-    let bin = crate::cli::installation_binary()?;
     let results = refresh_integrations(&agent_home, home, &bin);
     let errors: Vec<_> = results
         .iter()
