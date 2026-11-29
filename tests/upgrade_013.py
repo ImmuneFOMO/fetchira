@@ -173,7 +173,7 @@ def main():
                    ("2026-08-03T00:00:00Z", "search", "serper", "serper-legacy", 200, 12,
                     None, None, "", None))
         db.execute("INSERT INTO debug_log VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                   ("2026-08-03T00:00:00Z", "search", "serper", "serper-legacy", 200, 12,
+                   (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "search", "serper", "serper-legacy", 200, 12,
                     "legacy request", "legacy response", None, None))
         db.commit()
         db.close()

@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::{check, fmt_hits, niche, s, Capability, Hit, Input, Outcome};
+use super::{check, fmt_hits, niche, s, Capability, Hit, Input, Outcome, GDELT_ATTRIBUTION};
 use crate::error::{Error, Result};
 
 pub async fn call(
@@ -75,11 +75,16 @@ fn parse(body: &str) -> Result<Vec<Hit>> {
                 .map(|o| Hit {
                     title: s(o, "title"),
                     url: s(o, "url"),
-                    snippet: [s(o, "domain"), s(o, "seendate"), s(o, "language")]
-                        .into_iter()
-                        .filter(|f| !f.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · "),
+                    snippet: [
+                        s(o, "domain"),
+                        s(o, "seendate"),
+                        s(o, "language"),
+                        GDELT_ATTRIBUTION.into(),
+                    ]
+                    .into_iter()
+                    .filter(|f| !f.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" · "),
                 })
                 .collect()
         })
@@ -127,13 +132,25 @@ mod tests {
     }
 
     #[test]
+    fn attributes_every_article_in_parsed_and_formatted_results() {
+        let hits = parse(r#"{"articles":[{"title":"First"},{"title":"Second"}]}"#).unwrap();
+        let citation = "GDELT Project (https://www.gdeltproject.org/)";
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit.snippet.contains(citation)));
+        assert_eq!(fmt_hits(&hits).matches(citation).count(), 2);
+    }
+
+    #[test]
     fn parses_articles_and_text_errors() {
         let hits = parse(
             r#"{"articles": [{"url": "https://a.b/x", "title": "T", "seendate": "20261002T104500Z", "domain": "a.b", "language": "English"}]}"#,
         )
         .unwrap();
         assert_eq!(hits[0].url, "https://a.b/x");
-        assert_eq!(hits[0].snippet, "a.b · 20261002T104500Z · English");
+        assert_eq!(
+            hits[0].snippet,
+            "a.b · 20261002T104500Z · English · GDELT Project (https://www.gdeltproject.org/)"
+        );
         assert!(parse("{}").unwrap().is_empty());
         assert!(matches!(
             parse("Your search contained a keyword that was too short.\n"),

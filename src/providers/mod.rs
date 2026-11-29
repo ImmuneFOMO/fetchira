@@ -363,7 +363,6 @@ impl ProviderKind {
             | ProviderKind::Steel
             | ProviderKind::You
             | ProviderKind::Octen
-            | ProviderKind::Nimble
             | ProviderKind::Hyperbrowser
             | ProviderKind::Jina => Reset::Once,
             ProviderKind::Openalex
@@ -517,7 +516,7 @@ impl ProviderKind {
             }
             ProviderKind::You => "$100 credit · one-time",
             ProviderKind::Octen => "$5 credit · one-time",
-            ProviderKind::Nimble => "5,000 free requests · one-time trial",
+            ProviderKind::Nimble => "5,000 free requests / month",
             ProviderKind::Serpapi => "250 free searches / month",
             ProviderKind::Langsearch => "10M tokens / day (≈10,000 searches) · resets 00:00 UTC",
             ProviderKind::Scrapingant => "10,000 credits / month · JS render 10 per read",
@@ -1235,6 +1234,8 @@ impl Provider {
     }
 }
 
+pub(crate) const GDELT_ATTRIBUTION: &str = "GDELT Project (https://www.gdeltproject.org/)";
+
 struct Hit {
     title: String,
     url: String,
@@ -1401,6 +1402,16 @@ async fn check(provider: &'static str, resp: reqwest::Response) -> Result<reqwes
 mod tests {
     use super::*;
     use ProviderKind::*;
+
+    #[test]
+    fn nimble_free_allowance_resets_monthly() {
+        assert_eq!(ProviderKind::Nimble.default_quota(), 5000);
+        assert_eq!(ProviderKind::Nimble.default_reset(), Reset::Monthly);
+        assert_eq!(
+            ProviderKind::Nimble.free_tier(),
+            "5,000 free requests / month"
+        );
+    }
 
     #[test]
     fn order_for_floats_niche_providers() {

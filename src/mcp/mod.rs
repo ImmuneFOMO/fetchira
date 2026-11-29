@@ -850,7 +850,7 @@ fn client_tools(tools: Vec<Tool>, http: bool, openai: bool, images: bool) -> Vec
                 t.input_schema = Arc::new(serde_json::json!({"type":"object", "properties":{"query":{"type":"string"}}, "required":["query"]}).as_object().cloned().unwrap_or_default());
             }
             let schema = match t.name.as_ref() {
-                "search" => Some(serde_json::json!({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"url":{"type":"string"}},"required":["id","title","url"]}}},"required":["results"]})),
+                "search" => Some(serde_json::json!({"type":"object","properties":{"results":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"url":{"type":"string"},"attribution":{"type":"string"}},"required":["id","title","url"]}}},"required":["results"]})),
                 "fetch" => Some(serde_json::json!({"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"text":{"type":"string"},"url":{"type":"string"}},"required":["id","title","text","url"]})),
                 _ => None,
             };
@@ -875,6 +875,7 @@ fn search_result(reply: &CallToolResult) -> CallToolResult {
         let RawContent::Text(text) = &content.raw else {
             continue;
         };
+        let first = hits.len();
         let mut title = "";
         for line in text.text.lines() {
             let line = line.trim();
@@ -891,6 +892,11 @@ fn search_result(reply: &CallToolResult) -> CallToolResult {
                     }
                 }
                 title = line;
+            }
+        }
+        if text.text.contains(crate::providers::GDELT_ATTRIBUTION) {
+            for hit in &mut hits[first..] {
+                hit["attribution"] = crate::providers::GDELT_ATTRIBUTION.into();
             }
         }
     }
@@ -1523,6 +1529,22 @@ mod tests {
             false,
         );
         assert!(tools.iter().all(|t| t.name != "fetch"));
+    }
+
+    #[test]
+    fn structured_search_preserves_gdelt_attribution() {
+        let citation = crate::providers::GDELT_ATTRIBUTION;
+        let reply = search_result(&CallToolResult::success(vec![Content::text(format!(
+            "1. First\n   https://example.com/first\n   {citation}\n\n2. Second\n   https://example.com/second\n   {citation}"
+        ))]));
+        let json = reply.structured_content.unwrap();
+        let hits = json["results"].as_array().unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|hit| hit["attribution"] == citation));
+        let RawContent::Text(text) = &reply.content[0].raw else {
+            panic!();
+        };
+        assert_eq!(text.text.matches(citation).count(), 2);
     }
 
     #[test]

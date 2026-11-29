@@ -170,6 +170,9 @@ impl Router {
     }
 
     pub async fn build(mut cfg: Config, store: Store) -> Result<Self> {
+        store
+            .set_debug_retention(cfg.debug_log.retention_hours)
+            .await?;
         cfg.accounts.retain(|a| !switched_off(a.provider.as_str()));
         let debug = (cfg.debug_log.enabled && managed_by().is_none())
             .then_some(cfg.debug_log.retention_hours);

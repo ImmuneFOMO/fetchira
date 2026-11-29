@@ -1,7 +1,10 @@
 use chrono::{Datelike, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
 use sqlx::Row;
-use std::sync::{atomic::AtomicBool, Arc};
+use std::sync::{
+    atomic::{AtomicBool, AtomicI64, Ordering},
+    Arc,
+};
 use std::time::Duration;
 
 use crate::auth;
@@ -23,6 +26,7 @@ pub fn provider_login_hint(provider: &str) -> String {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+    debug_retention_hours: Arc<AtomicI64>,
 }
 
 pub struct ProviderReservation {
@@ -484,7 +488,12 @@ impl Store {
             .execute(&pool)
             .await?;
         }
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            debug_retention_hours: Arc::new(AtomicI64::new(
+                crate::config::DebugLog::default().retention_hours,
+            )),
+        })
     }
 
     pub(crate) async fn recover_research_jobs(&self) -> Result<()> {
@@ -1649,7 +1658,26 @@ impl Store {
         Ok(row.get("m"))
     }
 
+    pub(crate) async fn set_debug_retention(&self, retention_hours: i64) -> Result<()> {
+        self.debug_retention_hours
+            .store(retention_hours.max(0), Ordering::Relaxed);
+        self.expire_debug().await?;
+        Ok(())
+    }
+
+    async fn expire_debug(&self) -> Result<String> {
+        let cutoff = (Utc::now()
+            - chrono::Duration::hours(self.debug_retention_hours.load(Ordering::Relaxed)))
+        .to_rfc3339();
+        sqlx::query("DELETE FROM debug_log WHERE ts <= ?")
+            .bind(&cutoff)
+            .execute(&self.pool)
+            .await?;
+        Ok(cutoff)
+    }
+
     pub async fn log_debug(&self, e: &DebugLog<'_>, retention_hours: i64) -> Result<i64> {
+        self.set_debug_retention(retention_hours).await?;
         let res = sqlx::query(
             "INSERT INTO debug_log
                 (ts, capability, provider, label, status, latency_ms, request, response, error, http_trace)
@@ -1667,14 +1695,11 @@ impl Store {
         .bind(e.http_trace.map(clip))
         .execute(&self.pool)
         .await?;
-        // Amortized eviction: drop rows past the row cap or older than the retention window.
+        // Amortized eviction keeps the row cap independent of the retention window.
         let id = res.last_insert_rowid();
         if id % 50 == 0 {
-            let cutoff =
-                (Utc::now() - chrono::Duration::hours(retention_hours.max(0))).to_rfc3339();
-            sqlx::query("DELETE FROM debug_log WHERE id <= ? OR ts < ?")
+            sqlx::query("DELETE FROM debug_log WHERE id <= ?")
                 .bind(id - DEBUG_MAX_ROWS)
-                .bind(cutoff)
                 .execute(&self.pool)
                 .await
                 .ok();
@@ -1684,10 +1709,12 @@ impl Store {
 
     /// Newest-first page for the Debug tab's initial load, bodies in full.
     pub async fn recent_debug(&self, limit: i64) -> Result<Vec<DebugRow>> {
+        let cutoff = self.expire_debug().await?;
         let rows = sqlx::query(
             "SELECT id, ts, capability, provider, label, status, latency_ms, request, response, error, http_trace
-             FROM debug_log ORDER BY id DESC LIMIT ?",
+             FROM debug_log WHERE ts > ? ORDER BY id DESC LIMIT ?",
         )
+        .bind(cutoff)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -1696,11 +1723,13 @@ impl Store {
 
     /// New rows since `after_id`, oldest-first, for incremental polling.
     pub async fn debug_since(&self, after_id: i64, limit: i64) -> Result<Vec<DebugRow>> {
+        let cutoff = self.expire_debug().await?;
         let rows = sqlx::query(
             "SELECT id, ts, capability, provider, label, status, latency_ms, request, response, error, http_trace
-             FROM debug_log WHERE id > ? ORDER BY id ASC LIMIT ?",
+             FROM debug_log WHERE id > ? AND ts > ? ORDER BY id ASC LIMIT ?",
         )
         .bind(after_id)
+        .bind(cutoff)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -1708,18 +1737,22 @@ impl Store {
     }
 
     pub async fn debug_get(&self, id: i64) -> Result<Option<DebugRow>> {
+        let cutoff = self.expire_debug().await?;
         let row = sqlx::query(
             "SELECT id, ts, capability, provider, label, status, latency_ms, request, response, error, http_trace
-             FROM debug_log WHERE id = ?",
+             FROM debug_log WHERE id = ? AND ts > ?",
         )
         .bind(id)
+        .bind(cutoff)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.as_ref().map(debug_row))
     }
 
     pub async fn max_debug_id(&self) -> Result<i64> {
-        let row = sqlx::query("SELECT COALESCE(MAX(id), 0) AS m FROM debug_log")
+        let cutoff = self.expire_debug().await?;
+        let row = sqlx::query("SELECT COALESCE(MAX(id), 0) AS m FROM debug_log WHERE ts > ?")
+            .bind(cutoff)
             .fetch_one(&self.pool)
             .await?;
         Ok(row.get("m"))
@@ -2095,6 +2128,66 @@ mod tests {
         assert!(store.debug_since(id, 10).await.unwrap().is_empty());
         assert_eq!(store.debug_get(id).await.unwrap().unwrap().label, "grok-1");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn debug_expiry_cleans_idle_captures_on_startup_and_reads() {
+        let path =
+            std::env::temp_dir().join(format!("fetchira_debug_expiry_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = Store::open(path.to_str().unwrap()).await.unwrap();
+        let entry = DebugLog {
+            capability: "search",
+            provider: "gdelt",
+            label: "gdelt-1",
+            status: 200,
+            latency_ms: 1,
+            request: "query",
+            response: Some("results"),
+            error: None,
+            http_trace: None,
+        };
+        for reader in 0..5 {
+            sqlx::query("DELETE FROM debug_log")
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            let expired = store.log_debug(&entry, 1).await.unwrap();
+            let fresh = store.log_debug(&entry, 1).await.unwrap();
+            sqlx::query("UPDATE debug_log SET ts = ? WHERE id = ?")
+                .bind((Utc::now() - chrono::Duration::hours(2)).to_rfc3339())
+                .bind(expired)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            match reader {
+                0 => {
+                    store = Store::open(path.to_str().unwrap()).await.unwrap();
+                    let cfg = crate::config::Config {
+                        debug_log: crate::config::DebugLog {
+                            retention_hours: 1,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    };
+                    crate::router::Router::build(cfg, store.clone())
+                        .await
+                        .unwrap();
+                }
+                1 => assert_eq!(store.recent_debug(10).await.unwrap()[0].id, fresh),
+                2 => assert_eq!(store.debug_since(0, 10).await.unwrap()[0].id, fresh),
+                3 => assert!(store.debug_get(expired).await.unwrap().is_none()),
+                _ => assert_eq!(store.max_debug_id().await.unwrap(), fresh),
+            }
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM debug_log")
+                    .fetch_one(&store.pool)
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
         let _ = std::fs::remove_file(&path);
     }
 
