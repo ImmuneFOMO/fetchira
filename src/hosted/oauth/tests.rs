@@ -73,6 +73,7 @@ impl Server {
             router: shared_router.clone(),
             store: store.clone(),
             active: Arc::new(tokio::sync::Semaphore::new(64)),
+            tenant_active: Default::default(),
             key_active: Default::default(),
             public_url: enabled.then(|| reqwest::Url::parse(&url).unwrap()),
             last_warm: Default::default(),
@@ -2167,7 +2168,10 @@ async fn reviewer_password_consent_and_revocation_cover_all_resources() {
         .register_finish("browser", &id, Some(voucher), &credential)
         .await
         .unwrap();
-    identity.set_entitlement("synthetic", "team").await.unwrap();
+    identity
+        .set_entitlement("synthetic", "team", false)
+        .await
+        .unwrap();
     crate::gateway::reviewer::command(vec![
         "create".into(),
         path.display().to_string(),

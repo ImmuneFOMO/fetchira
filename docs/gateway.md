@@ -36,10 +36,20 @@ use password sessions. Local admin cookies cannot authenticate it in gateway mod
 Browser mutations require a browser-bound CSRF token and the exact configured Origin. Identity
 pages contain no analytics and use no-store, no-referrer and a restrictive CSP.
 
-`Identity::set_entitlement(tenant_id, plan)` is an administrative API for the
+`Identity::set_entitlement(tenant_id, plan, trial)` is an administrative API for the
 control plane. New tenants default to `personal` (one seat). `team` permits five
 active subjects including exactly one owner. Downgrading requires removing all
-active members first. Approved subject bindings are permanent, including after removal.
+active members first. Personal allows 30 calls/minute, burst two and two in flight;
+Team allows 60/minute, burst two and two in flight shared across members and keys.
+The trial flag overrides either plan with 10/minute, burst one, one in flight and
+200 calls per UTC day. The gateway persists tenant buckets and daily counters and
+checks admission before worker wake. Worker slots cover requests, streams and detached
+research until completion. Authenticated polling of an owned research job and
+cancellation can pass a full worker slot. Member and key caps remain additional limits.
+Settings use a separate tenant bucket of 60/minute with burst ten; credential saves
+also consume the call bucket.
+Quota failures return 429 with Retry-After and a neutral message.
+Approved subject bindings are permanent, including after removal.
 
 Owners use `/identity/team` to create or revoke pending invitations, list members
 and daily admission counters, set member daily limits, or remove a member.
@@ -69,7 +79,6 @@ Entitlements follow the plan: `personal` allows 30 requests per minute and `team
 creation clamps requested limits to these ceilings and any member daily cap; zero
 cannot bypass a positive ceiling. Owners cannot set a member daily cap above a
 tenant daily entitlement when one is set.
-Aggregate tenant admission across subjects and keys is pending the limits slice.
 
 Removal increments the member generation, revokes all identity grants and
 deletes their sessions and recovery codes atomically. All access-token,

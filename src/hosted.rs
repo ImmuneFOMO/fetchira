@@ -54,6 +54,7 @@ struct HostedState {
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
     store: Store,
     active: Arc<tokio::sync::Semaphore>,
+    tenant_active: Arc<std::sync::atomic::AtomicUsize>,
     key_active: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>>,
     public_url: Option<reqwest::Url>,
     updates: crate::hosted_update::UpdateState,
@@ -138,9 +139,37 @@ struct HostedRequestLease {
     status: Option<tokio::sync::oneshot::Receiver<u16>>,
     _global: Option<tokio::sync::OwnedSemaphorePermit>,
     _key: Option<tokio::sync::OwnedSemaphorePermit>,
+    _tenant: Option<TenantLease>,
     cancellation: CancellationToken,
     charged: Arc<std::sync::atomic::AtomicBool>,
     _subject: Option<crate::gateway::team::SubjectLease>,
+}
+
+struct TenantLease(Arc<std::sync::atomic::AtomicUsize>);
+
+impl TenantLease {
+    fn acquire(active: &Arc<std::sync::atomic::AtomicUsize>, limit: i64) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut count = active.load(Ordering::Acquire);
+        while count < limit.max(0) as usize {
+            match active.compare_exchange_weak(
+                count,
+                count + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self(active.clone())),
+                Err(current) => count = current,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for TenantLease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl Drop for HostedRequestLease {
@@ -310,6 +339,7 @@ async fn run_inner(
         router: shared_router.clone(),
         store: store.clone(),
         active: Arc::new(tokio::sync::Semaphore::new(64)),
+        tenant_active: Default::default(),
         key_active: Default::default(),
         public_url,
         updates,
@@ -2408,6 +2438,18 @@ async fn authenticate_inner(
         || path == "/usage"
         || path == "/auth/check"
         || path == "/remote/check";
+    let mut tenant_permit = None;
+    if !path.starts_with("/mcp") {
+        if let Some(context) = req.extensions().get::<crate::gateway::proxy::Context>() {
+            tenant_permit = match TenantLease::acquire(
+                &state.tenant_active,
+                context.tenant_concurrency_limit,
+            ) {
+                Some(permit) => Some(permit),
+                None => return rate_limited("Tenant concurrency limit exceeded", 1, None),
+            };
+        }
+    }
     // The same permit covers administrative mutations and reads that refresh cached state.
     // Acquire synchronously, then recheck the gate: no request slips behind the drain barrier.
     if api && !health && !path.starts_with("/mcp") {
@@ -2438,15 +2480,17 @@ async fn authenticate_inner(
             return response;
         }
         let (parts, body) = response.into_parts();
-        let stream =
-            futures_util::stream::unfold(body.into_data_stream(), move |mut stream| async move {
+        let stream = futures_util::stream::unfold(
+            (body.into_data_stream(), tenant_permit),
+            move |(mut stream, permit)| async move {
                 use futures_util::StreamExt;
                 tokio::select! {
                     biased;
                     _ = context_expired(deadline) => None,
-                    chunk = stream.next() => chunk.map(|chunk| (chunk, stream)),
+                    chunk = stream.next() => chunk.map(|chunk| (chunk, (stream, permit))),
                 }
-            });
+            },
+        );
         return Response::from_parts(parts, axum::body::Body::from_stream(stream));
     }
     if !path.starts_with("/mcp") {
@@ -2471,6 +2515,33 @@ async fn authenticate_inner(
             Err(response) => return *response,
         }
     };
+    if let Some(context) = req.extensions().get::<crate::gateway::proxy::Context>() {
+        tenant_permit =
+            TenantLease::acquire(&state.tenant_active, context.tenant_concurrency_limit);
+        if tenant_permit.is_none() {
+            if req.method() != http::Method::POST {
+                return rate_limited("Tenant concurrency limit exceeded", 1, None);
+            }
+            let (parts, body) = req.into_parts();
+            let bytes = match tokio::time::timeout(
+                Duration::from_secs(1),
+                axum::body::to_bytes(body, 64 * 1024),
+            )
+            .await
+            {
+                Ok(Ok(bytes)) => bytes,
+                _ => return rate_limited("Tenant concurrency limit exceeded", 1, None),
+            };
+            let poll = owned_research_poll(&state, &bytes, &key.id, profile).await;
+            req = Request::from_parts(parts, axum::body::Body::from(bytes));
+            if !poll {
+                if let Some(response) = forward_cancellation(req, next).await {
+                    return response;
+                }
+                return rate_limited("Tenant concurrency limit exceeded", 1, None);
+            }
+        }
+    }
     let global_permit = match tokio::time::timeout(
         std::time::Duration::from_secs(1),
         state.active.clone().acquire_owned(),
@@ -2515,6 +2586,7 @@ async fn authenticate_inner(
         status: Some(status_rx),
         _global: Some(global_permit),
         _key: None,
+        _tenant: tenant_permit,
         cancellation: cancellation.clone(),
         charged: charged.clone(),
         _subject: None,
@@ -2601,15 +2673,7 @@ async fn authenticate_inner(
                     return rate_limited("API key concurrency limit exceeded", 1, Some(quota));
                 }
             };
-            let poll = serde_json::from_slice::<serde_json::Value>(&bytes)
-                .ok()
-                .is_some_and(|call| {
-                    call["method"] == "tools/call"
-                        && call["params"]["name"] == "deep_research"
-                        && call["params"]["arguments"]["session"]
-                            .as_str()
-                            .is_some_and(|s| s.starts_with("research:"))
-                });
+            let poll = owned_research_poll(&state, &bytes, &key.id, profile).await;
             req = Request::from_parts(parts, axum::body::Body::from(bytes));
             if !poll {
                 let _ = state.store.cancel_request(&request_id, &key.id).await;
@@ -2722,6 +2786,31 @@ async fn authenticate_inner(
         axum::body::Body::from_stream(stream)
     };
     with_rate_limit_headers(Response::from_parts(parts, body), quota)
+}
+
+async fn owned_research_poll(
+    state: &HostedState,
+    bytes: &[u8],
+    key: &str,
+    profile: crate::mcp::Profile,
+) -> bool {
+    let Ok(call) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return false;
+    };
+    if call["method"] != "tools/call" || call["params"]["name"] != "deep_research" {
+        return false;
+    }
+    let Some(id) = call["params"]["arguments"]["session"]
+        .as_str()
+        .and_then(|s| s.strip_prefix("research:"))
+    else {
+        return false;
+    };
+    state
+        .store
+        .research_job(id, key, profile.path())
+        .await
+        .is_ok_and(|job| job.is_some())
 }
 
 async fn context_expired(deadline: Option<tokio::time::Instant>) {
@@ -2996,6 +3085,7 @@ mod tests {
             )))),
             store,
             active: Arc::new(tokio::sync::Semaphore::new(64)),
+            tenant_active: Default::default(),
             key_active: Default::default(),
             public_url: None,
             updates: Default::default(),
@@ -3211,6 +3301,20 @@ mod tests {
         tokio::task::JoinHandle<()>,
         wiremock::MockServer,
     ) {
+        research_server_with_worker(delay, concurrency, false).await
+    }
+
+    async fn research_server_with_worker(
+        delay: Duration,
+        concurrency: i64,
+        worker: bool,
+    ) -> (
+        String,
+        auth::ApiKey,
+        HostedState,
+        tokio::task::JoinHandle<()>,
+        wiremock::MockServer,
+    ) {
         use crate::{
             config::Reset,
             providers::{Provider, ProviderKind},
@@ -3232,7 +3336,14 @@ mod tests {
             .save_api_key_with_limits(&key, "test", 1000, 0, 0, concurrency, None)
             .await
             .unwrap();
-        let state = test_state(store.clone());
+        let mut state = test_state(store.clone());
+        if worker {
+            state.worker = Some(crate::gateway::proxy::Worker {
+                tenant: "tenant".into(),
+                socket: PathBuf::from("/unused"),
+                gateway_uid: 0,
+            });
+        }
         *state.router.write().await = Arc::new(Router::from_parts(
             vec![Bucket {
                 provider: Provider::with_base(ProviderKind::Exa, provider.uri()),
@@ -3421,6 +3532,142 @@ mod tests {
                 assert!(!response.contains("create_image"));
             }
         }
+        server.abort();
+    }
+
+    struct Held(std::sync::Mutex<std::sync::mpsc::Receiver<()>>);
+
+    impl wiremock::Respond for Held {
+        fn respond(&self, _: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let _ = self.0.lock().unwrap().recv_timeout(Duration::from_secs(30));
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(json!({"output":{"content":"durable report"}}))
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_research_poll_uses_no_extra_tenant_slot() {
+        use base64::Engine;
+        let (url, key, state, server, provider) =
+            research_server_with_worker(Duration::ZERO, 1, true).await;
+        let (release, held) = std::sync::mpsc::channel();
+        provider.reset().await;
+        wiremock::Mock::given(wiremock::matchers::path("/search"))
+            .respond_with(Held(std::sync::Mutex::new(held)))
+            .mount(&provider)
+            .await;
+        let context = crate::gateway::proxy::Context {
+            tenant: "tenant".into(),
+            subject: "owner".into(),
+            role: "owner".into(),
+            scopes: vec!["mcp".into()],
+            generation: 0,
+            request_id: "a".repeat(32),
+            expires: Utc::now().timestamp() + 60,
+            credential: key.id.clone(),
+            rpm: 1000,
+            daily_limit: 200,
+            monthly_limit: 0,
+            concurrency_limit: 1,
+            tenant_concurrency_limit: 1,
+        };
+        let client = reqwest::Client::new();
+        let call = |args: serde_json::Value, credential: &str| {
+            let mut context = context.clone();
+            context.credential = credential.into();
+            context.request_id = format!("{:032x}", rand::random::<u128>());
+            client.post(&url)
+                .header("accept", "application/json, text/event-stream")
+                .header(crate::gateway::proxy::HEADER, base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&context).unwrap()))
+                .json(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deep_research","arguments":args}}))
+        };
+        let reply = call(json!({"query":"question", "provider":"exa"}), &key.id)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(
+            reply
+                .lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        let session = research_session(&reply);
+        assert_eq!(
+            state
+                .tenant_active
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            call(json!({"query":"another", "provider":"exa"}), &key.id)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            call(json!({"session":session}), "foreign")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let pending = call(json!({"session":session}), &key.id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), StatusCode::OK);
+        let pending = pending.text().await.unwrap();
+        assert!(pending.contains(&session));
+        assert_eq!(
+            state
+                .tenant_active
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        let mut cancel = context.clone();
+        cancel.request_id = format!("{:032x}", rand::random::<u128>());
+        let cancelled = client
+            .post(&url)
+            .header("accept", "application/json, text/event-stream")
+            .header(
+                crate::gateway::proxy::HEADER,
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&cancel).unwrap()),
+            )
+            .json(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"test"}}))
+            .send()
+            .await
+            .unwrap();
+        assert!(cancelled.status().is_success());
+        assert_eq!(
+            state
+                .tenant_active
+                .load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        assert_eq!(
+            call(json!({"query":"another", "provider":"exa"}), &key.id)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let pending = call(json!({"session":session}), &key.id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), StatusCode::OK);
+        assert!(pending.text().await.unwrap().contains(&session));
+        release.send(()).unwrap();
+        research_idle(&state).await;
         server.abort();
     }
 
@@ -4145,6 +4392,7 @@ mod tests {
             )))),
             store,
             active: Arc::new(tokio::sync::Semaphore::new(64)),
+            tenant_active: Default::default(),
             key_active: Default::default(),
             public_url: None,
             updates: Default::default(),

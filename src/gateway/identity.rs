@@ -87,6 +87,7 @@ impl Identity {
             "CREATE TABLE IF NOT EXISTS subject (id TEXT PRIMARY KEY, tenant TEXT, role TEXT NOT NULL DEFAULT 'owner' CHECK(role IN ('owner','member')), generation INTEGER NOT NULL DEFAULT 0, removed INTEGER NOT NULL DEFAULT 0, label TEXT NOT NULL DEFAULT '', daily_limit INTEGER NOT NULL DEFAULT 0, pending_until INTEGER)",
             "CREATE UNIQUE INDEX IF NOT EXISTS tenant_owner ON subject(tenant) WHERE role='owner'",
             "CREATE TABLE IF NOT EXISTS entitlement (tenant TEXT PRIMARY KEY, plan TEXT NOT NULL DEFAULT 'personal' CHECK(plan IN ('personal','team')), seats INTEGER NOT NULL DEFAULT 1 CHECK(seats BETWEEN 1 AND 5), rpm INTEGER NOT NULL DEFAULT 30 CHECK(rpm>0), daily_limit INTEGER NOT NULL DEFAULT 0 CHECK(daily_limit>=0), monthly_limit INTEGER NOT NULL DEFAULT 0 CHECK(monthly_limit>=0), concurrency_limit INTEGER NOT NULL DEFAULT 2 CHECK(concurrency_limit>0))",
+            "CREATE TABLE IF NOT EXISTS tenant_admission (tenant TEXT PRIMARY KEY, tokens REAL NOT NULL, updated INTEGER NOT NULL, day INTEGER NOT NULL, used INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS invitation (hash TEXT PRIMARY KEY, tenant TEXT NOT NULL, label TEXT NOT NULL, expires INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS identity_grant (id TEXT PRIMARY KEY, subject TEXT NOT NULL, tenant TEXT NOT NULL, resource TEXT NOT NULL, generation INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE IF NOT EXISTS pending_worker_revocation (tenant TEXT NOT NULL, subject TEXT NOT NULL, PRIMARY KEY(tenant,subject))",
@@ -97,6 +98,13 @@ impl Identity {
             "CREATE TABLE IF NOT EXISTS session (hash TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES subject(id), expires INTEGER NOT NULL, uv INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'passkey')",
             "CREATE TABLE IF NOT EXISTS recovery (hash TEXT PRIMARY KEY, subject TEXT NOT NULL REFERENCES subject(id))",
         ] { sqlx::query(statement).execute(&pool).await?; }
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('entitlement')")
+                .fetch_all(&pool)
+                .await?;
+        if !columns.iter().any(|name| name == "trial") {
+            sqlx::query("ALTER TABLE entitlement ADD COLUMN trial INTEGER NOT NULL DEFAULT 0 CHECK(trial IN (0,1))").execute(&pool).await?;
+        }
         let session_columns: Vec<String> =
             sqlx::query_scalar("SELECT name FROM pragma_table_info('session')")
                 .fetch_all(&pool)
@@ -1132,7 +1140,7 @@ mod tests {
         .await
         .unwrap();
         assert!(st.invite(&owner, "Member").await.is_err());
-        st.set_entitlement("tenant", "team").await.unwrap();
+        st.set_entitlement("tenant", "team", false).await.unwrap();
         let revoked = st.invite(&owner, "Revoked").await.unwrap();
         let invitations = st.invitations(&owner).await.unwrap();
         st.revoke_invitation(&owner, invitations[0]["id"].as_str().unwrap())
@@ -1212,7 +1220,10 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(credentials, 0);
-        assert!(st.set_entitlement("tenant", "personal").await.is_err());
+        assert!(st
+            .set_entitlement("tenant", "personal", false)
+            .await
+            .is_err());
         assert!(sqlx::query("UPDATE subject SET tenant='other' WHERE id=?")
             .bind(&subjects[0])
             .execute(&st.pool)
@@ -1221,8 +1232,10 @@ mod tests {
         for subject in subjects {
             st.remove_member(&owner, &subject).await.unwrap();
         }
-        st.set_entitlement("tenant", "personal").await.unwrap();
-        st.set_entitlement("tenant", "team").await.unwrap();
+        st.set_entitlement("tenant", "personal", false)
+            .await
+            .unwrap();
+        st.set_entitlement("tenant", "team", false).await.unwrap();
         let link = st.invite(&owner, "Expired").await.unwrap();
         let voucher = link.split_once('#').unwrap().1;
         let (pending, options) = st
@@ -1256,7 +1269,7 @@ mod tests {
         )
         .await
         .unwrap();
-        st.set_entitlement("tenant", "team").await.unwrap();
+        st.set_entitlement("tenant", "team", false).await.unwrap();
         for i in 0..3 {
             let link = st.invite(&owner, &format!("Member {i}")).await.unwrap();
             let (subject, _) = claim(
@@ -1302,7 +1315,7 @@ mod tests {
         )
         .await
         .unwrap();
-        st.set_entitlement("tenant", "team").await.unwrap();
+        st.set_entitlement("tenant", "team", false).await.unwrap();
         let link = st.invite(&owner, "Pending").await.unwrap();
         let (subject, session) = claim(
             &st,
@@ -1312,8 +1325,10 @@ mod tests {
         .await
         .unwrap();
         assert!(st.subject(&session).await.unwrap().is_none());
-        st.set_entitlement("tenant", "personal").await.unwrap();
-        st.set_entitlement("tenant", "team").await.unwrap();
+        st.set_entitlement("tenant", "personal", false)
+            .await
+            .unwrap();
+        st.set_entitlement("tenant", "team", false).await.unwrap();
         sqlx::query("UPDATE subject SET pending_until=0 WHERE id=?")
             .bind(&subject)
             .execute(&st.pool)
@@ -1340,7 +1355,7 @@ mod tests {
         )
         .await
         .unwrap();
-        st.set_entitlement("tenant", "team").await.unwrap();
+        st.set_entitlement("tenant", "team", false).await.unwrap();
         let link = st.invite(&owner, "Member").await.unwrap();
         let mut device = SoftPasskey::new(true);
         let (subject, session) = claim(&st, &mut device, link.split_once('#').unwrap().1)

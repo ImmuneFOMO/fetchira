@@ -187,7 +187,10 @@ mod tests {
         .await
         .unwrap();
         identity.mint_voucher("synthetic").await.unwrap();
-        identity.set_entitlement("synthetic", "team").await.unwrap();
+        identity
+            .set_entitlement("synthetic", "team", false)
+            .await
+            .unwrap();
         sqlx::query("INSERT INTO subject(id,tenant) VALUES ('owner','synthetic')")
             .execute(&identity.pool)
             .await

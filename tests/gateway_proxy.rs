@@ -45,6 +45,7 @@ async fn rpc(
     method: &str,
     params: Value,
 ) -> Value {
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let response = client
         .post(format!("{base}/mcp"))
         .bearer_auth(key)
@@ -99,6 +100,10 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
     ))
     .await
     .unwrap();
+    identity
+        .set_entitlement("tenant", "team", false)
+        .await
+        .unwrap();
     for (id, role) in [("owner", "owner"), ("member", "member")] {
         sqlx::query("INSERT INTO subject(id,tenant,role) VALUES (?,'tenant',?)")
             .bind(id)
@@ -302,6 +307,7 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
             ),
             )
     };
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(
         browser("exchange")
             .header("origin", "https://wrong.example")
@@ -312,6 +318,7 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
             .status(),
         403
     );
+    tokio::time::sleep(Duration::from_secs(1)).await;
     let response = browser("exchange")
         .header("origin", "https://gateway.example")
         .json(&json!({"token":token}))
@@ -342,11 +349,14 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
             .header("x-csrf-token", csrf)
             .json(&json!({"provider":"exa","key":"test-provider-key","label":"test"}))
     };
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(save("wrong").send().await.unwrap().status(), 403);
+    tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(save(&csrf).send().await.unwrap().status(), 200);
     assert!(std::fs::read_to_string(worker_home.join("fetchira.toml"))
         .unwrap()
         .contains("enc:"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
     fixture.children[0].kill().unwrap();
     fixture.children[0].wait().unwrap();
     let response = client

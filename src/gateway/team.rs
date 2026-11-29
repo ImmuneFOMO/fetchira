@@ -25,8 +25,40 @@ pub struct Member {
     pub pending_until: Option<i64>,
 }
 
+fn effective_entitlement(row: &sqlx::sqlite::SqliteRow) -> (i64, i64, i64, i64, i64) {
+    let trial: bool = row.get("trial");
+    let cap = |value: i64, ceiling: i64| {
+        if ceiling > 0 && (value == 0 || value > ceiling) {
+            ceiling
+        } else {
+            value
+        }
+    };
+    (
+        cap(
+            row.get("rpm"),
+            if trial {
+                10
+            } else if row.get::<String, _>("plan") == "team" {
+                60
+            } else {
+                30
+            },
+        ),
+        cap(row.get("daily_limit"), if trial { 200 } else { 0 }),
+        row.get("monthly_limit"),
+        cap(row.get("concurrency_limit"), if trial { 1 } else { 2 }),
+        if trial { 1 } else { 2 },
+    )
+}
+
 impl Identity {
-    pub async fn set_entitlement(&self, tenant: &str, plan: &str) -> anyhow::Result<()> {
+    pub async fn set_entitlement(
+        &self,
+        tenant: &str,
+        plan: &str,
+        trial: bool,
+    ) -> anyhow::Result<()> {
         ensure!(matches!(plan, "personal" | "team"), "invalid plan");
         let mut tx = self.pool.begin().await?;
         sqlx::query("INSERT OR IGNORE INTO entitlement(tenant) VALUES (?)")
@@ -43,15 +75,85 @@ impl Identity {
             plan == "team" || count <= 1,
             "remove members before downgrading"
         );
-        sqlx::query("UPDATE entitlement SET plan=?,seats=?,rpm=? WHERE tenant=?")
+        sqlx::query("UPDATE entitlement SET plan=?,seats=?,rpm=?,trial=? WHERE tenant=?")
             .bind(plan)
             .bind(if plan == "team" { 5 } else { 1 })
             .bind(if plan == "team" { 60 } else { 30 })
+            .bind(trial)
             .bind(tenant)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+
+    pub(crate) async fn admit_tenant(&self, tenant: &str) -> anyhow::Result<Result<i64, u64>> {
+        self.admit_tenant_at(tenant, Utc::now().timestamp_millis())
+            .await
+    }
+
+    async fn admit_tenant_at(&self, tenant: &str, now: i64) -> anyhow::Result<Result<i64, u64>> {
+        self.admit_bucket_at(tenant, now, false).await
+    }
+
+    pub(crate) async fn admit_settings(&self, tenant: &str) -> anyhow::Result<Result<i64, u64>> {
+        self.admit_bucket_at(tenant, Utc::now().timestamp_millis(), true)
+            .await
+    }
+
+    async fn admit_bucket_at(
+        &self,
+        tenant: &str,
+        now: i64,
+        settings: bool,
+    ) -> anyhow::Result<Result<i64, u64>> {
+        let _guard = self.admissions.lock().await;
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query("SELECT * FROM entitlement WHERE tenant=?")
+            .bind(tenant)
+            .fetch_one(&mut *tx)
+            .await?;
+        let (rpm, daily, _, concurrency, burst) = effective_entitlement(&row);
+        let (rpm, daily, burst) = if settings {
+            (60.0, 0, 10.0)
+        } else {
+            (rpm as f64, daily, burst as f64)
+        };
+        let bucket = if settings {
+            format!("settings/{tenant}")
+        } else {
+            tenant.to_string()
+        };
+        let day = now.div_euclid(86_400_000);
+        let row = sqlx::query("SELECT * FROM tenant_admission WHERE tenant=?")
+            .bind(&bucket)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let (tokens, used) = if let Some(row) = row {
+            let tokens: f64 = row.get("tokens");
+            let elapsed = (now - row.get::<i64, _>("updated")).max(0) as f64;
+            (
+                (tokens + elapsed * rpm / 60_000.0).min(burst),
+                if row.get::<i64, _>("day") == day {
+                    row.get::<i64, _>("used")
+                } else {
+                    0
+                },
+            )
+        } else {
+            (burst, 0)
+        };
+        if daily > 0 && used >= daily {
+            return Ok(Err((((day + 1) * 86_400_000 - now + 999) / 1000) as u64));
+        }
+        if tokens < 1.0 {
+            return Ok(Err(((1.0 - tokens) * 60.0 / rpm).ceil().max(1.0) as u64));
+        }
+        sqlx::query("INSERT INTO tenant_admission(tenant,tokens,updated,day,used) VALUES (?,?,?,?,?) ON CONFLICT(tenant) DO UPDATE SET tokens=excluded.tokens,updated=excluded.updated,day=excluded.day,used=excluded.used")
+            .bind(&bucket).bind(tokens - 1.0).bind(now).bind(day).bind(used + 1)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(Ok(concurrency))
     }
 
     pub async fn member(&self, subject: &str) -> anyhow::Result<Member> {
@@ -225,16 +327,16 @@ impl Identity {
             .bind(member.tenant)
             .fetch_one(&self.pool)
             .await?;
-        let daily: i64 = row.get("daily_limit");
+        let (rpm, daily, monthly, concurrency, _) = effective_entitlement(&row);
         Ok((
-            row.get("rpm"),
+            rpm,
             if daily == 0 || (member.daily_limit > 0 && member.daily_limit < daily) {
                 member.daily_limit
             } else {
                 daily
             },
-            row.get("monthly_limit"),
-            row.get("concurrency_limit"),
+            monthly,
+            concurrency,
         ))
     }
 
@@ -357,6 +459,7 @@ impl Identity {
         }
         tx.commit().await?;
         self.active.cancel(subject);
+        drop(_guard);
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             self.active.wait(subject).await;
             self.revoke_worker(&caller.tenant, subject).await
@@ -550,5 +653,107 @@ impl Drop for SubjectLease {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_revocation_allows_new_generation() {
+        let registry = std::sync::Arc::new(SubjectRegistry::default());
+        let old = CancellationToken::new();
+        let lease = registry.register_at("subject", 1, old.clone()).unwrap();
+        registry.cancel_before("subject", 2);
+        assert!(old.is_cancelled());
+        assert!(lease.removed());
+        assert!(registry
+            .register_at("subject", 1, CancellationToken::new())
+            .is_err());
+        let new = CancellationToken::new();
+        let current = registry.register_at("subject", 2, new.clone()).unwrap();
+        registry.cancel_before("subject", 2);
+        assert!(!new.is_cancelled());
+        assert!(!current.removed());
+    }
+
+    #[tokio::test]
+    async fn tenant_buckets_and_trial_daily_usage_survive_restart() {
+        let path = std::env::temp_dir().join(format!("tenant-admission-{}.db", random()));
+        let public = "https://gateway.example".parse().unwrap();
+        let identity = Identity::open(&path, &public).await.unwrap();
+        let now = 86_400_000;
+        for (plan, interval) in [("personal", 2000), ("team", 1000)] {
+            identity.set_entitlement(plan, plan, false).await.unwrap();
+            assert_eq!(identity.admit_tenant_at(plan, now).await.unwrap(), Ok(2));
+            assert_eq!(identity.admit_tenant_at(plan, now).await.unwrap(), Ok(2));
+            assert_eq!(
+                identity.admit_tenant_at(plan, now).await.unwrap(),
+                Err(interval / 1000)
+            );
+            assert_eq!(
+                identity
+                    .admit_tenant_at(plan, now + interval as i64)
+                    .await
+                    .unwrap(),
+                Ok(2)
+            );
+        }
+        for plan in ["personal", "team"] {
+            let tenant = format!("trial-{plan}");
+            identity.set_entitlement(&tenant, plan, true).await.unwrap();
+            assert_eq!(identity.admit_tenant_at(&tenant, now).await.unwrap(), Ok(1));
+            assert_eq!(
+                identity.admit_tenant_at(&tenant, now).await.unwrap(),
+                Err(6)
+            );
+            assert_eq!(
+                identity.admit_tenant_at(&tenant, now + 5999).await.unwrap(),
+                Err(1)
+            );
+            for call in 1..200 {
+                assert_eq!(
+                    identity
+                        .admit_tenant_at(&tenant, now + call * 6000)
+                        .await
+                        .unwrap(),
+                    Ok(1)
+                );
+            }
+            assert!(identity
+                .admit_tenant_at(&tenant, now + 200 * 6000)
+                .await
+                .unwrap()
+                .is_err());
+            for _ in 0..10 {
+                assert_eq!(
+                    identity.admit_bucket_at(&tenant, now, true).await.unwrap(),
+                    Ok(1)
+                );
+            }
+            assert_eq!(
+                identity.admit_bucket_at(&tenant, now, true).await.unwrap(),
+                Err(1)
+            );
+        }
+        drop(identity);
+        let identity = Identity::open(&path, &public).await.unwrap();
+        assert_eq!(
+            identity
+                .admit_tenant_at("trial-team", now + 200 * 6000)
+                .await
+                .unwrap(),
+            Err(85_200)
+        );
+        assert_eq!(
+            identity
+                .admit_tenant_at("trial-team", now * 2)
+                .await
+                .unwrap(),
+            Ok(1)
+        );
+        drop(identity);
+        std::fs::remove_file(path).unwrap();
     }
 }

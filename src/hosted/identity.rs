@@ -192,7 +192,10 @@ mod tests {
         )));
         st.identity = Some(identity.clone());
         let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
-        identity.set_entitlement("tenant", "team").await.unwrap();
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
         let invitation = identity.invite(&owner, "Member").await.unwrap();
         let response = crate::gateway::routes::<()>(Some(identity.clone()))
             .oneshot(
@@ -354,7 +357,10 @@ mod tests {
         st.identity = Some(identity.clone());
         let (owner_subject, owner) =
             enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
-        identity.set_entitlement("tenant", "team").await.unwrap();
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
         let (subject, session) =
             enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
         identity.approve(&owner, &subject).await.unwrap();

@@ -33,6 +33,7 @@ pub(crate) struct Context {
     pub monthly_limit: i64,
     #[serde(default)]
     pub concurrency_limit: i64,
+    pub tenant_concurrency_limit: i64,
 }
 
 pub(crate) fn valid_tenant(id: &str) -> bool {
@@ -292,6 +293,7 @@ pub(crate) async fn revoke(
         daily_limit: 0,
         monthly_limit: 0,
         concurrency_limit: 0,
+        tenant_concurrency_limit: 2,
     };
     let raw =
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&context)?);
@@ -411,6 +413,7 @@ mod tests {
             daily_limit: 0,
             monthly_limit: 0,
             concurrency_limit: 2,
+            tenant_concurrency_limit: 2,
         }
     }
 

@@ -33,7 +33,7 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
     let headers = req.headers().clone();
     let cancellation = CancellationToken::new();
     let guard = cancellation.clone().drop_guard();
-    let (member, scopes, credential, limits, lease, expires) = if let Some(profile) = resource {
+    let (member, scopes, credential, limits, expires) = if let Some(profile) = resource {
         let key = match oauth::resolve_caller_for_resource(
             st,
             &headers,
@@ -48,9 +48,6 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
         let Ok(member) = identity.grant(&key.id, None, false).await else {
             return StatusCode::UNAUTHORIZED.into_response();
         };
-        let Ok(lease) = identity.admit(&key.id, cancellation.clone()).await else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
         (
             member,
             key.scopes,
@@ -61,7 +58,6 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
                 key.monthly_limit,
                 key.concurrency_limit,
             ],
-            Some(lease),
             key.expires_at
                 .as_deref()
                 .and_then(|expiry| chrono::DateTime::parse_from_rfc3339(expiry).ok())
@@ -79,7 +75,6 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
             String::new(),
             [0, 0, 0, 1],
             None,
-            None,
         )
     };
     if let Some((tenant, tail)) = settings {
@@ -93,6 +88,28 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
             .unwrap_or_default();
         *req.uri_mut() = format!("/{tail}{query}").parse().unwrap();
     }
+    if !proxy::valid_tenant(&member.tenant) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let admission = tokio::time::timeout(Duration::from_secs(1), async {
+        if settings.is_some() {
+            match identity.admit_settings(&member.tenant).await? {
+                Ok(_) => (),
+                Err(retry) => return Ok(Err(retry)),
+            }
+        }
+        if resource.is_some() || settings.is_some_and(|(_, tail)| tail == "settings/key") {
+            identity.admit_tenant(&member.tenant).await
+        } else {
+            Ok(Ok(2))
+        }
+    })
+    .await;
+    let tenant_concurrency_limit = match admission {
+        Ok(Ok(Ok(limit))) => limit,
+        Ok(Ok(Err(retry))) => return rate_limited("Tenant quota exceeded", retry, None),
+        _ => return proxy::unavailable(),
+    };
     let context = Context {
         tenant: member.tenant,
         subject: member.subject,
@@ -106,12 +123,25 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
         daily_limit: limits[1],
         monthly_limit: limits[2],
         concurrency_limit: limits[3],
+        tenant_concurrency_limit,
     };
-    if !proxy::valid_tenant(&context.tenant)
-        || !proxy::allowed(req.method(), req.uri().path(), &context)
-    {
+    if !proxy::allowed(req.method(), req.uri().path(), &context) {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let lease = if resource.is_some() {
+        match tokio::time::timeout(
+            Duration::from_secs(1),
+            identity.admit(&context.credential, cancellation.clone()),
+        )
+        .await
+        {
+            Ok(Ok(lease)) => Some(lease),
+            Ok(Err(_)) => return rate_limited("Member quota exceeded", 60, None),
+            Err(_) => return proxy::unavailable(),
+        }
+    } else {
+        None
+    };
     let watcher = CancellationToken::new();
     let lifetime = watcher.clone();
     let watch_state = st.clone();
@@ -281,6 +311,267 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trial_settings_page_and_script_leave_call_bucket_available() {
+        let public = "https://gateway.example".parse().unwrap();
+        let identity = crate::gateway::identity::Identity::open(Path::new(":memory:"), &public)
+            .await
+            .unwrap();
+        let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        identity
+            .set_entitlement("tenant", "personal", true)
+            .await
+            .unwrap();
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("trial-settings").await,
+        );
+        let root = PathBuf::from(format!("/tmp/fs-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(root.join("tenant")).unwrap();
+        let worker = proxy::Worker {
+            tenant: "tenant".into(),
+            socket: root.join("tenant/worker.sock"),
+            gateway_uid: unsafe { libc::geteuid() },
+        };
+        let mut worker_state = st.clone();
+        worker_state.worker = Some(worker.clone());
+        worker_state.public_url = Some(public);
+        let service = settings::routes()
+            .layer(middleware::from_fn_with_state(
+                worker_state.clone(),
+                authenticate,
+            ))
+            .with_state(worker_state);
+        let shutdown = CancellationToken::new();
+        let server = tokio::spawn(proxy::serve(worker.clone(), service, shutdown.clone()));
+        while !worker.socket.exists() {
+            tokio::task::yield_now().await;
+        }
+        st.identity = Some(identity.clone());
+        st.socket_root = Some(root.clone());
+        for path in ["/t/tenant/settings", "/t/tenant/settings/script.js"] {
+            let response = gateway(
+                &st,
+                Request::builder()
+                    .uri(path)
+                    .header("cookie", format!("__Host-fetchira_session={owner}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert!(!to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .is_empty());
+        }
+        assert_eq!(identity.admit_tenant("tenant").await.unwrap(), Ok(1));
+        let response = gateway(
+            &st,
+            Request::builder()
+                .method("POST")
+                .uri("/t/tenant/settings/key")
+                .header("cookie", format!("__Host-fetchira_session={owner}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        shutdown.cancel();
+        server.await.unwrap().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn removal_wait_does_not_block_other_tenant_admission() {
+        let identity = crate::gateway::identity::Identity::open(
+            Path::new(":memory:"),
+            &"https://gateway.example".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
+        let (subject, _) =
+            enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
+        identity.approve(&owner, &subject).await.unwrap();
+        identity
+            .set_entitlement("other", "personal", false)
+            .await
+            .unwrap();
+        let cancellation = CancellationToken::new();
+        let lease = identity
+            .active
+            .register(&subject, cancellation.clone())
+            .unwrap();
+        let removal = tokio::spawn({
+            let identity = identity.clone();
+            async move { identity.remove_member(&owner, &subject).await }
+        });
+        cancellation.cancelled().await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(200), identity.admit_tenant("other"))
+                .await
+                .unwrap()
+                .unwrap(),
+            Ok(2)
+        );
+        assert!(!removal.is_finished());
+        drop(lease);
+        removal.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn enabling_trial_clamps_existing_member_limits_and_new_keys() {
+        let identity = crate::gateway::identity::Identity::open(
+            Path::new(":memory:"),
+            &"https://gateway.example".parse().unwrap(),
+        )
+        .await
+        .unwrap();
+        let (subject, owner) =
+            enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
+        let (member, _) =
+            enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
+        identity.approve(&owner, &member).await.unwrap();
+        identity
+            .set_member_limit(&owner, &member, 1000)
+            .await
+            .unwrap();
+        assert_eq!(identity.key_limits(&subject).await.unwrap(), (60, 0, 0, 2));
+        identity
+            .set_entitlement("tenant", "team", true)
+            .await
+            .unwrap();
+        assert_eq!(
+            identity.key_limits(&subject).await.unwrap(),
+            (10, 200, 0, 1)
+        );
+        assert_eq!(identity.key_limits(&member).await.unwrap(), (10, 200, 0, 1));
+        assert!(identity
+            .set_member_limit(&owner, &member, 201)
+            .await
+            .is_err());
+        identity
+            .set_member_limit(&owner, &member, 200)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn members_and_keys_share_tenant_admission_before_worker_connect() {
+        let public = "https://gateway.example".parse().unwrap();
+        let db = std::env::temp_dir().join(format!("tenant-quota-{}.db", rand::random::<u64>()));
+        let identity = crate::gateway::identity::Identity::open(&db, &public)
+            .await
+            .unwrap();
+        let (owner_subject, owner) =
+            enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
+        let (member, _) =
+            enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
+        identity.approve(&owner, &member).await.unwrap();
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("tenant-quota").await,
+        );
+        let mut keys = Vec::new();
+        for subject in [owner_subject, member] {
+            let key = auth::generate_key(&subject, [auth::Scope::Mcp]).unwrap();
+            st.store.save_api_key(&key, "quota").await.unwrap();
+            identity
+                .bind_grant(
+                    &key.id,
+                    &subject,
+                    "https://gateway.example/mcp",
+                    &key.scopes,
+                )
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        st.identity = Some(identity.clone());
+        st.public_url = Some(public);
+        st.socket_root = Some(PathBuf::from("/nonexistent"));
+        let request = |index: usize| {
+            Request::builder()
+                .uri("/mcp")
+                .header("authorization", format!("Bearer {}", keys[index].plaintext))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for index in 0..2 {
+            assert_eq!(
+                gateway(&st, request(index)).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let response = gateway(&st, request(0)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "1");
+        identity
+            .set_entitlement("tenant", "team", true)
+            .await
+            .unwrap();
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tenant_admission SET tokens=1,updated=?,used=0")
+            .bind(Utc::now().timestamp_millis())
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway(&st, request(0)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let response = gateway(&st, request(1)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "6");
+        sqlx::query("UPDATE tenant_admission SET tokens=1,used=200")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let response = gateway(&st, request(1)).await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            response.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse::<u64>()
+                .unwrap()
+                > 0
+        );
+        assert_eq!(
+            to_bytes(response.into_body(), 1024).await.unwrap(),
+            "Tenant quota exceeded"
+        );
+        sqlx::query("UPDATE tenant_admission SET tokens=1,used=0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut blocked = pool.begin().await.unwrap();
+        sqlx::query("UPDATE entitlement SET rpm=rpm")
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), gateway(&st, request(0)))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        blocked.rollback().await.unwrap();
+        pool.close().await;
+        std::fs::remove_file(db).unwrap();
+    }
+
+    #[tokio::test]
     async fn export_requires_fresh_matching_owner() {
         let public = "https://gateway.example".parse().unwrap();
         let db = PathBuf::from(format!("/tmp/export-identity-{}.db", rand::random::<u64>()));
@@ -289,7 +580,10 @@ mod tests {
             .unwrap();
         let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
         let (_, other) = enroll(&identity, &identity.mint_voucher("other").await.unwrap()).await;
-        identity.set_entitlement("tenant", "team").await.unwrap();
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
         let (subject, member) =
             enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
         identity.approve(&owner, &subject).await.unwrap();
@@ -364,7 +658,10 @@ mod tests {
             .await
             .unwrap();
         let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
-        identity.set_entitlement("tenant", "team").await.unwrap();
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
         let (subject, member_session) =
             enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
         identity.approve(&owner, &subject).await.unwrap();
@@ -478,6 +775,79 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
     #[tokio::test]
+    async fn worker_members_and_keys_share_two_slots() {
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("worker-slots").await,
+        );
+        st.worker = Some(proxy::Worker {
+            tenant: "tenant".into(),
+            socket: PathBuf::from("/unused"),
+            gateway_uid: 0,
+        });
+        let app = AxumRouter::new()
+            .route(
+                "/mcp",
+                get(|| async { "done" }).post(std::future::pending::<StatusCode>),
+            )
+            .layer(middleware::from_fn_with_state(st.clone(), authenticate))
+            .with_state(st.clone());
+        let request = |index: usize| {
+            let context = Context {
+                tenant: "tenant".into(),
+                subject: format!("member-{index}"),
+                role: "member".into(),
+                scopes: vec!["mcp".into()],
+                generation: 0,
+                request_id: format!("{index:032x}"),
+                expires: Utc::now().timestamp() + 60,
+                credential: format!("key-{index}"),
+                rpm: 0,
+                daily_limit: 0,
+                monthly_limit: 0,
+                concurrency_limit: 2,
+                tenant_concurrency_limit: 2,
+            };
+            use base64::Engine;
+            Request::builder()
+                .uri("/mcp")
+                .header(
+                    proxy::HEADER,
+                    base64::engine::general_purpose::URL_SAFE_NO_PAD
+                        .encode(serde_json::to_vec(&context).unwrap()),
+                )
+                .body(Body::empty())
+                .unwrap()
+        };
+        let mut first_req = request(0);
+        *first_req.method_mut() = http::Method::POST;
+        let mut second_req = request(1);
+        *second_req.method_mut() = http::Method::POST;
+        let first = tokio::spawn(app.clone().oneshot(first_req));
+        let second = tokio::spawn(app.clone().oneshot(second_req));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while st.tenant_active.load(std::sync::atomic::Ordering::Acquire) != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let rejected = app.clone().oneshot(request(2)).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rejected.headers()["retry-after"], "1");
+        first.abort();
+        let _ = first.await;
+        let admitted = app.oneshot(request(2)).await.unwrap();
+        assert_eq!(admitted.status(), StatusCode::OK);
+        assert_eq!(to_bytes(admitted.into_body(), 1024).await.unwrap(), "done");
+        second.abort();
+        let _ = second.await;
+        assert_eq!(
+            st.tenant_active.load(std::sync::atomic::Ordering::Acquire),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn worker_settings_stop_at_context_expiry() {
         let mut st = crate::hosted::tests::test_state(
             crate::hosted::tests::fresh_store("settings_expiry").await,
@@ -510,6 +880,7 @@ mod tests {
             daily_limit: 0,
             monthly_limit: 0,
             concurrency_limit: 1,
+            tenant_concurrency_limit: 2,
         };
         use base64::Engine;
         let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -599,6 +970,11 @@ mod tests {
         detached_worker_research("expiry").await;
     }
 
+    #[tokio::test]
+    async fn detached_trial_research_holds_slot_until_completion() {
+        detached_worker_research("finish").await;
+    }
+
     async fn detached_worker_research(mode: &str) {
         let public = "https://gateway.example".parse().unwrap();
         let db = PathBuf::from(format!("/tmp/fi-{}", rand::random::<u64>()));
@@ -606,7 +982,10 @@ mod tests {
             .await
             .unwrap();
         let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
-        identity.set_entitlement("tenant", "team").await.unwrap();
+        identity
+            .set_entitlement("tenant", "team", false)
+            .await
+            .unwrap();
         let (subject, _) =
             enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
         identity.approve(&owner, &subject).await.unwrap();
@@ -631,17 +1010,25 @@ mod tests {
             crate::hosted::tests::fresh_store("worker_research").await,
         );
         st.worker = Some(worker.clone());
+        let finish = Arc::new(tokio::sync::Notify::new());
+        let work_finish = finish.clone();
         let app = AxumRouter::new()
             .route(
                 "/mcp",
-                axum::routing::post(|req: Request<Body>| async move {
-                    let context = req.extensions().get::<research::Context>().unwrap().clone();
-                    axum::Json(
-                        context
-                            .start(crate::mcp::Profile::Full, "exa", std::future::pending())
-                            .await
-                            .unwrap(),
-                    )
+                axum::routing::post(move |req: Request<Body>| {
+                    let finish = work_finish.clone();
+                    async move {
+                        let context = req.extensions().get::<research::Context>().unwrap().clone();
+                        axum::Json(
+                            context
+                                .start(crate::mcp::Profile::Full, "exa", async move {
+                                    finish.notified().await;
+                                    Ok(rmcp::model::CallToolResult::success(vec![]))
+                                })
+                                .await
+                                .unwrap(),
+                        )
+                    }
                 }),
             )
             .layer(middleware::from_fn_with_state(st.clone(), authenticate))
@@ -664,6 +1051,7 @@ mod tests {
             daily_limit: 0,
             monthly_limit: 0,
             concurrency_limit: 2,
+            tenant_concurrency_limit: 1,
         };
         let token = CancellationToken::new();
         let lease = identity.admit("key", token.clone()).await.unwrap();
@@ -699,6 +1087,56 @@ mod tests {
         );
         assert!(identity.active.is_empty());
         assert!(!st.subjects.is_empty());
+        let mut other = context.clone();
+        other.subject = "other-member".into();
+        other.credential = "other-key".into();
+        other.request_id = "b".repeat(32);
+        let response = proxy::send(
+            &root,
+            Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .body(Body::empty())
+                .unwrap(),
+            &other,
+            CancellationToken::new(),
+            None,
+            CancellationToken::new(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()["retry-after"], "1");
+        if mode == "finish" {
+            finish.notify_one();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while st.tenant_active.load(std::sync::atomic::Ordering::Acquire) != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            let response = proxy::send(
+                &root,
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .body(Body::empty())
+                    .unwrap(),
+                &other,
+                CancellationToken::new(),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let _ = to_bytes(response.into_body(), 65536).await.unwrap();
+            st.updates.token().await.cancel();
+            shutdown.cancel();
+            server.await.unwrap().unwrap();
+            std::fs::remove_file(db).unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            return;
+        }
         if mode == "expiry" {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -720,7 +1158,9 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(st.subjects.is_empty());
+            tokio::time::timeout(Duration::from_secs(2), st.subjects.wait(&subject))
+                .await
+                .unwrap();
             shutdown.cancel();
             server.await.unwrap().unwrap();
             drop(identity);

@@ -271,7 +271,7 @@ async fn worker_fixture() {
                 base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
                     "tenant":"privacy", "subject":"owner", "role":"owner", "scopes":["mcp"], "generation":0,
                     "request_id":format!("{:032x}", rand::random::<u128>()), "expires":chrono::Utc::now().timestamp()+60,
-                    "credential":key.id,
+                    "credential":key.id, "tenant_concurrency_limit":2,
                 })).unwrap())
             })
             .header("accept", "application/json, text/event-stream")
