@@ -29,10 +29,11 @@ possession of an offline factor and opens a five-minute recovery session for
 registering a replacement passkey. There is no support reset if all factors are
 lost.
 
-Passkey sessions last one hour, use a `__Host-` Secure/HttpOnly/SameSite=Lax
-cookie and are required for the gateway OAuth consent flow. Passwords and local
-admin cookies cannot authenticate that flow in gateway mode. Browser mutations
-require a browser-bound CSRF token and the exact configured Origin. Identity
+Passkey sessions last one hour and use a `__Host-`
+Secure/HttpOnly/SameSite=Lax cookie. Gateway OAuth consent requires a passkey
+session, except for explicitly provisioned synthetic reviewer members, who may
+use password sessions. Local admin cookies cannot authenticate it in gateway mode.
+Browser mutations require a browser-bound CSRF token and the exact configured Origin. Identity
 pages contain no analytics and use no-store, no-referrer and a restrictive CSP.
 
 `Identity::set_entitlement(tenant_id, plan)` is an administrative API for the
@@ -150,3 +151,38 @@ or chmods a path, and no socket directory is mounted. The runtime explicitly
 maps the gateway's host UID to worker-namespace UID 60000 and sets
 `FETCHIRA_GATEWAY_UID=60000`; unmapped host users remain 65534. See
 [node runtime](node-runtime.md) for provisioning and firewall prerequisites.
+
+## Directory reviewer
+
+Use a dedicated synthetic tenant only. Claim it as the operator with a passkey,
+configure capped authorized providers and sample data through its settings, and
+assign the team entitlement with an available member seat. Customer tenants must
+never enable this exception.
+
+On the gateway host, run `fetchira reviewer create /path/to/identity.db TENANT`.
+This flags the claimed tenant and creates one member account. The account ID and
+generated password print once; only an Argon2id hash is stored. Supply them through
+the directory submission form. Reviewers sign in at `/identity/login` using the
+reviewer password field, then approve OAuth for `/mcp` or either directory profile.
+Their password session cannot enroll factors, create or revoke keys, open tenant
+settings, export credentials or perform owner actions.
+
+After review, run `fetchira reviewer rotate /path/to/identity.db TENANT` to print a
+new password, or `fetchira reviewer disable /path/to/identity.db TENANT` to remove
+password access and the tenant flag. Creation requires no other members, pending
+acceptances or invitations. Flagged tenants reject invitations, acceptance and
+approval until disabled. Both invalidate existing sessions, OAuth grants, refresh
+tokens
+and keys through the identity revocation records. These commands open the local
+identity database directly; HTTP and node control APIs cannot enable the flag.
+
+The account page provides “Remove other passkeys and sign out other sessions”
+after fresh passkey verification. It also invalidates saved recovery codes,
+OAuth grants and API keys, and cancels existing work. Enrollment through recovery
+signs out all existing sessions and revokes the same client access. Reconnect
+clients afterwards. Recovery-enrolled passkeys and passkeys added using them
+must wait seven days before removing other factors or regenerating recovery
+codes. Existing passkeys can remove them immediately. The identity page shows
+the date of recovery enrollment during this window. During export-only
+access, verify a passkey and open `/identity/export`; its download form uses the
+identity CSRF token bound to the current session without requiring a worker settings session.

@@ -123,7 +123,7 @@ impl Identity {
             "use a display label, not an email"
         );
         let hash = random();
-        let inserted = sqlx::query("INSERT INTO invitation(hash,tenant,label,expires) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM entitlement WHERE tenant=? AND plan='team') AND (SELECT COUNT(*) FROM invitation WHERE tenant=? AND expires>unixepoch())<100")
+        let inserted = sqlx::query("INSERT INTO invitation(hash,tenant,label,expires) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM entitlement WHERE tenant=? AND plan='team' AND NOT EXISTS(SELECT 1 FROM reviewer_tenant WHERE tenant=entitlement.tenant)) AND (SELECT COUNT(*) FROM invitation WHERE tenant=? AND expires>unixepoch())<100")
             .bind(auth::hash_key(&hash)).bind(&caller.tenant).bind(label).bind(Utc::now().timestamp()+86400).bind(&caller.tenant).bind(&caller.tenant).execute(&self.pool).await?;
         ensure!(
             inserted.rows_affected() == 1,
@@ -154,7 +154,7 @@ impl Identity {
         subject: &str,
     ) -> anyhow::Result<()> {
         let row = sqlx::query(
-            "DELETE FROM invitation WHERE hash=? AND expires>? RETURNING tenant,label,expires",
+            "DELETE FROM invitation WHERE hash=? AND expires>? AND NOT EXISTS(SELECT 1 FROM reviewer_tenant WHERE tenant=invitation.tenant) RETURNING tenant,label,expires",
         )
         .bind(hash)
         .bind(Utc::now().timestamp())
@@ -189,7 +189,7 @@ impl Identity {
     pub async fn approve(&self, token: &str, subject: &str) -> anyhow::Result<()> {
         let caller = self.owner(token, false).await?;
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query("UPDATE subject SET pending_until=NULL WHERE id=? AND tenant=? AND removed=0 AND pending_until>unixepoch() AND EXISTS(SELECT 1 FROM entitlement e WHERE e.tenant=subject.tenant AND e.plan='team' AND e.seats>(SELECT COUNT(*) FROM subject s WHERE s.tenant=e.tenant AND s.removed=0 AND s.pending_until IS NULL))")
+        let changed = sqlx::query("UPDATE subject SET pending_until=NULL WHERE id=? AND tenant=? AND removed=0 AND pending_until>unixepoch() AND EXISTS(SELECT 1 FROM entitlement e WHERE e.tenant=subject.tenant AND e.plan='team' AND NOT EXISTS(SELECT 1 FROM reviewer_tenant WHERE tenant=e.tenant) AND e.seats>(SELECT COUNT(*) FROM subject s WHERE s.tenant=e.tenant AND s.removed=0 AND s.pending_until IS NULL))")
             .bind(subject).bind(caller.tenant).execute(&mut *tx).await?;
         ensure!(
             changed.rows_affected() == 1,
@@ -260,6 +260,18 @@ impl Identity {
         resource: &str,
         scopes: &[String],
     ) -> anyhow::Result<()> {
+        self.bind_session_grant(id, subject, resource, scopes, None)
+            .await
+    }
+
+    pub(crate) async fn bind_session_grant(
+        &self,
+        id: &str,
+        subject: &str,
+        resource: &str,
+        scopes: &[String],
+        session: Option<&str>,
+    ) -> anyhow::Result<()> {
         let _guard = self.admissions.lock().await;
         let member = self.member(subject).await?;
         ensure!(
@@ -269,16 +281,21 @@ impl Identity {
                     || (member.role == "owner" && scope == "accounts:manage")),
             "scope forbidden"
         );
-        sqlx::query(
-            "INSERT INTO identity_grant(id,subject,tenant,resource,generation) VALUES (?,?,?,?,?)",
+        let session = session.map(auth::hash_key);
+        let inserted = sqlx::query(
+            "INSERT INTO identity_grant(id,subject,tenant,resource,generation) SELECT ?,?,?,?,? WHERE ? IS NULL OR EXISTS(SELECT 1 FROM session WHERE hash=? AND subject=? AND expires>unixepoch() AND kind IN ('passkey','password'))",
         )
         .bind(id)
         .bind(subject)
         .bind(member.tenant)
         .bind(resource)
         .bind(member.generation)
+        .bind(&session)
+        .bind(&session)
+        .bind(subject)
         .execute(&self.pool)
         .await?;
+        ensure!(inserted.rows_affected() == 1, "session revoked");
         Ok(())
     }
 

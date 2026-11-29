@@ -5,6 +5,8 @@
 <p>Keep your account ID and a second passkey or recovery codes offline. Lost factors cannot be reset by support.</p>
 <label>Account ID <input id="subject" autocomplete="username"></label>
 <button id="login">Verify passkey</button>
+<label>Reviewer password <input id="password" type="password" autocomplete="current-password"></label>
+<button id="password-login">Sign in as reviewer</button>
 <button id="register">Register passkey</button>
 <a href="/identity/export">Export suspended account after verifying passkey</a>
 <button id="logout">Sign out</button>
@@ -61,6 +63,14 @@ for (const action of ['invite','invitations','revoke','remove','approve','reject
 });
 document.getElementById('members').onclick = run(async () => { const response = await fetch('/identity/members'); status.textContent = JSON.stringify(await response.json(),null,2); });
 document.getElementById('accept').onclick = run(async () => { await post('team/action',{action:'accept',value:voucher}); status.textContent = 'Awaiting owner approval.'; });
+document.getElementById('password-login').onclick = run(async () => {
+  const password = document.getElementById('password');
+  const result = await post('login/password', {subject:subject.value, password:password.value});
+  password.value = '';
+  status.textContent = 'Signed in: ' + result.subject;
+  const next = new URLSearchParams(location.search).get('next');
+  if (next && next.startsWith('/oauth/authorize?')) location.assign(next);
+});
 document.getElementById('login').onclick = run(() => ceremony(false));
 document.getElementById('register').onclick = run(() => ceremony(true));
 document.getElementById('logout').onclick = run(async () => { await post('logout', {}); status.textContent = 'Signed out.'; });

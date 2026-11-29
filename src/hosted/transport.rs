@@ -172,6 +172,7 @@ pub(super) fn public(path: &str) -> bool {
                 | "/identity/team/action"
                 | "/identity/register/start"
                 | "/identity/register/finish"
+                | "/identity/login/password"
                 | "/identity/login/start"
                 | "/identity/login/finish"
                 | "/identity/recovery/codes"

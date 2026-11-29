@@ -1827,6 +1827,8 @@ async fn gateway_authorization_requires_passkey_session() {
     assert!(html.contains("Approve"));
     let ticket = hidden(&html, "ticket");
     let csrf = hidden(&html, "csrf");
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<20) INSERT INTO oauth_grant SELECT 'stale-'||i,'gateway-client',?,'https://gateway.example/mcp','mcp',unixepoch(),unixepoch()+3600 FROM n").bind(&subject).execute(st.store.pool()).await.unwrap();
+    sqlx::query("INSERT INTO api_key(id,name,secret_hash,scopes,created_at) SELECT id,id,id,'mcp',datetime('now') FROM oauth_grant WHERE id LIKE 'stale-%'").execute(st.store.pool()).await.unwrap();
     let mut code = String::new();
     for (origin, action, expected) in [
         ("https://wrong.example", "approve", StatusCode::FORBIDDEN),
@@ -1866,6 +1868,10 @@ async fn gateway_authorization_requires_passkey_session() {
                 .into_owned();
         }
     }
+    sqlx::query("DELETE FROM oauth_grant WHERE id LIKE 'stale-%'")
+        .execute(st.store.pool())
+        .await
+        .unwrap();
     let bound: String = sqlx::query_scalar("SELECT subject FROM oauth_grant")
         .fetch_one(st.store.pool())
         .await
@@ -2135,4 +2141,312 @@ async fn gateway_authorization_requires_passkey_session() {
         format!("__Host-fetchira_session={token}").parse().unwrap(),
     );
     assert!(browser_session(&st, &headers).await.is_none());
+}
+
+#[tokio::test]
+async fn reviewer_password_consent_and_revocation_cover_all_resources() {
+    use tower::ServiceExt;
+    use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
+    let server = Server::new(true).await;
+    let mut st = server.state.clone();
+    let public: reqwest::Url = "https://gateway.example".parse().unwrap();
+    let path = server.home.join("identity.db");
+    let identity = crate::gateway::identity::Identity::open(&path, &public)
+        .await
+        .unwrap();
+    let link = identity.mint_voucher("synthetic").await.unwrap();
+    let voucher = link.split_once('#').unwrap().1;
+    let (id, options) = identity
+        .register_start("browser", Some(voucher), None)
+        .await
+        .unwrap();
+    let credential = SoftPasskey::new(true)
+        .do_registration(public.clone(), options)
+        .unwrap();
+    identity
+        .register_finish("browser", &id, Some(voucher), &credential)
+        .await
+        .unwrap();
+    identity.set_entitlement("synthetic", "team").await.unwrap();
+    crate::gateway::reviewer::command(vec![
+        "create".into(),
+        path.display().to_string(),
+        "synthetic".into(),
+    ])
+    .await
+    .unwrap();
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path))
+        .await
+        .unwrap();
+    let subject: String = sqlx::query_scalar("SELECT subject FROM reviewer_password")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE reviewer_password SET hash=?")
+        .bind(auth::hash_password(PASSWORD).unwrap())
+        .execute(&pool)
+        .await
+        .unwrap();
+    st.identity = Some(identity.clone());
+    st.oauth = Some(Arc::new(OAuthState::new(
+        public.origin().ascii_serialization(),
+    )));
+    st.public_url = Some(public);
+    st.socket_root = Some(server.home.join("sockets"));
+    let client = Client {
+        client_id: "reviewer-client".into(),
+        client_name: "Reviewer".into(),
+        redirect_uris: vec![CALLBACK.into()],
+        token_endpoint_auth_method: None,
+        grant_types: None,
+        response_types: None,
+    };
+    sqlx::query("INSERT INTO oauth_client(id,metadata,created_at,last_used_at) VALUES (?,?,?,?)")
+        .bind(&client.client_id)
+        .bind(serde_json::to_string(&client).unwrap())
+        .bind(Utc::now().timestamp())
+        .bind(Utc::now().timestamp())
+        .execute(st.store.pool())
+        .await
+        .unwrap();
+    let app = routes(true)
+        .merge(crate::gateway::routes(Some(identity.clone())))
+        .merge(super::super::transport::identity_routes(true))
+        .layer(axum::middleware::from_fn_with_state(
+            st.clone(),
+            super::super::authenticate_inner,
+        ))
+        .with_state(st.clone());
+    let csrf = random();
+    let login = serde_json::json!({"subject":subject,"password":PASSWORD}).to_string();
+    for origin in ["https://wrong.example", "https://gateway.example"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/identity/login/password")
+                    .header("origin", origin)
+                    .header("cookie", format!("__Host-fetchira_csrf={csrf}"))
+                    .header("x-csrf-token", &csrf)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(login.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            if origin == "https://gateway.example" {
+                StatusCode::OK
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+    }
+    let token = identity
+        .password_sign_in(&subject, PASSWORD.into())
+        .await
+        .unwrap();
+    let session = format!("__Host-fetchira_session={token}");
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "cookie",
+        format!("{session}; __Host-fetchira_csrf={csrf}")
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("origin", "https://gateway.example".parse().unwrap());
+    headers.insert("x-csrf-token", csrf.parse().unwrap());
+    assert_eq!(
+        super::super::identity::revoke(&st, &headers, "missing")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(super::super::transport::public("/identity/login/password"));
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/identity/keys")
+                .header("origin", "https://gateway.example")
+                .header("cookie", headers["cookie"].clone())
+                .header("x-csrf-token", headers["x-csrf-token"].clone())
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(r#"{"id":"key","name":"Reviewer"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for path in [
+        "/t/synthetic/settings",
+        "/t/synthetic/settings/key",
+        "/t/other/settings",
+    ] {
+        let response = super::super::transport::gateway(
+            &st,
+            Request::builder()
+                .uri(path)
+                .header("cookie", &session)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+    let mut issued = Vec::new();
+    for path in ["/mcp", "/mcp/directory/anthropic", "/mcp/directory/openai"] {
+        let resource = format!("https://gateway.example{path}");
+        let query = encoded(&[
+            ("client_id", &client.client_id),
+            ("redirect_uri", CALLBACK),
+            ("response_type", "code"),
+            ("code_challenge", &auth::hash_key(VERIFIER)),
+            ("code_challenge_method", "S256"),
+            ("scope", "mcp"),
+            ("resource", &resource),
+        ]);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/oauth/authorize?{query}"))
+                    .header("cookie", &session)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let browser = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let html = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/oauth/authorize")
+                    .header("origin", "https://gateway.example")
+                    .header("cookie", format!("{browser}; {session}"))
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(encoded(&[
+                        ("ticket", &hidden(&html, "ticket")),
+                        ("csrf", &hidden(&html, "csrf")),
+                        ("action", "approve"),
+                    ])))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let code = reqwest::Url::parse(response.headers()["location"].to_str().unwrap())
+            .unwrap()
+            .query_pairs()
+            .find(|(key, _)| key == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/oauth/token")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(axum::body::Body::from(encoded(&[
+                        ("grant_type", "authorization_code"),
+                        ("client_id", &client.client_id),
+                        ("code", &code),
+                        ("code_verifier", VERIFIER),
+                        ("redirect_uri", CALLBACK),
+                        ("resource", &resource),
+                    ])))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let tokens: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), 65536)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", tokens["access_token"].as_str().unwrap())
+                .parse()
+                .unwrap(),
+        );
+        assert!(
+            resolve_caller_for_resource(&st, &headers, auth::Scope::Mcp, path)
+                .await
+                .is_ok()
+        );
+        assert!(
+            resolve_caller_for_resource(&st, &headers, auth::Scope::AccountsManage, path)
+                .await
+                .is_err()
+        );
+        issued.push((
+            path,
+            resource,
+            headers,
+            tokens["refresh_token"].as_str().unwrap().to_string(),
+        ));
+    }
+    for action in ["rotate", "disable"] {
+        crate::gateway::reviewer::command(vec![
+            action.into(),
+            path.display().to_string(),
+            "synthetic".into(),
+        ])
+        .await
+        .unwrap();
+        assert!(identity.subject(&token).await.unwrap().is_none());
+        for (path, resource, headers, refresh) in &issued {
+            assert!(
+                resolve_caller_for_resource(&st, headers, auth::Scope::Mcp, path)
+                    .await
+                    .is_err()
+            );
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/oauth/token")
+                        .header("content-type", "application/x-www-form-urlencoded")
+                        .body(axum::body::Body::from(encoded(&[
+                            ("grant_type", "refresh_token"),
+                            ("client_id", &client.client_id),
+                            ("refresh_token", refresh),
+                            ("resource", resource),
+                        ])))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+    pool.close().await;
 }

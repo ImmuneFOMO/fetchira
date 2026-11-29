@@ -1,5 +1,6 @@
 pub mod identity;
 pub(crate) mod proxy;
+pub mod reviewer;
 pub(crate) mod team;
 
 use std::sync::Arc;
@@ -52,6 +53,7 @@ pub(crate) fn routes<S: Clone + Send + Sync + 'static>(
         .route("/identity/register/start", post(register_start))
         .route("/identity/register/finish", post(register_finish))
         .route("/identity/login/start", post(login_start))
+        .route("/identity/login/password", post(password_login))
         .route("/identity/login/finish", post(login_finish))
         .route("/identity/recovery/codes", post(recovery_codes))
         .route("/identity/recovery/use", post(recover))
@@ -464,4 +466,20 @@ pub(crate) fn mutation(identity: &Identity, headers: &HeaderMap) -> bool {
                     .and_then(|v| v.to_str().ok())
                     .is_some_and(|value| crate::auth::constant_time_eq(value, &csrf))
         })
+}
+
+#[derive(Deserialize)]
+struct PasswordInput {
+    subject: String,
+    password: String,
+}
+
+async fn password_login(
+    State(st): State<Arc<Identity>>,
+    Json(input): Json<PasswordInput>,
+) -> Response {
+    match st.password_sign_in(&input.subject, input.password).await {
+        Ok(token) => signed_in(Ok((input.subject, token)), 3600),
+        Err(response) => *response,
+    }
 }

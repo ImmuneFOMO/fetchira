@@ -14,6 +14,12 @@ async fn caller(
             && (!mutation || crate::gateway::mutation(identity, headers)),
         "invalid request"
     );
+    if mutation {
+        let valid = identity
+            .passkey_session(&crate::gateway::session(headers).unwrap_or_default())
+            .await?;
+        anyhow::ensure!(valid, "passkey required");
+    }
     identity
         .subject(&crate::gateway::session(headers).unwrap_or_default())
         .await?
@@ -100,7 +106,13 @@ pub(super) async fn create(
         st.identity
             .as_ref()
             .unwrap()
-            .bind_grant(&key.id, &subject, &resource, &key.scopes)
+            .bind_session_grant(
+                &key.id,
+                &subject,
+                &resource,
+                &key.scopes,
+                crate::gateway::session(headers).as_deref(),
+            )
             .await?;
         st.store
             .save_api_key_with_limits(

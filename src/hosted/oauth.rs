@@ -995,8 +995,17 @@ async fn consent_inner(
         return Ok(redirect(&req, oauth, "error", "access_denied"));
     }
     let (_, subject) = current.ok_or_else(|| error(StatusCode::FORBIDDEN, "invalid_request"))?;
-    let grants: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM oauth_grant g JOIN api_key k ON k.id=g.id WHERE g.subject=? AND g.expires_at>unixepoch() AND k.revoked=0")
-        .bind(&subject).fetch_one(&mut *tx).await.map_err(internal)?;
+    let ids: Vec<String> = sqlx::query_scalar("SELECT g.id FROM oauth_grant g JOIN api_key k ON k.id=g.id WHERE g.subject=? AND g.expires_at>unixepoch() AND k.revoked=0")
+        .bind(&subject).fetch_all(&mut *tx).await.map_err(internal)?;
+    let mut grants = ids.len();
+    // Grants revoked through the gateway identity stay in this store until they expire.
+    if let Some(identity) = &st.identity {
+        for id in &ids {
+            if identity.grant(id, None, false).await.is_err() {
+                grants -= 1;
+            }
+        }
+    }
     if grants >= 20 {
         return Err(Box::new(error(
             StatusCode::TOO_MANY_REQUESTS,
@@ -1008,7 +1017,7 @@ async fn consent_inner(
     let scope = req.scope.as_deref().unwrap_or_default();
     if let Some(identity) = &st.identity {
         identity
-            .bind_grant(
+            .bind_session_grant(
                 &id,
                 &subject,
                 &oauth
@@ -1018,6 +1027,7 @@ async fn consent_inner(
                     .split_whitespace()
                     .map(str::to_string)
                     .collect::<Vec<_>>(),
+                crate::gateway::session(headers).as_deref(),
             )
             .await
             .map_err(|_| error(StatusCode::FORBIDDEN, "access_denied"))?;

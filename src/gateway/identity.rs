@@ -23,6 +23,8 @@ pub struct Identity {
     webauthn: Webauthn,
     pub(crate) pool: SqlitePool,
     pending: Mutex<Challenges>,
+    pub(super) password_login: crate::hosted::PasswordLogin,
+    pub(super) dummy_password: String,
     pub(super) admissions: Mutex<()>,
     pub(crate) active: Arc<super::team::SubjectRegistry>,
     pub(crate) socket_root: std::sync::RwLock<Option<std::path::PathBuf>>,
@@ -113,11 +115,16 @@ impl Identity {
                 .execute(&pool)
                 .await?;
         }
+        super::reviewer::schema(&pool).await?;
+        let dummy_password =
+            tokio::task::spawn_blocking(|| auth::hash_password(&random())).await??;
         Ok(Arc::new(Self {
             origin,
             webauthn,
             pool,
             pending: Default::default(),
+            password_login: Default::default(),
+            dummy_password,
             admissions: Default::default(),
             active: Default::default(),
             socket_root: Default::default(),
@@ -481,7 +488,7 @@ impl Identity {
 
     pub async fn subject(&self, token: &str) -> anyhow::Result<Option<String>> {
         Ok(sqlx::query_scalar(
-            "SELECT subject FROM session WHERE hash=? AND expires>? AND kind='passkey' AND subject IN (SELECT id FROM subject WHERE removed=0 AND pending_until IS NULL)",
+            "SELECT subject FROM session WHERE hash=? AND expires>? AND (kind='passkey' OR (kind='password' AND subject IN (SELECT p.subject FROM reviewer_password p JOIN subject s ON s.id=p.subject JOIN reviewer_tenant t ON t.tenant=s.tenant WHERE p.hash IS NOT NULL AND s.role='member'))) AND subject IN (SELECT id FROM subject WHERE removed=0 AND pending_until IS NULL)",
         )
         .bind(auth::hash_key(token))
         .bind(Utc::now().timestamp())

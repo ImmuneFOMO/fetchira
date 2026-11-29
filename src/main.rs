@@ -134,6 +134,9 @@ async fn run() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("node-unlock") {
         return fetchira::node::unlock::command(std::env::args().skip(2).collect()).await;
     }
+    if std::env::args().nth(1).as_deref() == Some("reviewer") {
+        return fetchira::gateway::reviewer::command(std::env::args().skip(2).collect()).await;
+    }
     let home = cli::home();
     std::fs::create_dir_all(&home).ok();
     // Only the home .env: agents start fetchira inside projects whose .env is not ours.

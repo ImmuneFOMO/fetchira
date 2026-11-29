@@ -61,7 +61,7 @@ struct HostedState {
     db_path: String,
 }
 
-struct PasswordLogin {
+pub(crate) struct PasswordLogin {
     permits: Arc<tokio::sync::Semaphore>,
     failures: tokio::sync::Mutex<u32>,
 }
@@ -76,7 +76,16 @@ impl Default for PasswordLogin {
 }
 
 impl PasswordLogin {
-    async fn verify(&self, password: String, hash: String) -> Result<bool, Box<Response>> {
+    #[cfg(test)]
+    pub(crate) async fn failure_count(&self) -> u32 {
+        *self.failures.lock().await
+    }
+
+    pub(crate) async fn verify(
+        &self,
+        password: String,
+        hash: String,
+    ) -> Result<bool, Box<Response>> {
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
             let mut response = (
                 StatusCode::TOO_MANY_REQUESTS,
