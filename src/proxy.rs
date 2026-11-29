@@ -13,6 +13,7 @@ pub async fn resolve_pool(pool: &ProxyPool, client: &reqwest::Client) -> Result<
     let Some(url) = &pool.webshare_url else {
         return Ok(Vec::new());
     };
+    crate::outbound::validate_target(url)?;
     let body = client
         .get(url)
         .send()
@@ -83,7 +84,13 @@ pub fn validate(proxy: &str) -> Result<()> {
 /// One reqwest client per account: proxy is a client-level setting. Userinfo in the
 /// URL is split out into explicit basic auth, since proxies are HTTP-CONNECT (`http://`).
 pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client> {
-    let mut b = reqwest::Client::builder().timeout(Duration::from_secs(60));
+    if crate::config::hosted_worker() {
+        if let Some(proxy) = proxy {
+            crate::outbound::validate_proxy(proxy)?;
+        }
+    }
+    let mut b =
+        crate::outbound::secure(reqwest::Client::builder()).timeout(Duration::from_secs(60));
     if let Some(p) = proxy {
         let (url, auth) = split_auth(p);
         let mut px = reqwest::Proxy::all(&url)?;

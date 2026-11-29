@@ -1,0 +1,30 @@
+add table inet fetchira_tenants
+delete table inet fetchira_tenants
+ table inet fetchira_tenants {
+    comment "@POLICY@"
+    set bridges { type ifname; elements = { @BRIDGES@ }; }
+    set deny4 { type ipv4_addr; flags interval; auto-merge; elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 168.63.129.16, 192.0.0.0/24, 192.0.2.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3 }; }
+    set tenant_connections { type ipv4_addr; flags dynamic; }
+    set control4 { type ipv4_addr; }
+    chain input {
+        type filter hook input priority -10; policy accept;
+        iifname @bridges drop
+    }
+    chain forward {
+        type filter hook forward priority -10; policy accept;
+        iifname @bridges oifname @bridges drop
+        iifname @bridges meta nfproto ipv6 drop
+        oifname @bridges meta nfproto ipv6 drop
+        iifname @bridges ip daddr @deny4 drop
+        iifname @bridges ip daddr @control4 drop
+        iifname @bridges fib daddr type local drop
+        iifname @bridges ct state new meter tenant_flows { ip saddr timeout 120s limit rate over 20/second burst 40 packets } drop
+        iifname @bridges ct state new add @tenant_connections { ip saddr ct count over 256 } drop
+        iifname @bridges ip daddr @DNS@ udp dport 53 accept
+        iifname @bridges ip daddr @DNS@ tcp dport 53 accept
+        iifname @bridges tcp dport { 80, 443 } accept
+        iifname @bridges drop
+        oifname @bridges ct state established,related accept
+        oifname @bridges drop
+    }
+}

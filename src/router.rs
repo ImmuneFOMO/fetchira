@@ -189,10 +189,14 @@ impl Router {
         }
         let pool = if needs_pool {
             // Bounded so a slow/hanging Webshare endpoint can't stall startup.
-            let bootstrap = reqwest::Client::builder()
+            let bootstrap = crate::outbound::secure(reqwest::Client::builder())
                 .timeout(std::time::Duration::from_secs(8))
                 .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+                .unwrap_or_else(|_| {
+                    crate::outbound::secure(reqwest::Client::builder())
+                        .build()
+                        .expect("HTTP client unavailable")
+                });
             tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 proxy::resolve_pool(&cfg.proxy_pool, &bootstrap),
@@ -205,10 +209,14 @@ impl Router {
             Vec::new()
         };
         // Above any legit call (exa research is one long POST); only a stalled endpoint trips it.
-        let direct = reqwest::Client::builder()
+        let direct = crate::outbound::secure(reqwest::Client::builder())
             .timeout(std::time::Duration::from_secs(300))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|_| {
+                crate::outbound::secure(reqwest::Client::builder())
+                    .build()
+                    .expect("HTTP client unavailable")
+            });
         let mut assigned = store.assignment_count().await? as usize;
         let mut buckets = Vec::with_capacity(cfg.accounts.len());
 
@@ -694,7 +702,10 @@ impl Router {
                                 prev_fail = Some((acct.to_string(), status as i64));
                                 last_err = Some(e);
                             }
-                            Error::Transport(_) | Error::Timeout(_) | Error::BadResponse(_) => {
+                            Error::Outbound
+                            | Error::Transport(_)
+                            | Error::Timeout(_)
+                            | Error::BadResponse(_) => {
                                 prev_fail = Some((acct.to_string(), 0));
                                 last_err = Some(e);
                             }

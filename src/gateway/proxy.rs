@@ -334,8 +334,40 @@ pub(crate) async fn serve(
     cancellation: CancellationToken,
 ) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let listener = tokio::net::UnixListener::bind(&worker.socket)?;
-    std::fs::set_permissions(&worker.socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener = if let Ok(fd) = std::env::var("FETCHIRA_WORKER_LISTEN_FD") {
+        use std::os::fd::FromRawFd;
+        anyhow::ensure!(fd == "3", "invalid inherited listener");
+        let listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+        anyhow::ensure!(
+            !listener.local_addr()?.is_unnamed(),
+            "inherited listener requires a Unix path"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let mut accepting: libc::c_int = 0;
+            let mut length = std::mem::size_of_val(&accepting) as libc::socklen_t;
+            anyhow::ensure!(
+                unsafe {
+                    libc::getsockopt(
+                        listener.as_raw_fd(),
+                        libc::SOL_SOCKET,
+                        libc::SO_ACCEPTCONN,
+                        (&mut accepting as *mut libc::c_int).cast(),
+                        &mut length,
+                    )
+                } == 0
+                    && accepting == 1,
+                "inherited socket must be listening"
+            );
+        }
+        listener.set_nonblocking(true)?;
+        tokio::net::UnixListener::from_std(listener)?
+    } else {
+        let listener = tokio::net::UnixListener::bind(&worker.socket)?;
+        std::fs::set_permissions(&worker.socket, std::fs::Permissions::from_mode(0o600))?;
+        listener
+    };
     loop {
         let (stream, _) = tokio::select! { result = listener.accept() => result?, _ = cancellation.cancelled() => break };
         if !peer_allowed(

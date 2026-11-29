@@ -9,11 +9,14 @@ pub enum Error {
     #[error("config: {0}")]
     Config(String),
 
-    #[error(transparent)]
-    Transport(#[from] reqwest::Error),
+    #[error("outbound request failed")]
+    Outbound,
 
     #[error(transparent)]
-    Web(#[from] wreq::Error),
+    Transport(reqwest::Error),
+
+    #[error(transparent)]
+    Web(wreq::Error),
 
     // Boxed: tungstenite's error is 136 bytes and would bloat every Result.
     #[error(transparent)]
@@ -85,7 +88,10 @@ impl Error {
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
-            Self::RateLimit { .. } | Self::Transport(_) | Self::Provider { status: 500.., .. }
+            Self::RateLimit { .. }
+                | Self::Outbound
+                | Self::Transport(_)
+                | Self::Provider { status: 500.., .. }
         )
     }
 }
@@ -111,6 +117,26 @@ pub(crate) fn parse_retry_after(value: Option<&str>) -> Option<Duration> {
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(e: tokio_tungstenite::tungstenite::Error) -> Self {
         Error::Ws(Box::new(e))
+    }
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        if crate::config::hosted_worker() {
+            Self::Outbound
+        } else {
+            Self::Transport(error)
+        }
+    }
+}
+
+impl From<wreq::Error> for Error {
+    fn from(error: wreq::Error) -> Self {
+        if crate::config::hosted_worker() {
+            Self::Outbound
+        } else {
+            Self::Web(error)
+        }
     }
 }
 

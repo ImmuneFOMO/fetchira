@@ -18,6 +18,7 @@ pub mod instances;
 pub mod invoke;
 pub mod mcp;
 pub mod node;
+mod outbound;
 pub mod providers;
 pub mod proxy;
 pub mod remote;

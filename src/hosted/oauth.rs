@@ -351,6 +351,9 @@ async fn register(
 }
 
 pub(crate) fn public_ip(ip: IpAddr) -> bool {
+    if crate::config::hosted_worker() && crate::invoke::blocked_ip(ip) {
+        return false;
+    }
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, c, _] = ip.octets();

@@ -1202,7 +1202,7 @@ async fn specific_proxy(cfg: &Config) -> Option<String> {
 }
 
 async fn pool_proxies(cfg: &Config) -> Vec<String> {
-    let client = reqwest::Client::builder()
+    let client = crate::outbound::secure(reqwest::Client::builder())
         .timeout(std::time::Duration::from_secs(8))
         .build()
         .unwrap_or_default();

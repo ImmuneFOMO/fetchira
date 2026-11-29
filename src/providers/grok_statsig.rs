@@ -86,7 +86,7 @@ async fn scrape(base: &str, client: &wreq::Client) -> Result<Statsig> {
         return scrape_html(client, &html).await;
     }
     // A logged-in grok.com session 307s to accounts.x.ai/mfa; the public homepage still has the seed.
-    let anon = wreq::Client::builder()
+    let anon = crate::outbound::secure_web(wreq::Client::builder())
         .emulation(Emulation::Chrome137)
         .build()
         .map_err(|_| bad())?;
@@ -117,21 +117,19 @@ async fn scrape_indices(html: &str, client: &wreq::Client) -> Option<Indices> {
     let cdn = urls.first()?.split_once("static/chunks/")?.0.to_string();
     let mut bodies = futures_util::stream::iter(urls.into_iter().map(|url| {
         let client = client.clone();
-        async move { client.get(&url).send().await.ok()?.text().await.ok() }
+        async move {
+            crate::outbound::validate_target(&url).ok()?;
+            client.get(&url).send().await.ok()?.text().await.ok()
+        }
     }))
     .buffer_unordered(16);
     while let Some(body) = bodies.next().await {
         let Some(chunk) = body.as_deref().and_then(generator_chunk) else {
             continue;
         };
-        let src = client
-            .get(format!("{cdn}{chunk}"))
-            .send()
-            .await
-            .ok()?
-            .text()
-            .await
-            .ok()?;
+        let url = format!("{cdn}{chunk}");
+        crate::outbound::validate_target(&url).ok()?;
+        let src = client.get(url).send().await.ok()?.text().await.ok()?;
         return parse_indices(&src);
     }
     None

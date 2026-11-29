@@ -43,7 +43,7 @@ if ! cryptsetup status "$name" >/dev/null 2>&1; then
     cryptsetup open --type luks2 --key-file "$key" "$device" "$name"
 fi
 if [[ $formatted == true ]]; then
-    mkfs.ext4 -q "$mapper"
+    mkfs.ext4 -q -O quota,project -E quotatype=prjquota "$mapper"
 fi
 kind=$(blkid -p -o value -s TYPE "$mapper")
 [[ $kind == ext4 ]] || { echo 'expected ext4 filesystem' >&2; exit 1; }
@@ -52,5 +52,9 @@ if mountpoint -q "$mountpoint"; then
     [[ $(readlink -f "$(findmnt -n -o SOURCE --target "$mountpoint")") == "$(readlink -f "$mapper")" ]] || exit 1
 else
     [[ -z $(ls -A "$mountpoint") ]] || { echo 'mount directory is not empty' >&2; exit 1; }
-    mount -o nodev,nosuid "$mapper" "$mountpoint"
+    mount -o nodev,nosuid,prjquota "$mapper" "$mountpoint"
 fi
+options=$(findmnt -n -o OPTIONS --target "$mountpoint")
+for required in nodev nosuid prjquota; do
+    [[ ,$options, == *,$required,* ]] || { echo "mount requires $required" >&2; exit 1; }
+done

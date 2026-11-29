@@ -228,6 +228,7 @@ async fn image_out(base: &str, client: &wreq::Client, body: &str) -> Result<Outc
             ));
         }
     };
+    crate::outbound::validate_target(&url)?;
     let resp = client
         .get(&url)
         .header("referer", format!("{base}/"))

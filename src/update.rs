@@ -280,7 +280,7 @@ fn write_cache(home: &Path, latest: &str) {
 }
 
 fn client(timeout: Duration) -> Option<reqwest::Client> {
-    reqwest::Client::builder()
+    crate::outbound::secure(reqwest::Client::builder())
         .timeout(timeout)
         .user_agent(concat!("fetchira/", env!("CARGO_PKG_VERSION")))
         .build()

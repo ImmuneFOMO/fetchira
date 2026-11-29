@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake clang per
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY skills ./skills
+COPY deploy/node-policy ./deploy/node-policy
 COPY --from=webui-build /src/webui ./webui
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

@@ -207,6 +207,7 @@ async fn image_out(base: &str, client: &wreq::Client, ndjson: &str) -> Result<Ou
     } else {
         format!("https://assets.grok.com/{}", rel.trim_start_matches('/'))
     };
+    crate::outbound::validate_target(&url)?;
     let resp = client.get(&url).header("accept", "image/*").send().await?;
     let mime = resp
         .headers()

@@ -11,6 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake clang per
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY skills ./skills
+COPY deploy/node-policy ./deploy/node-policy
 COPY --from=webui-build /src/webui ./webui
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
@@ -21,7 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --home-dir /data --shell /usr/sbin/nologin fetchira \
     && install -d -o fetchira -g fetchira /data
-COPY --from=build /fetchira /usr/local/bin/fetchira
+COPY --from=build --chown=0:0 --chmod=0755 /fetchira /usr/local/bin/fetchira
 LABEL io.modelcontextprotocol.server.name="io.github.ImmuneFOMO/fetchira"
 USER 10001
 ENV FETCHIRA_HOME=/data \

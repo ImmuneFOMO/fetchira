@@ -92,6 +92,11 @@ pub fn build_client(
     headers: &BTreeMap<String, String>,
     proxy: Option<&str>,
 ) -> Result<wreq::Client> {
+    if crate::config::hosted_worker() {
+        if let Some(proxy) = proxy {
+            crate::outbound::validate_proxy(proxy)?;
+        }
+    }
     let jar = Jar::default();
     for c in cookies {
         // Respect cookie-prefix rules or cookie_store silently drops these: `__Secure-`
@@ -109,7 +114,7 @@ pub fn build_client(
             jar.add_cookie_str(&s, &url);
         }
     }
-    let mut b = wreq::Client::builder()
+    let mut b = crate::outbound::secure_web(wreq::Client::builder())
         .emulation(Emulation::Chrome137)
         .cookie_provider(Arc::new(jar))
         .timeout(Duration::from_secs(300));
@@ -251,6 +256,9 @@ pub(crate) async fn chromium_profile_cookies(profile: &Path) -> Result<Vec<Cooki
 }
 
 pub(crate) fn require_browser() -> Result<()> {
+    if crate::config::hosted_worker() {
+        return Ok(());
+    }
     if std::env::var("FETCHIRA_REQUIRE_BROWSER").as_deref() == Ok("1") && detect_browser().is_none()
     {
         return Err(Error::Config(
@@ -409,6 +417,9 @@ pub(crate) fn remove_unused_profiles(home: &Path, accounts: &[crate::config::Acc
 /// candidate — no silent fallback to the other browser, which surprised users who chose one on
 /// purpose. With no pick, `FETCHIRA_BROWSER=chrome|firefox` pins one, else Chrome then Firefox.
 fn browser_candidates(pick: Option<&str>) -> Vec<Browser> {
+    if crate::config::hosted_worker() {
+        return Vec::new();
+    }
     let chromium = || {
         let bin = std::env::var_os("FETCHIRA_CHROMIUM_BIN")
             .map(PathBuf::from)

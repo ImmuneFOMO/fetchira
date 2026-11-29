@@ -105,6 +105,9 @@ FETCHIRA_PUBLIC_URL=https://mcp.fetchira.dev
 FETCHIRA_MASTER_KEY_FILE=/run/secrets/tenant-master-key
 ```
 
+Worker HTTP clients filter every DNS result and redirect to public hosts, including
+proxy endpoints; local browsers are unavailable. Self-host HTTP, stdio and CLI behavior is unchanged.
+
 The worker binds only its Unix socket; `FETCHIRA_BIND` cannot enable TCP.
 Linux peer credentials and macOS peer identity must match `FETCHIRA_GATEWAY_UID`.
 The socket is created with mode 0600: the gateway must run as its owner, or the
@@ -140,3 +143,10 @@ it survives the initial response and records membership removal as cancellation.
 Workers enforce context expiry while executing and streaming, including settings.
 The
 existing self-hosted TCP server remains available without gateway or worker flags.
+
+The node runtime instead sets `FETCHIRA_WORKER_LISTEN_FD=3` and passes a
+host-created listening socket through crun. In this mode the worker never binds
+or chmods a path, and no socket directory is mounted. The runtime explicitly
+maps the gateway's host UID to worker-namespace UID 60000 and sets
+`FETCHIRA_GATEWAY_UID=60000`; unmapped host users remain 65534. See
+[node runtime](node-runtime.md) for provisioning and firewall prerequisites.

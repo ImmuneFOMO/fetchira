@@ -71,16 +71,7 @@ pub(crate) fn validate_url(raw: &str) -> anyhow::Result<()> {
         .context("URL must have a host")?
         .trim_end_matches('.');
     let blocked = match host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => private_ipv4(ip),
-        Ok(std::net::IpAddr::V6(ip)) => {
-            ip.to_ipv4().is_some_and(private_ipv4)
-                || ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.segments()[0] & 0xfe00 == 0xfc00
-                || ip.segments()[0] & 0xffc0 == 0xfe80
-                || ip.segments()[0] & 0xffc0 == 0xfec0
-        }
+        Ok(ip) => blocked_ip(ip),
         Err(_) => {
             host == "localhost"
                 || host.ends_with(".localhost")
@@ -95,6 +86,29 @@ pub(crate) fn validate_url(raw: &str) -> anyhow::Result<()> {
         "URL must use a public host; local, private and metadata addresses are not allowed"
     );
     Ok(())
+}
+
+pub(crate) fn blocked_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => private_ipv4(ip),
+        std::net::IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let embedded = |hi: u16, lo: u16| {
+                private_ipv4(std::net::Ipv4Addr::from(
+                    (u32::from(hi) << 16) | u32::from(lo),
+                ))
+            };
+            ip.to_ipv4().is_some_and(private_ipv4)
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && embedded(s[6], s[7]))
+                || (s[0] == 0x2002 && embedded(s[1], s[2]))
+                || ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.segments()[0] & 0xfe00 == 0xfc00
+                || ip.segments()[0] & 0xffc0 == 0xfe80
+                || ip.segments()[0] & 0xffc0 == 0xfec0
+        }
+    }
 }
 
 fn private_ipv4(ip: std::net::Ipv4Addr) -> bool {
@@ -587,6 +601,8 @@ mod tests {
             "http://[::ffff:127.0.0.1]",
             "http://[fc00::1]",
             "http://[fe80::1]",
+            "http://[64:ff9b::a9fe:a9fe]",
+            "http://[2002:a00:1::1]",
             "http://metadata.google.internal",
             "http://168.63.129.16",
         ] {
@@ -611,6 +627,7 @@ mod tests {
             "https://example.com/page",
             "http://8.8.8.8",
             "https://[2606:4700:4700::1111]",
+            "http://[64:ff9b::808:808]",
         ] {
             assert!(validate_url(url).is_ok(), "{url}");
         }

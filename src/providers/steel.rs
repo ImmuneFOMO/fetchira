@@ -74,6 +74,7 @@ async fn artifact(
         let url = v["url"]
             .as_str()
             .ok_or(Error::BadResponse("steel: missing artifact URL"))?;
+        crate::outbound::validate_target(url)?;
         check("steel", client.get(url).send().await?).await?
     } else {
         resp

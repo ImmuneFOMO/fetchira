@@ -91,12 +91,22 @@ async fn reload(
     }
 }
 
+// The worker is PID 1 in its sandbox, where SIGTERM without a handler is ignored.
+#[cfg(unix)]
+extern "C" fn terminate(_: libc::c_int) {
+    unsafe { libc::_exit(0) };
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     if config::hosted_worker() {
         #[cfg(unix)]
         unsafe {
             libc::umask(0o077);
+            libc::signal(
+                libc::SIGTERM,
+                terminate as extern "C" fn(libc::c_int) as libc::sighandler_t,
+            );
         }
         std::panic::set_hook(Box::new(|_| std::eprintln!("hosted worker failed")));
         if run().await.is_err() {
@@ -116,6 +126,10 @@ async fn run() -> anyhow::Result<()> {
                 || matches!(args.as_slice(), [cmd, sub] if cmd == "server" && sub == "healthcheck"),
             "hosted worker failed"
         );
+    }
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("node-tenant") {
+        return fetchira::node::runtime::command(std::env::args().skip(2).collect());
     }
     if std::env::args().nth(1).as_deref() == Some("node-unlock") {
         return fetchira::node::unlock::command(std::env::args().skip(2).collect()).await;

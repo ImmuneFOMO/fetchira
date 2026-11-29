@@ -59,7 +59,7 @@ pub async fn verify(cfg: &Config) -> anyhow::Result<String> {
         .as_deref()
         .context("remote endpoint is not configured")?;
     let base = server_base(endpoint)?;
-    let client = reqwest::Client::builder()
+    let client = crate::outbound::secure(reqwest::Client::builder())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
@@ -280,7 +280,7 @@ fn bridge_transport(
         .as_deref()
         .context("remote API key is not configured")?;
     let key = config::resolve_secret(key)?;
-    let client = reqwest::Client::builder()
+    let client = crate::outbound::secure(reqwest::Client::builder())
         .connect_timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()?;
@@ -673,6 +673,10 @@ fn server_base(endpoint: &str) -> anyhow::Result<String> {
 }
 
 fn normalize_endpoint(endpoint: &str) -> anyhow::Result<String> {
+    if config::hosted_worker() {
+        crate::invoke::validate_url(endpoint)
+            .map_err(|_| anyhow::anyhow!("outbound target unavailable"))?;
+    }
     let mut url = reqwest::Url::parse(endpoint.trim()).context("invalid remote endpoint URL")?;
     let loopback = url.host_str().is_some_and(|host| {
         host.eq_ignore_ascii_case("localhost")
