@@ -93,6 +93,26 @@ async fn reload(
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if config::hosted_worker() {
+        std::panic::set_hook(Box::new(|_| std::eprintln!("hosted worker failed")));
+        if run().await.is_err() {
+            std::eprintln!("hosted worker failed");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    run().await
+}
+
+async fn run() -> anyhow::Result<()> {
+    if config::hosted_worker() {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        anyhow::ensure!(
+            matches!(args.as_slice(), [cmd] if cmd == "server" || cmd == "serve-http" || cmd == "serve")
+                || matches!(args.as_slice(), [cmd, sub] if cmd == "server" && sub == "healthcheck"),
+            "hosted worker failed"
+        );
+    }
     if std::env::args().nth(1).as_deref() == Some("node-unlock") {
         return fetchira::node::unlock::command(std::env::args().skip(2).collect()).await;
     }
@@ -109,7 +129,11 @@ async fn main() -> anyhow::Result<()> {
     // default `info`. Initialising here — before the command match — means `ui`/`login` finally
     // surface the browser-capture diagnostics that used to be swallowed.
     tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with(if config::hosted_worker() {
+            EnvFilter::new("off")
+        } else {
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"))
+        })
         .with(tracing_subscriber::filter::filter_fn(
             fetchira::log_event_enabled,
         ))
@@ -149,7 +173,8 @@ async fn main() -> anyhow::Result<()> {
     } else {
         None
     };
-    if !serving
+    if !config::hosted_worker()
+        && !serving
         && !matches!(
             cmd.as_deref(),
             Some("update" | "upgrade" | "--finish-upgrade")
@@ -157,20 +182,22 @@ async fn main() -> anyhow::Result<()> {
     {
         fetchira::update::nudge_if_stale(&home).await;
     }
-    if !matches!(
-        cmd.as_deref(),
-        Some(
-            "install"
-                | "setup"
-                | "server"
-                | "serve-http"
-                | "update"
-                | "upgrade"
-                | "--finish-upgrade"
-                | "--version"
-                | "-V"
+    if !config::hosted_worker()
+        && !matches!(
+            cmd.as_deref(),
+            Some(
+                "install"
+                    | "setup"
+                    | "server"
+                    | "serve-http"
+                    | "update"
+                    | "upgrade"
+                    | "--finish-upgrade"
+                    | "--version"
+                    | "-V"
+            )
         )
-    ) {
+    {
         fetchira::update::finish_upgrade_on_start(&home);
     }
     match cmd.as_deref() {

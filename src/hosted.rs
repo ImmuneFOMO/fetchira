@@ -188,7 +188,12 @@ pub async fn run(home: &std::path::Path, bind: &str) -> anyhow::Result<()> {
     let result = run_inner(home, bind, updates.clone()).await;
     if let Err(error) = &result {
         if updates.rejecting_requests().await {
-            let _ = updates.set("startup_failed", Some(error.to_string())).await;
+            let message = if config::hosted_worker() {
+                "hosted worker failed".to_string()
+            } else {
+                error.to_string()
+            };
+            let _ = updates.set("startup_failed", Some(message)).await;
         }
     }
     result
@@ -203,7 +208,7 @@ async fn run_inner(
     let public_url = config::public_url()?;
     let identity = if config::gateway_mode() {
         anyhow::ensure!(
-            std::env::var("FETCHIRA_HOSTED_WORKER").as_deref() != Ok("1"),
+            !config::hosted_worker(),
             "gateway cannot be a hosted worker"
         );
         Some(
@@ -227,12 +232,17 @@ async fn run_inner(
     let db_path = config::resolve_db(home, &cfg.db_path);
     crate::hosted_update::check_database(&db_path).await?;
     let store = Store::open(&db_path).await?;
+    store.expire_worker_logs().await?;
     store.recover_research_jobs().await?;
     let router = Arc::new(Router::build(cfg, store.clone()).await?);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     updates.startup_complete().await?;
     let shared_router = Arc::new(tokio::sync::RwLock::new(router.clone()));
-    let setup_token = if identity.is_none() && oauth.is_some() && admin_hash(home).is_none() {
+    let setup_token = if identity.is_none()
+        && oauth.is_some()
+        && admin_hash(home).is_none()
+        && !config::hosted_worker()
+    {
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
@@ -272,6 +282,9 @@ async fn run_inner(
             let mut interval = tokio::time::interval(Duration::from_secs(60));
             loop {
                 interval.tick().await;
+                if state.store.expire_worker_logs().await.is_err() {
+                    std::eprintln!("hosted worker retention failed");
+                }
                 background_work(&state, async {
                     let _ = state.store.cleanup_research_jobs().await;
                     if let Some(identity) = &state.identity {
@@ -1591,6 +1604,9 @@ fn nonempty_hash(raw: impl AsRef<str>) -> Option<String> {
 }
 
 fn env_admin_hash() -> Option<String> {
+    if config::hosted_worker() {
+        return None;
+    }
     std::env::var("FETCHIRA_ADMIN_PASSWORD")
         .ok()
         .and_then(nonempty_hash)
@@ -1609,6 +1625,9 @@ fn stored_admin_hash(home: &Path) -> Option<String> {
 }
 
 fn admin_hash(home: &Path) -> Option<String> {
+    if config::hosted_worker() {
+        return None;
+    }
     env_admin_hash().or_else(|| stored_admin_hash(home))
 }
 
@@ -2053,6 +2072,7 @@ pub async fn create_key(
     name: String,
     accounts_manage: bool,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(!config::hosted_worker(), "key issuance unavailable");
     let cfg = cli::load_or_builtin(home)?;
     let store = Store::open(&config::resolve_db(home, &cfg.db_path)).await?;
     let mut scopes = vec![auth::Scope::Mcp, auth::Scope::UsageRead];
@@ -2117,12 +2137,119 @@ fn origin_allowed(origin: &str, public_url: Option<&reqwest::Url>) -> bool {
     }
 }
 
+#[derive(Clone)]
+struct WorkerRequestId(String);
+
+struct WorkerAudit {
+    started: Instant,
+    request_id: String,
+    action: &'static str,
+    status: u16,
+    request_bytes: Arc<std::sync::atomic::AtomicU64>,
+    response_bytes: u64,
+    completion: &'static str,
+}
+
+impl Drop for WorkerAudit {
+    fn drop(&mut self) {
+        std::eprintln!(
+            "{}",
+            json!({
+                "timestamp": Utc::now().to_rfc3339(), "request_id": self.request_id,
+                "action": self.action, "status": self.status, "latency_ms": self.started.elapsed().as_millis(),
+                "request_bytes": self.request_bytes.load(std::sync::atomic::Ordering::Relaxed),
+                "response_bytes": self.response_bytes, "completion": self.completion,
+                "capability": "unknown", "provider": "unknown"
+            })
+        );
+    }
+}
+
 async fn authenticate(
+    state: State<HostedState>,
+    mut req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    if !config::hosted_worker() {
+        return authenticate_inner(state, req, next).await;
+    }
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let started = Instant::now();
+    let request_id = format!("{:032x}", rand::random::<u128>());
+    req.extensions_mut()
+        .insert(WorkerRequestId(request_id.clone()));
+    let action = match req.uri().path() {
+        path if path == "/mcp" || path.starts_with("/mcp/") => "mcp",
+        "/healthz" | "/readyz" | "/version" => "health",
+        path if path.starts_with("/admin/") => "admin",
+        path if path.starts_with("/oauth/") => "oauth",
+        path if path.starts_with("/settings") => "settings",
+        _ => "other",
+    };
+    let request_bytes = Arc::new(AtomicU64::new(0));
+    let counter = request_bytes.clone();
+    let (parts, body) = req.into_parts();
+    let body = axum::body::Body::from_stream(body.into_data_stream().map(move |chunk| {
+        if let Ok(bytes) = &chunk {
+            counter.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
+        chunk
+    }));
+    let mut audit = WorkerAudit {
+        started,
+        request_id,
+        action,
+        status: 499,
+        request_bytes,
+        response_bytes: 0,
+        completion: "disconnect",
+    };
+    let response = authenticate_inner(state, Request::from_parts(parts, body), next).await;
+    audit.status = response.status().as_u16();
+    worker_audit_response(response, audit)
+}
+
+fn worker_audit_response(response: Response, audit: WorkerAudit) -> Response {
+    let (parts, body) = response.into_parts();
+    use futures_util::StreamExt;
+    let stream = futures_util::stream::unfold(
+        (body.into_data_stream(), audit),
+        |(mut stream, mut audit)| async move {
+            match stream.next().await {
+                Some(chunk) => {
+                    match &chunk {
+                        Ok(bytes) => audit.response_bytes += bytes.len() as u64,
+                        Err(_) => audit.completion = "error",
+                    }
+                    Some((chunk, (stream, audit)))
+                }
+                None => {
+                    if audit.completion != "error" {
+                        audit.completion = "eof";
+                    }
+                    drop(audit);
+                    None
+                }
+            }
+        },
+    );
+    Response::from_parts(parts, axum::body::Body::from_stream(stream))
+}
+
+async fn authenticate_inner(
     State(state): State<HostedState>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
+    if config::hosted_worker()
+        && (matches!(path, "/admin/setup" | "/admin/update" | "/admin/debug")
+            || path.starts_with("/admin/debug/")
+            || (path == "/admin/keys" && req.method() == axum::http::Method::POST))
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let profile = crate::mcp::Profile::from_path(path);
     if path.starts_with("/mcp") && profile.is_none() {
         return StatusCode::NOT_FOUND.into_response();
@@ -2202,11 +2329,11 @@ async fn authenticate(
     if state.updates.rejecting_requests().await {
         return maintenance_response();
     }
-    let request_id = format!(
-        "{}-{}",
-        std::process::id(),
-        Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    );
+    let request_id = req
+        .extensions()
+        .get::<WorkerRequestId>()
+        .map(|id| id.0.clone())
+        .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
     req.headers_mut().insert(
         "x-fetchira-request-id",
         axum::http::HeaderValue::from_str(&request_id).unwrap(),
@@ -2411,6 +2538,97 @@ mod tests {
     };
     use serde_json::json;
     use std::sync::Arc;
+
+    #[tokio::test]
+    async fn worker_audit_completions() {
+        use futures_util::StreamExt;
+        if std::env::var_os("FETCHIRA_AUDIT_FIXTURE").is_none() {
+            let home = unique_home("audit");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "hosted::tests::worker_audit_completions",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home)
+                .env("FETCHIRA_HOME", &home)
+                .env("FETCHIRA_AUDIT_FIXTURE", "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let events: Vec<serde_json::Value> = String::from_utf8(output.stderr)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(events.len(), 3);
+            for (event, completion) in events.iter().zip(["eof", "error", "disconnect"]) {
+                assert_eq!(event["completion"], completion);
+                assert_eq!(event["response_bytes"], 7);
+            }
+            std::fs::remove_dir_all(home).unwrap();
+            return;
+        }
+        for completion in ["eof", "error", "disconnect"] {
+            let tail = match completion {
+                "error" => {
+                    futures_util::stream::once(async { Err(std::io::Error::other("upstream")) })
+                        .boxed()
+                }
+                "disconnect" => futures_util::stream::pending().boxed(),
+                _ => futures_util::stream::empty().boxed(),
+            };
+            let body = axum::body::Body::from_stream(
+                futures_util::stream::once(async {
+                    Ok(axum::body::Bytes::from_static(b"partial"))
+                })
+                .chain(tail),
+            );
+            let response = worker_audit_response(
+                Response::new(body),
+                WorkerAudit {
+                    started: Instant::now(),
+                    request_id: "request".into(),
+                    action: "mcp",
+                    status: 200,
+                    request_bytes: Arc::new(std::sync::atomic::AtomicU64::new(4)),
+                    response_bytes: 0,
+                    completion: "disconnect",
+                },
+            );
+            if completion == "disconnect" {
+                let response = Arc::new(tokio::sync::Mutex::new(Some(response)));
+                let app = AxumRouter::new().route(
+                    "/stream",
+                    get(move || {
+                        let response = response.clone();
+                        async move { response.lock().await.take().unwrap() }
+                    }),
+                );
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+                let mut response = reqwest::Client::new()
+                    .get(format!("http://{addr}/stream"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(response.chunk().await.unwrap().unwrap().len(), 7);
+                drop(response);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                server.abort();
+                continue;
+            }
+            let mut stream = response.into_body().into_data_stream();
+            assert_eq!(stream.next().await.unwrap().unwrap().len(), 7);
+            if completion != "disconnect" {
+                while stream.next().await.is_some() {}
+            }
+            drop(stream);
+        }
+    }
 
     #[derive(Clone)]
     struct BlockingMcp {

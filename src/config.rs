@@ -366,9 +366,13 @@ fn parse_hosted(txt: &str) -> Result<Config> {
         .entry("debug_log")
         .or_insert_with(|| toml::Value::Table(Default::default()));
     if let Some(debug) = debug.as_table_mut() {
-        debug
-            .entry("enabled")
-            .or_insert(toml::Value::Boolean(false));
+        if hosted_worker() {
+            debug.insert("enabled".into(), toml::Value::Boolean(false));
+        } else {
+            debug
+                .entry("enabled")
+                .or_insert(toml::Value::Boolean(false));
+        }
     }
     cfg.try_into()
         .map_err(|e| Error::Config(format!("parse hosted config: {e}")))
@@ -444,6 +448,7 @@ impl HomeEnv {
 
 /// The `.env` up to its first bad line, and whether it parsed to the end.
 fn parse_env(path: &Path) -> (HashMap<String, String>, bool) {
+    let _ = hosted_worker();
     let mut vars = HashMap::new();
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -453,6 +458,10 @@ fn parse_env(path: &Path) -> (HashMap<String, String>, bool) {
         let Ok((k, v)) = item else {
             return (vars, false);
         };
+        if k == "FETCHIRA_HOSTED_WORKER" {
+            std::eprintln!("hosted worker failed");
+            std::process::exit(1);
+        }
         vars.entry(k).or_insert(v);
     }
     (vars, true)
@@ -519,6 +528,20 @@ fn validate_public_url(raw: &str) -> Result<reqwest::Url> {
         ));
     }
     Ok(url)
+}
+
+pub fn hosted_worker() -> bool {
+    static WORKER: LazyLock<bool> =
+        LazyLock::new(|| match std::env::var_os("FETCHIRA_HOSTED_WORKER") {
+            None => false,
+            Some(value) if value.is_empty() => false,
+            Some(value) if value == "1" => true,
+            Some(_) => {
+                std::eprintln!("hosted worker failed");
+                std::process::exit(1);
+            }
+        });
+    *WORKER
 }
 
 #[cfg(test)]

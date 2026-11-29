@@ -1,3 +1,11 @@
+macro_rules! eprintln {
+    ($($arg:tt)*) => {
+        if !crate::config::hosted_worker() {
+            std::eprintln!($($arg)*);
+        }
+    };
+}
+
 pub mod auth;
 pub mod cli;
 pub mod config;

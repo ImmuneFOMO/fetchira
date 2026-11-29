@@ -26,6 +26,9 @@ pub async fn capture<F: std::future::Future>(fut: F) -> (F::Output, Vec<Value>) 
 /// into the current `capture` scope, then rebuilds the `Response` so downstream `.json()`/`.text()`
 /// still consume the body.
 pub async fn send_traced(builder: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
+    if crate::config::hosted_worker() {
+        return builder.send().await;
+    }
     let (client, req) = builder.build_split();
     let req = req?;
 

@@ -19,11 +19,7 @@ pub fn require_master_key() -> anyhow::Result<()> {
 }
 
 fn master_key() -> anyhow::Result<Zeroizing<String>> {
-    if std::env::var_os("FETCHIRA_HOSTED_WORKER").is_some() {
-        anyhow::ensure!(
-            std::env::var("FETCHIRA_HOSTED_WORKER").as_deref() == Ok("1"),
-            "invalid hosted worker mode"
-        );
+    if crate::config::hosted_worker() {
         anyhow::ensure!(
             std::env::var_os("FETCHIRA_MASTER_KEY").is_none(),
             "FETCHIRA_MASTER_KEY is forbidden in hosted workers"
@@ -134,18 +130,32 @@ mod tests {
 
     #[test]
     fn hosted_worker_requires_exact_file_key() {
-        let _guard = env_lock();
-        let saved: Vec<_> = [
-            "FETCHIRA_HOSTED_WORKER",
-            "FETCHIRA_MASTER_KEY",
-            "FETCHIRA_MASTER_KEY_FILE",
-        ]
-        .into_iter()
-        .map(|name| (name, std::env::var_os(name)))
-        .collect();
+        if !crate::config::hosted_worker() {
+            let home = std::env::temp_dir().join(format!("fetchira-key-{}", rand::random::<u64>()));
+            std::fs::create_dir_all(&home).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "secrets::tests::hosted_worker_requires_exact_file_key",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .env("HOME", &home)
+                .env("FETCHIRA_HOME", &home)
+                .env("FETCHIRA_HOSTED_WORKER", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            std::fs::remove_dir_all(home).unwrap();
+            return;
+        }
         let path = std::env::temp_dir().join(format!("master-key-{}", rand::random::<u64>()));
         std::fs::write(&path, "exact-key\n").unwrap();
-        std::env::set_var("FETCHIRA_HOSTED_WORKER", "1");
         std::env::remove_var("FETCHIRA_MASTER_KEY");
         std::env::set_var("FETCHIRA_MASTER_KEY_FILE", &path);
         assert_eq!(master_key().unwrap().as_str(), "exact-key\n");
@@ -154,12 +164,6 @@ mod tests {
         std::env::remove_var("FETCHIRA_MASTER_KEY");
         std::fs::remove_file(&path).unwrap();
         assert!(master_key().is_err());
-        for (name, value) in saved {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
     }
 
     #[test]

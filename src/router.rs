@@ -174,8 +174,9 @@ impl Router {
             .set_debug_retention(cfg.debug_log.retention_hours)
             .await?;
         cfg.accounts.retain(|a| !switched_off(a.provider.as_str()));
-        let debug = (cfg.debug_log.enabled && managed_by().is_none())
-            .then_some(cfg.debug_log.retention_hours);
+        let debug =
+            (cfg.debug_log.enabled && managed_by().is_none() && !crate::config::hosted_worker())
+                .then_some(cfg.debug_log.retention_hours);
         let priority = cfg.priority.clone();
         // The proxy list download blocks the MCP handshake, so only when an assignment is missing.
         let mut needs_pool = false;

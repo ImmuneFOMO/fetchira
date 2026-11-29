@@ -202,7 +202,9 @@ fn should_bump_user_version(current: i64, peer_count: usize) -> bool {
     current < SCHEMA && (current == 0 || peer_count == 0)
 }
 
-async fn usage_has_exhausted_kind(pool: &SqlitePool) -> Result<bool> {
+async fn usage_has_exhausted_kind<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM pragma_table_info('usage') WHERE name = 'exhausted_kind'",
     )
@@ -211,7 +213,9 @@ async fn usage_has_exhausted_kind(pool: &SqlitePool) -> Result<bool> {
         != 0)
 }
 
-async fn research_has_profile(pool: &SqlitePool) -> Result<bool> {
+async fn research_has_profile<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+) -> Result<bool> {
     Ok(sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*) FROM pragma_table_info('research_job') WHERE name = 'profile'",
     )
@@ -231,10 +235,24 @@ impl Store {
     }
 
     pub async fn open(path: &str) -> Result<Self> {
+        let fresh = if crate::config::hosted_worker() {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(_) => return Err(Error::Config("hosted worker failed".into())),
+            }
+        } else {
+            false
+        };
+
         // Journal mode changes and legacy upgrades can hit SQLITE_BUSY despite busy_timeout.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         loop {
-            match Self::open_once(path).await {
+            match Self::open_once(path, fresh).await {
                 Err(Error::Db(sqlx::Error::Database(error)))
                     if error.code().is_some_and(|code| {
                         code.parse::<i32>()
@@ -248,7 +266,7 @@ impl Store {
         }
     }
 
-    async fn open_once(path: &str) -> Result<Self> {
+    async fn open_once(path: &str, fresh: bool) -> Result<Self> {
         let opts = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -257,8 +275,18 @@ impl Store {
             .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5));
         let pool = SqlitePool::connect_with(opts).await?;
+        let mut tx = pool
+            .begin_with(sqlx::AssertSqlSafe(String::from("BEGIN IMMEDIATE")))
+            .await?;
+        let marker =
+            sqlx::query_scalar::<_, i64>("SELECT version FROM hosted_worker_storage WHERE id = 1")
+                .fetch_optional(&mut *tx)
+                .await;
+        if crate::config::hosted_worker() && !fresh && !matches!(marker, Ok(Some(1))) {
+            return Err(Error::Config("hosted worker failed".into()));
+        }
         let v: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&pool)
+            .fetch_one(&mut *tx)
             .await?;
         if v > SCHEMA {
             return Err(Error::Schema(format!(
@@ -284,16 +312,16 @@ impl Store {
                 PRIMARY KEY (label, period)
             )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         // A NULL kind is a legacy mark that mixed 429s with 402s.
-        if !usage_has_exhausted_kind(&pool).await? {
+        if !usage_has_exhausted_kind(&mut *tx).await? {
             if let Err(err) = sqlx::query("ALTER TABLE usage ADD COLUMN exhausted_kind TEXT")
-                .execute(&pool)
+                .execute(&mut *tx)
                 .await
             {
                 // Racing processes may both ALTER; the loser is fine once the column exists.
-                if !usage_has_exhausted_kind(&pool).await? {
+                if !usage_has_exhausted_kind(&mut *tx).await? {
                     return Err(err.into());
                 }
             }
@@ -304,17 +332,17 @@ impl Store {
                 until_ms INTEGER NOT NULL
             )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS admin_session (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL)")
-            .execute(&pool).await?;
+            .execute(&mut *tx).await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS proxy_assignment (
                 label TEXT PRIMARY KEY,
                 proxy TEXT NOT NULL
             )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS web_session (
@@ -327,19 +355,19 @@ impl Store {
                 limits   TEXT
             )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         // Older DBs lack these columns; the ALTERs fail harmlessly once they exist.
         sqlx::query("ALTER TABLE web_session ADD COLUMN identity TEXT")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("ALTER TABLE web_session ADD COLUMN plan TEXT")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("ALTER TABLE web_session ADD COLUMN limits TEXT")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query(
@@ -357,14 +385,14 @@ impl Store {
                 debug_id   INTEGER
             )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("ALTER TABLE route_log ADD COLUMN niche TEXT NOT NULL DEFAULT ''")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("ALTER TABLE route_log ADD COLUMN debug_id INTEGER")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query(
@@ -382,10 +410,10 @@ impl Store {
                 http_trace TEXT
             )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("ALTER TABLE debug_log ADD COLUMN http_trace TEXT")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query(
@@ -397,18 +425,18 @@ impl Store {
             last_used_at TEXT
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query("ALTER TABLE api_key ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 0")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("ALTER TABLE api_key ADD COLUMN monthly_limit INTEGER NOT NULL DEFAULT 0")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("ALTER TABLE api_key ADD COLUMN concurrency_limit INTEGER NOT NULL DEFAULT 4")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query(
@@ -419,9 +447,9 @@ impl Store {
             query_hash TEXT, query_preview TEXT
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS request_log_key_time ON request_log(api_key_id, created_at)").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS request_log_key_time ON request_log(api_key_id, created_at)").execute(&mut *tx).await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS request_attempt (
             id INTEGER PRIMARY KEY AUTOINCREMENT, request_id TEXT NOT NULL,
@@ -429,12 +457,12 @@ impl Store {
             latency_ms INTEGER NOT NULL, failure TEXT, winner INTEGER NOT NULL DEFAULT 0
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS request_attempt_request ON request_attempt(request_id)",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS audit_log (
@@ -442,7 +470,7 @@ impl Store {
             actor TEXT NOT NULL, action TEXT NOT NULL, target TEXT, detail TEXT
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS login_challenge (
@@ -450,7 +478,7 @@ impl Store {
             api_key_id TEXT NOT NULL, expires_at TEXT NOT NULL, consumed_at TEXT
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS live_quota (
@@ -459,7 +487,7 @@ impl Store {
             fetched_at INTEGER NOT NULL
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
         for ddl in [
             "CREATE TABLE IF NOT EXISTS oauth_client (id TEXT PRIMARY KEY, metadata TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)",
@@ -468,18 +496,18 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS oauth_token (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, grant_id TEXT NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, challenge TEXT, redirect_uri TEXT, scope TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS oauth_token_grant ON oauth_token(grant_id)",
         ] {
-            sqlx::query(ddl).execute(&pool).await?;
+            sqlx::query(ddl).execute(&mut *tx).await?;
         }
         sqlx::query("ALTER TABLE oauth_pending ADD COLUMN subject TEXT")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("ALTER TABLE oauth_pending ADD COLUMN client_snapshot TEXT")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             .ok();
         sqlx::query("CREATE INDEX IF NOT EXISTS oauth_token_expiry ON oauth_token(expires_at)")
-            .execute(&pool)
+            .execute(&mut *tx)
             .await?;
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS research_job (
@@ -488,16 +516,22 @@ impl Store {
             result TEXT, error TEXT
         )",
         )
-        .execute(&pool)
+        .execute(&mut *tx)
         .await?;
-        if !research_has_profile(&pool).await? {
+        sqlx::query("ALTER TABLE request_attempt ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+            .execute(&mut *tx)
+            .await
+            .ok();
+        sqlx::query("CREATE TABLE IF NOT EXISTS request_quota_month (api_key_id TEXT NOT NULL, month TEXT NOT NULL, used INTEGER NOT NULL, PRIMARY KEY(api_key_id, month))")
+            .execute(&mut *tx).await?;
+        if !research_has_profile(&mut *tx).await? {
             if let Err(err) = sqlx::query(
                 "ALTER TABLE research_job ADD COLUMN profile TEXT NOT NULL DEFAULT '/mcp'",
             )
-            .execute(&pool)
+            .execute(&mut *tx)
             .await
             {
-                if !research_has_profile(&pool).await? {
+                if !research_has_profile(&mut *tx).await? {
                     return Err(err.into());
                 }
             }
@@ -506,9 +540,17 @@ impl Store {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {SCHEMA}"
             )))
-            .execute(&pool)
+            .execute(&mut *tx)
             .await?;
         }
+        if crate::config::hosted_worker() && fresh {
+            sqlx::query("CREATE TABLE hosted_worker_storage (id INTEGER PRIMARY KEY CHECK(id = 1), version INTEGER NOT NULL)")
+                .execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO hosted_worker_storage VALUES (1, 1)")
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
         Ok(Self {
             pool,
             debug_retention_hours: Arc::new(AtomicI64::new(
@@ -707,13 +749,16 @@ impl Store {
     }
 
     pub async fn count_key_period(&self, id: &str, start: &str) -> Result<i64> {
-        Ok(sqlx::query_scalar(
-            "SELECT COUNT(*) FROM request_log WHERE api_key_id = ? AND created_at >= ?",
-        )
-        .bind(id)
-        .bind(start)
-        .fetch_one(&self.pool)
-        .await?)
+        let archived: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(used), 0) FROM request_quota_month WHERE api_key_id = ? AND month >= substr(?, 1, 7)")
+            .bind(id).bind(start).fetch_one(&self.pool).await?;
+        Ok(archived
+            + sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM request_log WHERE api_key_id = ? AND created_at >= ?",
+            )
+            .bind(id)
+            .bind(start)
+            .fetch_one(&self.pool)
+            .await?)
     }
 
     pub async fn log_request(
@@ -723,6 +768,7 @@ impl Store {
         status: i64,
         latency_ms: i64,
     ) -> Result<()> {
+        self.expire_worker_logs().await?;
         sqlx::query("UPDATE request_log SET status = ?, latency_ms = ?, attempts = 1 WHERE id = ? AND api_key_id = ?")
             .bind(status).bind(latency_ms).bind(id).bind(key_id).execute(&self.pool).await?;
         Ok(())
@@ -777,8 +823,10 @@ impl Store {
             .fetch_one(&mut *tx)
             .await?,
             sqlx::query_scalar(
-                "SELECT COUNT(*) FROM request_log WHERE api_key_id = ? AND created_at >= ?",
+                "SELECT (SELECT COUNT(*) FROM request_log WHERE api_key_id = ? AND created_at >= ?) + (SELECT COALESCE(SUM(used), 0) FROM request_quota_month WHERE api_key_id = ? AND month = substr(?, 1, 7))",
             )
+            .bind(key_id)
+            .bind(&month)
             .bind(key_id)
             .bind(&month)
             .fetch_one(&mut *tx)
@@ -843,8 +891,20 @@ impl Store {
         failure: Option<&str>,
         winner: bool,
     ) -> Result<()> {
-        sqlx::query("INSERT INTO request_attempt (request_id,provider,account_label,status,latency_ms,failure,winner) VALUES (?,?,?,?,?,?,?)")
-            .bind(request_id).bind(provider).bind(account).bind(status).bind(latency_ms).bind(failure).bind(winner as i64).execute(&self.pool).await?;
+        let worker = crate::config::hosted_worker();
+        let provider = if worker {
+            fixed_provider(provider)
+        } else {
+            provider
+        };
+        let account = if worker { "" } else { account };
+        let failure = if worker {
+            failure.map(|_| "provider_error")
+        } else {
+            failure
+        };
+        sqlx::query("INSERT INTO request_attempt (request_id,provider,account_label,status,latency_ms,failure,winner,created_at) VALUES (?,?,?,?,?,?,?,?)")
+            .bind(request_id).bind(provider).bind(account).bind(status).bind(latency_ms).bind(failure).bind(winner as i64).bind(Utc::now().to_rfc3339()).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -855,6 +915,12 @@ impl Store {
         target: Option<&str>,
         detail: Option<&str>,
     ) -> Result<()> {
+        let worker = crate::config::hosted_worker();
+        let actor = if worker { "worker" } else { actor };
+        let action = if worker { fixed_action(action) } else { action };
+        let target = if worker { None } else { target };
+        let detail = if worker { None } else { detail };
+        self.expire_worker_logs().await?;
         sqlx::query(
             "INSERT INTO audit_log (created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
         )
@@ -1634,21 +1700,23 @@ impl Store {
     }
 
     pub async fn log_route(&self, e: &RouteLog<'_>) -> Result<()> {
+        let worker = crate::config::hosted_worker();
+        self.expire_worker_logs().await?;
         let res = sqlx::query(
             "INSERT INTO route_log
                 (ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(Utc::now().to_rfc3339())
-        .bind(e.capability)
-        .bind(e.provider)
-        .bind(e.label)
+        .bind(if worker { fixed_capability(e.capability) } else { e.capability })
+        .bind(if worker { fixed_provider(e.provider) } else { e.provider })
+        .bind(if worker { "" } else { e.label })
         .bind(e.status)
         .bind(e.latency_ms)
-        .bind(e.fail_from)
+        .bind(if worker { None } else { e.fail_from })
         .bind(e.fail_code)
-        .bind(e.niche)
-        .bind(e.debug_id)
+        .bind(if worker { "" } else { e.niche })
+        .bind(if worker { None } else { e.debug_id })
         .execute(&self.pool)
         .await?;
         // Keep the table bounded (~last 1000 rows), amortized so it isn't run every call.
@@ -1659,6 +1727,35 @@ impl Store {
                 .await
                 .ok();
         }
+        Ok(())
+    }
+
+    pub(crate) async fn expire_worker_logs(&self) -> Result<()> {
+        if !crate::config::hosted_worker() {
+            return Ok(());
+        }
+        let cutoff = (Utc::now() - chrono::Duration::days(14)).to_rfc3339();
+        let mut tx = self
+            .pool
+            .begin_with(sqlx::AssertSqlSafe(String::from("BEGIN IMMEDIATE")))
+            .await?;
+        sqlx::query("INSERT INTO request_quota_month(api_key_id, month, used) SELECT api_key_id, substr(created_at, 1, 7), COUNT(*) FROM request_log WHERE created_at <= ? AND api_key_id IS NOT NULL GROUP BY api_key_id, substr(created_at, 1, 7) ON CONFLICT(api_key_id, month) DO UPDATE SET used = used + excluded.used")
+            .bind(&cutoff).execute(&mut *tx).await?;
+        sqlx::query("DELETE FROM request_attempt WHERE created_at <= ?")
+            .bind(&cutoff)
+            .execute(&mut *tx)
+            .await?;
+        for query in [
+            "DELETE FROM request_log WHERE created_at <= ?",
+            "DELETE FROM route_log WHERE ts <= ?",
+            "DELETE FROM audit_log WHERE created_at <= ?",
+        ] {
+            sqlx::query(query).bind(&cutoff).execute(&mut *tx).await?;
+        }
+        sqlx::query("DELETE FROM request_quota_month WHERE month < strftime('%Y-%m', 'now')")
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -1713,6 +1810,9 @@ impl Store {
     }
 
     pub async fn log_debug(&self, e: &DebugLog<'_>, retention_hours: i64) -> Result<i64> {
+        if crate::config::hosted_worker() {
+            return Err(Error::Config("debug capture unavailable".into()));
+        }
         self.set_debug_retention(retention_hours).await?;
         let res = sqlx::query(
             "INSERT INTO debug_log
@@ -1871,6 +1971,27 @@ pub fn period_key(reset: Reset) -> String {
         Reset::Monthly => Utc::now().format("%Y-%m").to_string(),
         Reset::Daily => Utc::now().format("%Y-%m-%d").to_string(),
         Reset::Once => "lifetime".to_string(),
+    }
+}
+
+fn fixed_provider(value: &str) -> &str {
+    ProviderKind::all()
+        .iter()
+        .copied()
+        .find(|kind| kind.as_str() == value)
+        .map_or("unknown", ProviderKind::as_str)
+}
+
+fn fixed_capability(value: &str) -> &str {
+    crate::providers::Capability::parse(value)
+        .map_or("unknown", crate::providers::Capability::as_str)
+}
+
+fn fixed_action(value: &str) -> &str {
+    match value {
+        "setup" | "login" | "provider.replace" | "provider.add" | "provider.session"
+        | "api_key.create" | "api_key.revoke" | "remote.check" => value,
+        _ => "admin",
     }
 }
 

@@ -380,3 +380,17 @@ access. Links and sessions are held as hashes in process memory; a restart
 invalidates them (fails closed). Each tenant must run one worker process. Loading another settings
 page leaves the session intact; exchanging another link replaces the shared
 browser session. Local stdio keeps the CLI setup flow. The OpenAI HTTP profile hides this tool.
+
+## Hosted worker privacy
+
+With `FETCHIRA_HOSTED_WORKER=1`, payload capture and debug endpoints are unavailable even when configuration enables capture. Diagnostics are suppressed independently of `RUST_LOG`; HTTP audit events contain generated IDs, fixed action names, status, latency and byte counts. Provider attempt logs omit account labels and use fixed error classes. Log rows expire after 14 days; monthly quota totals remain separate from request logs.
+
+Durable research job state is the exception: results and failures remain until the existing expiry (24 hours after completion), so the tenant can poll for them. Tenant storage, including SQLite and its WAL, requires encrypted volumes as described in the node storage design.
+
+Hosted instances must start from fresh storage. Workers record storage provenance with the initial schema and refuse existing databases without that marker. A self-hosted database cannot be reused as is; deleting captures, dropping tables or vacuuming does not make it eligible.
+
+Retention runs before traffic and every 60 seconds independently of request admission and draining. Expiry removes rows; it does not guarantee physical erasure of database pages, WAL files, backups or snapshots. Encrypted storage and separate snapshot expiry remain required.
+
+Worker mode is resolved once from the process environment: exactly `1` enables it, and an absent or empty value disables it. Other values and any `FETCHIRA_HOSTED_WORKER` entry in the home `.env` cause a fixed startup failure. Only the server entrypoints, stdio `serve` and `server healthcheck` are allowed.
+
+Workers disable first-visit setup, local admin-password overrides (environment variables, password files and the stored bootstrap password), local API key issuance and self-update. Gateway authorization and socket isolation are supplied separately.
