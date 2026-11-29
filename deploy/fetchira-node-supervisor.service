@@ -1,0 +1,19 @@
+[Unit]
+Description=Fetchira tenant supervisor
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+RuntimeDirectory=fetchira-supervisor
+RuntimeDirectoryMode=0755
+Environment=FETCHIRA_SUPERVISOR_SOCKET=/run/fetchira-supervisor/control.sock
+ExecStart=/usr/local/bin/fetchira node-supervise /etc/fetchira/runtime.json
+Restart=on-failure
+RestartSec=2
+KillMode=control-group
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

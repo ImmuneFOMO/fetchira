@@ -142,6 +142,14 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
     } else {
         None
     };
+    let activity = if let Some(scheduler) = &st.scheduler {
+        match scheduler.ready(&context.tenant).await {
+            Ok(lease) => Some(lease),
+            Err(_) => return crate::node::scheduler::unavailable(),
+        }
+    } else {
+        None
+    };
     let watcher = CancellationToken::new();
     let lifetime = watcher.clone();
     let watch_state = st.clone();
@@ -177,7 +185,7 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
             }
         }
     });
-    proxy::send(
+    let response = proxy::send(
         st.socket_root.as_ref().unwrap(),
         req,
         &context,
@@ -185,7 +193,11 @@ async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Respo
         lease,
         watcher,
     )
-    .await
+    .await;
+    match activity {
+        Some(lease) => crate::node::scheduler::hold(response, lease),
+        None => response,
+    }
 }
 
 pub(super) fn identity_routes(enabled: bool) -> AxumRouter<HostedState> {

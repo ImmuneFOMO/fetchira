@@ -65,6 +65,8 @@ impl Server {
             worker: None,
             subjects: Default::default(),
             socket_root: None,
+            scheduler: None,
+            activity: Default::default(),
             identity: None,
             settings: Default::default(),
             setup_token: Default::default(),

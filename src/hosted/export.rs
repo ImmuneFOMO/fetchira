@@ -236,7 +236,9 @@ pub(super) async fn download(st: HostedState, options: Options) -> Response {
         }
     };
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    let activity = st.activity.enter();
     let task = tokio::task::spawn_blocking(move || {
+        let _activity = activity;
         let mut output = Output { sender, bytes: 0 };
         let result = archive(&mut output, &path, &config);
         drop(snapshot);

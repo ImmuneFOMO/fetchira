@@ -132,3 +132,50 @@ and requires host TCP 53 reachability, plus a global host IPv6 address and route
 It also binds a
 host control listener on the fixture bridge at TCP 80. Do not run it alongside
 a production runtime.
+
+## Sleeping tenants
+
+Run `fetchira node-supervise /etc/fetchira/runtime.json` as root with
+`deploy/fetchira-node-supervisor.service`. The service stops running tenant
+containers on every supervisor startup, including after a restart. Startup fails if
+a tenant's stopped state cannot be confirmed. Provision tenants and
+keys with `node-tenant` first. Only the supervisor should start or stop tenants
+while the gateway is running.
+
+Set `FETCHIRA_SUPERVISOR_SOCKET=/run/fetchira-supervisor/control.sock` in both
+services. The containing directory must be root-owned and unwritable by other
+users. The root-owned socket admits only the configured `gateway_uid`, checked
+using Unix peer credentials; filesystem access alone grants no authority. Its
+line protocol accepts exactly `start ID`, `stop ID`, and `status ID`, each ending
+with a newline. Replies are `running`, `stopped`, a runtime status, `capacity`, or
+`error`. No runtime arguments or paths may be supplied through this protocol.
+
+`FETCHIRA_ACTIVE_CAP` overrides the supervisor's active tenant cap, with a
+maximum of 20. The default is floor((MemTotal − 3 GiB) / 256 MiB), bounded below
+by zero. At most two starts execute concurrently; each tenant's operations are
+serialized. Reservations count toward capacity while a start is in progress.
+A failed start keeps its capacity until inspection confirms that the container is absent or
+stopped. Unknown containers count conservatively; background reconciliation
+runs separately from new starts.
+
+In gateway socket-root mode, `FETCHIRA_SUPERVISOR_SOCKET` is required. The gateway
+must be able to list the socket root so it can resume idle tracking after restart.
+Authenticated, authorized member and owner settings requests can wake tenants.
+Revocation and internal status probes never wake them. Four requests per tenant
+may wait for readiness; the wait is bounded at ten seconds. Capacity triggers
+an attempt to stop the least recently requested idle tenant. Failures return
+503 with `Retry-After: 1`. A pending stop keeps the tenant unavailable even
+after a request times out. Every control exchange has a deadline. Before the
+first lease after gateway startup, or after an unknown stop outcome, the gateway
+reconciles through the supervisor's per-tenant gate. This waits behind queued
+stops before starting or reusing the worker. An absent or stopped container
+already satisfies a stop request.
+
+Set `FETCHIRA_IDLE_MINUTES` on the gateway to 5–15 (default 10). A scan every
+30 seconds stops workers whose authenticated request bodies, streams, exports
+and research jobs have finished and whose idle period exceeds this timeout.
+Refresh work does not extend that period. After the timeout plus 60 minutes
+without a gateway member request, the gateway stops the worker regardless of
+its reported state, even while a request, stream, export or research job is busy.
+A dedicated gateway-only `internal:status` scope grants
+only `GET /internal/status`, returning `busy` and `idle_seconds`.

@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const STATUS_PATH: &str = "/internal/status";
+pub(crate) const STATUS_SCOPE: &str = "internal:status";
+
 pub(crate) const REVOKE_PATH: &str = "/internal/revoke-subject";
 pub(crate) const REVOKE_SCOPE: &str = "internal:revoke-subject";
 
@@ -63,6 +66,11 @@ pub(crate) fn settings_path(path: &str) -> Option<(&str, &str)> {
 }
 
 pub(crate) fn allowed(method: &http::Method, path: &str, context: &Context) -> bool {
+    if context.scopes.iter().any(|s| s == STATUS_SCOPE) {
+        return context.scopes == [STATUS_SCOPE]
+            && *method == http::Method::GET
+            && path == STATUS_PATH;
+    }
     if context.scopes == [REVOKE_SCOPE] {
         return *method == http::Method::POST && path == REVOKE_PATH;
     }
@@ -311,6 +319,41 @@ pub(crate) async fn revoke(
     Ok(())
 }
 
+#[cfg(unix)]
+pub(crate) async fn status(
+    root: &Path,
+    tenant: &str,
+) -> anyhow::Result<crate::node::scheduler::Status> {
+    let context = Context {
+        tenant: tenant.into(),
+        subject: "status".into(),
+        role: "member".into(),
+        scopes: vec![STATUS_SCOPE.into()],
+        generation: 0,
+        request_id: format!("{:032x}", rand::random::<u128>()),
+        expires: chrono::Utc::now().timestamp() + 2,
+        credential: String::new(),
+        rpm: 0,
+        daily_limit: 0,
+        monthly_limit: 0,
+        concurrency_limit: 0,
+        tenant_concurrency_limit: 0,
+    };
+    let response = send(
+        root,
+        Request::builder().uri(STATUS_PATH).body(Body::empty())?,
+        &context,
+        CancellationToken::new(),
+        None,
+        CancellationToken::new(),
+    )
+    .await;
+    anyhow::ensure!(response.status().is_success(), "status unavailable");
+    Ok(serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024).await?,
+    )?)
+}
+
 #[derive(Clone)]
 pub(crate) struct Worker {
     pub tenant: String,
@@ -451,6 +494,12 @@ mod tests {
         }
         assert!(!allowed(&http::Method::POST, REVOKE_PATH, &ctx));
         let mut revocation = ctx.clone();
+        let mut status = ctx.clone();
+        assert!(!allowed(&http::Method::GET, STATUS_PATH, &status));
+        status.scopes = vec![STATUS_SCOPE.into()];
+        assert!(allowed(&http::Method::GET, STATUS_PATH, &status));
+        assert!(!allowed(&http::Method::POST, REVOKE_PATH, &status));
+        assert!(!allowed(&http::Method::POST, "/mcp", &status));
         revocation.scopes = vec![REVOKE_SCOPE.into()];
         assert!(allowed(&http::Method::POST, REVOKE_PATH, &revocation));
         assert!(!allowed(&http::Method::POST, "/mcp", &revocation));

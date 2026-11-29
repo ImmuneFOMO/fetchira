@@ -131,6 +131,10 @@ async fn run() -> anyhow::Result<()> {
     if std::env::args().nth(1).as_deref() == Some("node-tenant") {
         return fetchira::node::runtime::command(std::env::args().skip(2).collect());
     }
+    #[cfg(unix)]
+    if std::env::args().nth(1).as_deref() == Some("node-supervise") {
+        return fetchira::node::supervisor::command(std::env::args().skip(2).collect()).await;
+    }
     if std::env::args().nth(1).as_deref() == Some("node-unlock") {
         return fetchira::node::unlock::command(std::env::args().skip(2).collect()).await;
     }

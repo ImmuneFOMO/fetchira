@@ -13,9 +13,13 @@ use std::{
 struct Fixture {
     root: PathBuf,
     children: Vec<Child>,
+    supervisor: Option<tokio::task::JoinHandle<()>>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
+        if let Some(task) = &self.supervisor {
+            task.abort();
+        }
         for child in &mut self.children {
             let _ = child.kill();
             let _ = child.wait();
@@ -87,7 +91,22 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
     let mut fixture = Fixture {
         root,
         children: vec![],
+        supervisor: None,
     };
+    let control = tokio::net::UnixListener::bind(socket_root.join("control.sock")).unwrap();
+    fixture.supervisor = Some(tokio::spawn(async move {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        loop {
+            let (mut stream, _) = control.accept().await.unwrap();
+            let mut command = String::new();
+            BufReader::new(&mut stream)
+                .read_line(&mut command)
+                .await
+                .unwrap();
+            assert_eq!(command, "start tenant\n");
+            stream.write_all(b"running\n").await.unwrap();
+        }
+    }));
     let identity = Identity::open(
         &gateway_home.join("identity.db"),
         &"https://gateway.example".parse().unwrap(),
@@ -172,6 +191,10 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
         command(&gateway_home)
             .env("FETCHIRA_GATEWAY", "1")
             .env("FETCHIRA_TENANT_SOCKET_ROOT", &socket_root)
+            .env(
+                "FETCHIRA_SUPERVISOR_SOCKET",
+                socket_root.join("control.sock"),
+            )
             .env("FETCHIRA_BIND", format!("127.0.0.1:{port}"))
             .spawn()
             .unwrap(),
@@ -251,7 +274,24 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
             assert_eq!(response.status(), 403);
         }
     }
-    let mismatch = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"tenant":"sibling","subject":"owner","role":"owner","scopes":["mcp"],"generation":0,"request_id":"a".repeat(32),"expires":chrono::Utc::now().timestamp()+60,"credential":"owner"})).unwrap());
+    for scopes in [
+        json!(["mcp"]),
+        json!(["accounts:manage"]),
+        json!(["internal:status", "mcp"]),
+    ] {
+        let context = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"tenant":"tenant","subject":"owner","role":"owner","scopes":scopes,"generation":0,"request_id":"a".repeat(32),"expires":chrono::Utc::now().timestamp()+60,"credential":"owner","tenant_concurrency_limit":1})).unwrap());
+        assert_eq!(
+            direct
+                .get("http://worker/internal/status")
+                .header("x-fetchira-context", context)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+    }
+    let mismatch = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({"tenant":"sibling","subject":"owner","role":"owner","scopes":["mcp"],"generation":0,"request_id":"a".repeat(32),"expires":chrono::Utc::now().timestamp()+60,"credential":"owner","tenant_concurrency_limit":1})).unwrap());
     assert_eq!(
         direct
             .post("http://worker/mcp")

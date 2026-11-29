@@ -44,6 +44,8 @@ struct HostedAssets;
 #[derive(Clone)]
 struct HostedState {
     socket_root: Option<PathBuf>,
+    scheduler: Option<Arc<crate::node::scheduler::Scheduler>>,
+    activity: Arc<crate::node::scheduler::Activity>,
     worker: Option<crate::gateway::proxy::Worker>,
     subjects: Arc<crate::gateway::team::SubjectRegistry>,
     identity: Option<Arc<crate::gateway::identity::Identity>>,
@@ -143,6 +145,7 @@ struct HostedRequestLease {
     cancellation: CancellationToken,
     charged: Arc<std::sync::atomic::AtomicBool>,
     _subject: Option<crate::gateway::team::SubjectLease>,
+    _activity: crate::node::scheduler::Lease,
 }
 
 struct TenantLease(Arc<std::sync::atomic::AtomicUsize>);
@@ -327,7 +330,13 @@ async fn run_inner(
     } else {
         None
     };
+    let scheduler = socket_root
+        .clone()
+        .map(crate::node::scheduler::Scheduler::load)
+        .transpose()?;
     let state = HostedState {
+        scheduler,
+        activity: Default::default(),
         socket_root,
         worker: worker.clone(),
         subjects: Default::default(),
@@ -2294,6 +2303,24 @@ impl Drop for WorkerAudit {
 
 async fn authenticate(
     state: State<HostedState>,
+    req: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let lease = (state.worker.is_some()
+        && !matches!(
+            req.uri().path(),
+            "/internal/status" | "/healthz" | "/readyz" | "/internal/revoke-subject"
+        ))
+    .then(|| state.activity.enter());
+    let response = authenticate_tracked(state, req, next).await;
+    match lease {
+        Some(lease) => crate::node::scheduler::hold(response, lease),
+        None => response,
+    }
+}
+
+async fn authenticate_tracked(
+    state: State<HostedState>,
     mut req: Request<axum::body::Body>,
     next: Next,
 ) -> Response {
@@ -2385,6 +2412,9 @@ async fn authenticate_inner(
         if let Err(response) = transport::worker(&mut req, worker) {
             return response.into_response();
         }
+    }
+    if state.worker.is_some() && req.uri().path() == crate::gateway::proxy::STATUS_PATH {
+        return Json(state.activity.status()).into_response();
     }
     if state.worker.is_some() && req.uri().path() == crate::gateway::proxy::REVOKE_PATH {
         let context = req
@@ -2590,6 +2620,7 @@ async fn authenticate_inner(
         cancellation: cancellation.clone(),
         charged: charged.clone(),
         _subject: None,
+        _activity: state.activity.enter(),
     };
     let guard = cancellation.clone().drop_guard();
     if let Some(identity) = &state.identity {
@@ -3072,6 +3103,8 @@ mod tests {
     pub(super) fn test_state(store: Store) -> HostedState {
         HostedState {
             socket_root: None,
+            scheduler: None,
+            activity: Default::default(),
             worker: None,
             subjects: Default::default(),
             identity: None,
@@ -4379,6 +4412,8 @@ mod tests {
         let store = fresh_store("admin_setup").await;
         let state = HostedState {
             socket_root: None,
+            scheduler: None,
+            activity: Default::default(),
             worker: None,
             subjects: Default::default(),
             identity: None,

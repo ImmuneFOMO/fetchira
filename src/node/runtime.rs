@@ -41,7 +41,7 @@ pub struct Settings {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Tenant {
+pub(super) struct Tenant {
     slot: u32,
     plan: Plan,
 }
@@ -408,7 +408,7 @@ impl Settings {
         command
     }
 
-    fn record(&self, id: &str) -> Result<Tenant> {
+    pub(super) fn record(&self, id: &str) -> Result<Tenant> {
         self.allocation(false)?;
         ensure!(crate::gateway::proxy::valid_tenant(id), "invalid tenant ID");
         let tenant: Tenant =
@@ -711,6 +711,22 @@ impl Settings {
         self.container_status(id)
     }
 
+    pub(super) fn reconcile_status(&self, id: &str) -> Result<String> {
+        ensure!(crate::gateway::proxy::valid_tenant(id), "invalid tenant ID");
+        let _lock = self.tenant_lock(id)?;
+        if !self.data_root.join(id).join("tenant.json").try_exists()? {
+            let exists = output(
+                self.podman().args(["container", "exists", &Self::name(id)]),
+                &[],
+                std::time::Duration::from_secs(30),
+            )?;
+            ensure!(exists.status.code() == Some(1), "tenant state unknown");
+            return Ok("stopped".to_string());
+        }
+        self.record(id)?;
+        self.container_status(id)
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         let _lock = self.tenant_lock(id)?;
         let directory = self.data_root.join(id);
@@ -767,6 +783,10 @@ impl Settings {
             std::fs::remove_dir(directory)?;
             std::fs::File::open(&self.data_root)?.sync_all()?;
         }
+        self.policy()
+    }
+
+    pub(super) fn ensure_policy(&self) -> Result<()> {
         self.policy()
     }
 
