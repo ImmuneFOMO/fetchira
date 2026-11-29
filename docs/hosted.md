@@ -209,6 +209,14 @@ Set `FETCHIRA_PUBLIC_URL=https://mcp.example.com` in the server's environment an
 API-key authentication keeps its existing behavior. In Compose, pass the variable into the
 `fetchira` service's `environment` section as well as your environment file.
 
+Setting `FETCHIRA_PUBLIC_URL` turns on OAuth. Before exposing the server, pre-seed an
+admin password hash using `FETCHIRA_ADMIN_PASSWORD`, `FETCHIRA_ADMIN_PASSWORD_FILE`, or
+`admin-password` in the Fetchira home. If no password is configured, startup prints a
+one-time setup token to stderr. Supply it as `X-Fetchira-Setup-Token` on `POST /admin/setup`
+with JSON `{"password":"your-new-password"}`. Requests without the token are refused;
+a successful token check consumes it. Restart to get another token if setup was interrupted.
+Keep startup logs private. OAuth-off local bootstrap keeps its existing behavior.
+
 Your reverse proxy must pass `/mcp`, `/oauth/*` and `/.well-known/*` unchanged, forward
 `Authorization`, and bypass caching for all three. The server needs outbound HTTPS and DNS
 to fetch Client ID Metadata Documents. Redirects and non-public destination IPs are rejected.

@@ -457,6 +457,10 @@ impl Store {
         ] {
             sqlx::query(ddl).execute(&pool).await?;
         }
+        sqlx::query("ALTER TABLE oauth_pending ADD COLUMN subject TEXT")
+            .execute(&pool)
+            .await
+            .ok();
         sqlx::query("ALTER TABLE oauth_pending ADD COLUMN client_snapshot TEXT")
             .execute(&pool)
             .await

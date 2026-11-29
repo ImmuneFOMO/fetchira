@@ -62,6 +62,8 @@ impl Server {
             store.clone(),
         ))));
         let state = HostedState {
+            setup_token: Default::default(),
+            login: Default::default(),
             oauth: enabled.then(|| Arc::new(OAuthState::new(url.clone()))),
             router: shared_router.clone(),
             store: store.clone(),
@@ -1059,6 +1061,86 @@ async fn registration_cap_and_unused_pruning() {
             .await
             .unwrap(),
         1000
+    );
+}
+
+#[tokio::test]
+async fn shared_login_backoff_and_fifth_attempt_consent() {
+    let mut server = Server::new(true).await;
+    let mut statuses = Vec::new();
+    for _ in 0..5 {
+        let attempts = (0..8).map(|_| {
+            server
+                .client
+                .post(format!("{}/admin/login", server.url))
+                .json(&json!({"password":"wrong-password"}))
+                .send()
+        });
+        for response in futures_util::future::join_all(attempts).await {
+            statuses.push(response.unwrap().status());
+        }
+    }
+    assert!(statuses.contains(&StatusCode::TOO_MANY_REQUESTS));
+    assert!(statuses.iter().all(|status| matches!(
+        *status,
+        StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS
+    )));
+    let response = server
+        .client
+        .post(format!("{}/admin/login", server.url))
+        .json(&json!({"password":PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = server.register().await;
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    for _ in 0..4 {
+        assert_eq!(
+            server
+                .post(
+                    "/oauth/authorize",
+                    &[
+                        ("ticket", &ticket),
+                        ("csrf", &csrf),
+                        ("action", "login"),
+                        ("password", "wrong-password")
+                    ]
+                )
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let response = server
+        .post(
+            "/oauth/authorize",
+            &[
+                ("ticket", &ticket),
+                ("csrf", &csrf),
+                ("action", "login"),
+                ("password", PASSWORD),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    server.absorb(&response);
+    let csrf = hidden(&response.text().await.unwrap(), "csrf");
+    assert_eq!(
+        server
+            .post(
+                "/oauth/authorize",
+                &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")]
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
     );
 }
 

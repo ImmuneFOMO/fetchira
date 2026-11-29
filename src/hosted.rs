@@ -40,6 +40,8 @@ struct HostedAssets;
 #[derive(Clone)]
 struct HostedState {
     oauth: Option<Arc<oauth::OAuthState>>,
+    setup_token: Arc<tokio::sync::Mutex<Option<String>>>,
+    login: Arc<PasswordLogin>,
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
     store: Store,
     active: Arc<tokio::sync::Semaphore>,
@@ -49,6 +51,63 @@ struct HostedState {
     last_warm: Arc<tokio::sync::Mutex<Option<Instant>>>,
     home: PathBuf,
     db_path: String,
+}
+
+struct PasswordLogin {
+    permits: Arc<tokio::sync::Semaphore>,
+    failures: tokio::sync::Mutex<u32>,
+}
+
+impl Default for PasswordLogin {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(2)),
+            failures: Default::default(),
+        }
+    }
+}
+
+impl PasswordLogin {
+    async fn verify(&self, password: String, hash: String) -> Result<bool, Box<Response>> {
+        let permit = self.permits.clone().try_acquire_owned().map_err(|_| {
+            let mut response = (
+                StatusCode::TOO_MANY_REQUESTS,
+                "password verification busy; retry shortly",
+            )
+                .into_response();
+            response
+                .headers_mut()
+                .insert("retry-after", axum::http::HeaderValue::from_static("1"));
+            response
+        })?;
+        let (valid, permit) = tokio::task::spawn_blocking(move || {
+            (
+                password.len() <= 1024 && auth::verify_password(&password, &hash),
+                permit,
+            )
+        })
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "password verification failed",
+            )
+                .into_response()
+        })?;
+        let delay = {
+            let mut failures = self.failures.lock().await;
+            if valid {
+                *failures = 0;
+                Duration::ZERO
+            } else {
+                *failures = failures.saturating_add(1);
+                Duration::from_millis((25u64 << (*failures).min(6)).min(1000))
+            }
+        };
+        tokio::time::sleep(delay).await;
+        drop(permit);
+        Ok(valid)
+    }
 }
 
 /// Kept in the HTTP request extensions. RMCP moves those extensions into the JSON-RPC request,
@@ -153,7 +212,18 @@ async fn run_inner(
     let listener = tokio::net::TcpListener::bind(bind).await?;
     updates.startup_complete().await?;
     let shared_router = Arc::new(tokio::sync::RwLock::new(router.clone()));
+    let setup_token = if oauth.is_some() && admin_hash(home).is_none() {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
+        eprintln!("Fetchira one-time setup token: {token}");
+        Some(auth::hash_key(&token))
+    } else {
+        None
+    };
     let state = HostedState {
+        setup_token: Arc::new(tokio::sync::Mutex::new(setup_token)),
+        login: Default::default(),
         oauth,
         router: shared_router.clone(),
         store: store.clone(),
@@ -1508,7 +1578,11 @@ async fn admin_setup_status(State(st): State<HostedState>) -> Response {
     Json(json!({"configured": admin_hash(&st.home).is_some()})).into_response()
 }
 
-async fn admin_setup(State(st): State<HostedState>, Json(req): Json<LoginRequest>) -> Response {
+async fn admin_setup(
+    State(st): State<HostedState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<LoginRequest>,
+) -> Response {
     if admin_hash(&st.home).is_some() {
         return (StatusCode::CONFLICT, "admin password already set").into_response();
     }
@@ -1518,6 +1592,24 @@ async fn admin_setup(State(st): State<HostedState>, Json(req): Json<LoginRequest
             "admin password must be at least 12 characters",
         )
             .into_response();
+    }
+    if st.oauth.is_some() {
+        let supplied = headers
+            .get("x-fetchira-setup-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        let mut token = st.setup_token.lock().await;
+        if !token
+            .as_ref()
+            .is_some_and(|expected| auth::constant_time_eq(expected, &auth::hash_key(supplied)))
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                "one-time setup token required; see the server startup log",
+            )
+                .into_response();
+        }
+        *token = None;
     }
     let hash = match auth::hash_password(&req.password) {
         Ok(h) => h,
@@ -1536,8 +1628,10 @@ async fn admin_login(State(st): State<HostedState>, Json(req): Json<LoginRequest
     let Some(expected) = admin_hash(&st.home) else {
         return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
     };
-    if !auth::verify_password(&req.password, &expected) {
-        return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
+    match st.login.verify(req.password, expected).await {
+        Ok(true) => {}
+        Ok(false) => return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response(),
+        Err(response) => return *response,
     }
     issue_admin_session(&st, "login", req.remember).await
 }
@@ -2286,6 +2380,8 @@ mod tests {
     fn test_state(store: Store) -> HostedState {
         HostedState {
             oauth: None,
+            setup_token: Default::default(),
+            login: Default::default(),
             router: Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(
                 vec![],
                 store.clone(),
@@ -3306,6 +3402,8 @@ mod tests {
         let store = fresh_store("admin_setup").await;
         let state = HostedState {
             oauth: None,
+            setup_token: Default::default(),
+            login: Default::default(),
             router: Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(
                 vec![],
                 store.clone(),
@@ -3542,5 +3640,63 @@ proxy = "http://127.0.0.1:9"
 
         std::env::remove_var("FETCHIRA_MASTER_KEY");
         let _ = std::fs::remove_dir_all(&home);
+    }
+    #[tokio::test]
+    async fn public_bootstrap_requires_single_use_token() {
+        if env_admin_hash().is_some() {
+            return;
+        }
+        let home = unique_home("bootstrap_token");
+        let mut st = test_state(fresh_store("bootstrap_token").await);
+        st.home = home.clone();
+        st.oauth = Some(Arc::new(oauth::OAuthState::new("http://127.0.0.1".into())));
+        *st.setup_token.lock().await = Some(auth::hash_key("test-setup-token"));
+        let app = AxumRouter::new()
+            .route("/admin/setup", axum::routing::post(admin_setup))
+            .with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/admin/setup", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        for token in ["", "wrong"] {
+            let response = client
+                .post(&url)
+                .header("x-fetchira-setup-token", token)
+                .json(&json!({"password":"bootstrap-password"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert!(stored_admin_hash(&home).is_none());
+        }
+        let response = client
+            .post(&url)
+            .header("x-fetchira-setup-token", "test-setup-token")
+            .json(&json!({"password":"bootstrap-password"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(auth::verify_password(
+            "bootstrap-password",
+            &stored_admin_hash(&home).unwrap()
+        ));
+        assert!(st.setup_token.lock().await.is_none());
+        std::fs::remove_file(home.join("admin-password")).unwrap();
+        assert_eq!(
+            client
+                .post(&url)
+                .header("x-fetchira-setup-token", "test-setup-token")
+                .json(&json!({"password":"bootstrap-password"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        task.abort();
+        let _ = std::fs::remove_dir_all(home);
     }
 }

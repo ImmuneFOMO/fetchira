@@ -35,8 +35,6 @@ pub(super) struct OAuthState {
     registrations: tokio::sync::Mutex<(Instant, f64)>,
     refreshes: tokio::sync::Mutex<HashMap<String, (Instant, u32)>>,
     fetches: tokio::sync::Semaphore,
-    logins: Arc<tokio::sync::Semaphore>,
-    login_window: tokio::sync::Mutex<(Instant, u32)>,
 }
 
 impl OAuthState {
@@ -48,8 +46,6 @@ impl OAuthState {
             registrations: tokio::sync::Mutex::new((Instant::now(), 30.0)),
             refreshes: Default::default(),
             fetches: tokio::sync::Semaphore::new(8),
-            logins: Arc::new(tokio::sync::Semaphore::new(2)),
-            login_window: tokio::sync::Mutex::new((Instant::now(), 0)),
         }
     }
     fn resource(&self) -> String {
@@ -781,7 +777,7 @@ async fn consent_inner(
         .as_ref()
         .ok_or_else(|| StatusCode::NOT_FOUND.into_response())?;
     let ticket = auth::hash_key(&input.ticket);
-    let row = sqlx::query("SELECT * FROM oauth_pending WHERE id=? AND expires_at>? AND attempts<5")
+    let row = sqlx::query("SELECT * FROM oauth_pending WHERE id=? AND expires_at>?")
         .bind(&ticket)
         .bind(Utc::now().timestamp())
         .fetch_optional(st.store.pool())
@@ -824,37 +820,14 @@ async fn consent_inner(
         let Some(hash) = admin_hash(&st.home) else {
             return Err(Box::new(page(
                 StatusCode::UNAUTHORIZED,
-                "Set the admin password in /admin before connecting.".into(),
+                "The server owner must finish bootstrap using the one-time token from the server startup log.".into(),
             )));
         };
-        {
-            let mut window = oauth.login_window.lock().await;
-            if window.0.elapsed() >= Duration::from_secs(60) {
-                *window = (Instant::now(), 0);
-            }
-            if window.1 >= 20 {
-                return Err(Box::new(error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "temporarily_unavailable",
-                )));
-            }
-            window.1 += 1;
-        }
-        let permit = oauth
-            .logins
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable"))?;
         let updated = sqlx::query("UPDATE oauth_pending SET attempts=attempts+1 WHERE id=? AND attempts<5 AND session_hash IS NULL").bind(&ticket).execute(st.store.pool()).await.map_err(internal)?;
         if updated.rows_affected() != 1 {
             return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
         }
-        let valid = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            auth::verify_password(&password, &hash)
-        })
-        .await
-        .map_err(internal)?;
+        let valid = st.login.verify(password, hash).await?;
         if !valid {
             return Err(Box::new(page(
                 StatusCode::UNAUTHORIZED,
@@ -882,8 +855,10 @@ async fn consent_inner(
             return Err(Box::new(internal("session")));
         }
         let csrf = random();
-        let updated = sqlx::query("UPDATE oauth_pending SET session_hash=?,csrf_hash=? WHERE id=? AND session_hash IS NULL")
-            .bind(auth::hash_key(token)).bind(auth::hash_key(&csrf)).bind(&ticket).execute(st.store.pool()).await.map_err(internal)?;
+        let mut tx = st.store.pool().begin().await.map_err(internal)?;
+        let updated = sqlx::query("UPDATE oauth_pending SET session_hash=?,csrf_hash=?,subject='owner',attempts=0 WHERE id=? AND session_hash IS NULL")
+            .bind(auth::hash_key(token)).bind(auth::hash_key(&csrf)).bind(&ticket).execute(&mut *tx).await.map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         if updated.rows_affected() != 1 {
             return Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_request")));
         }
