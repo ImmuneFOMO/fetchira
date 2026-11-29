@@ -305,13 +305,49 @@ pub async fn call_tool(
 ) -> anyhow::Result<CallToolResult> {
     verify(cfg).await?;
     let client = ().serve(transport(cfg)?).await.context("remote MCP handshake failed")?;
-    let result = client
-        .peer()
-        .call_tool(CallToolRequestParams::new(name.to_string()).with_arguments(arguments))
-        .await
-        .context("remote MCP tool call failed");
+    let result = blocking_tool(
+        client.peer(),
+        CallToolRequestParams::new(name.to_string()).with_arguments(arguments),
+    )
+    .await
+    .context("remote MCP tool call failed");
     let _ = client.cancel().await;
     result
+}
+
+async fn blocking_tool(
+    peer: &Peer<RoleClient>,
+    mut request: CallToolRequestParams,
+) -> Result<CallToolResult, ServiceError> {
+    loop {
+        let research = request.name == "deep_research";
+        let reply = peer.call_tool(request).await?;
+        match poll_request(research, &reply) {
+            Some(next) => request = next,
+            None => return Ok(reply),
+        }
+    }
+}
+
+fn poll_request(research: bool, reply: &CallToolResult) -> Option<CallToolRequestParams> {
+    if !research || reply.is_error == Some(true) {
+        return None;
+    }
+    let session = reply
+        .meta
+        .as_ref()?
+        .0
+        .get("fetchira/research_session")?
+        .as_str()
+        .filter(|session| session.starts_with("research:"))?;
+    Some(
+        CallToolRequestParams::new("deep_research").with_arguments(
+            serde_json::json!({"session": session})
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+        ),
+    )
 }
 
 /// Validate a prospective remote configuration before persisting it.
@@ -367,6 +403,44 @@ struct StdioBridge {
     home: PathBuf,
 }
 
+impl StdioBridge {
+    async fn forward(
+        &self,
+        request: ClientRequest,
+        ct: &CancellationToken,
+    ) -> Result<ServerResult, ErrorData> {
+        let request = self
+            .peer
+            .send_cancellable_request(request, Default::default())
+            .await
+            .map_err(remote_error)?;
+        let id = request.id.clone();
+        let token = self.client.cancellation(&id);
+        let cancellation = token.clone().drop_guard();
+        let cancelled = async {
+            tokio::select! {
+                _ = ct.cancelled() => "request cancelled",
+                _ = crate::instances::forced(&self.home) => crate::instances::UPDATING,
+            }
+        };
+        let result = tokio::select! { biased;
+            reason = cancelled => {
+                token.cancel();
+                let _ = self.peer.notify_cancelled(rmcp::model::CancelledNotificationParam { request_id: id, reason: Some(reason.into()) }).await;
+                return Err(ErrorData::internal_error(reason, None));
+            },
+            result = request.await_response() => result,
+        };
+        drop(cancellation);
+        self.client
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&id);
+        result.map_err(remote_error)
+    }
+}
+
 impl Service<RoleServer> for StdioBridge {
     async fn handle_request(
         &self,
@@ -390,35 +464,17 @@ impl Service<RoleServer> for StdioBridge {
             }
             _ => None,
         };
-        let request = self
-            .peer
-            .send_cancellable_request(request, Default::default())
-            .await
-            .map_err(remote_error)?;
-        let id = request.id.clone();
-        let token = self.client.cancellation(&id);
-        let cancellation = token.clone().drop_guard();
-        let cancelled = async {
-            tokio::select! {
-                _ = context.ct.cancelled() => "request cancelled",
-                _ = crate::instances::forced(home) => crate::instances::UPDATING,
-            }
+        let mut request = request;
+        let result = loop {
+            let research = matches!(&request, ClientRequest::CallToolRequest(call) if call.params.name == "deep_research");
+            let result = self.forward(request, &context.ct).await?;
+            let next = match &result {
+                ServerResult::CallToolResult(reply) => poll_request(research, reply),
+                _ => None,
+            };
+            let Some(next) = next else { break result };
+            request = ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(next));
         };
-        let result = tokio::select! { biased;
-            reason = cancelled => {
-                token.cancel();
-                let _ = self.peer.notify_cancelled(rmcp::model::CancelledNotificationParam { request_id: id, reason: Some(reason.into()) }).await;
-                return Err(ErrorData::internal_error(reason, None));
-            },
-            result = request.await_response() => result,
-        };
-        drop(cancellation);
-        self.client
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
-        let result = result.map_err(remote_error)?;
         Ok(match (image_path, result) {
             (Some(path), ServerResult::CallToolResult(result)) => {
                 ServerResult::CallToolResult(materialize_remote_artifacts(result, Some(path)))

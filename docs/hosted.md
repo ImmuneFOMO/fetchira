@@ -2,7 +2,11 @@
 
 [Home](../README.md) · [Local setup](setup.md) · [CLI](cli.md) · [Configuration](configuration.md)
 
-Hosted mode runs the same router and MCP tools as local stdio, but exposes them at one private HTTPS endpoint. The `/mcp` endpoint is stateless: it issues no `Mcp-Session-Id`, and GET/DELETE return 405. POST responses use SSE with 15-second keep-alives for long calls; disconnecting cancels the call. rmcp currently ignores stateless cancellation notifications, so close the connection to cancel. Tool-list changes are fetched with `tools/list`.
+Hosted mode runs the same router and MCP tools as local stdio, but exposes them at one private HTTPS endpoint. The `/mcp` endpoint is stateless: it issues no `Mcp-Session-Id`, and GET/DELETE return 405. POST responses use SSE with 15-second keep-alives for long calls; disconnecting cancels the call except hosted deep research. rmcp currently ignores stateless cancellation notifications, so close the connection to cancel. Tool-list changes are fetched with `tools/list`.
+
+Hosted `deep_research` waits up to 45 seconds, then returns a `session` job token. Call `deep_research` again with that token to wait for the result. Jobs continue after disconnects and hold their concurrency permits until completion; each key may run at most two jobs (its configured concurrency limit also applies). Polls remain available when that key's slots are occupied. Provider plan/approval sessions still work: a finished job returns the provider's session for the next step. Local stdio and CLI research remain blocking; the local hosted bridge and remote CLI poll jobs internally.
+
+Research payloads are excluded from debug capture even when enabled. Job results stay in this instance's SQLite database, accessible only to the API key that started them, and expire 24 hours after completion. Cleanup runs every minute. Restarting marks unfinished jobs interrupted. Normal updates wait for jobs; forced updates interrupt them before backing up the database.
 
 Setting `FETCHIRA_PUBLIC_URL=https://host[:port]` turns on OAuth and restricts MCP Host headers to that hostname and loopback hosts. Without it, Host validation remains open for compatibility. Browser Origins must match that exact public origin, or a loopback HTTP(S) origin when unset; requests without Origin are accepted.
 

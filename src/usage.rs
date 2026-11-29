@@ -417,6 +417,15 @@ impl Store {
         sqlx::query("CREATE INDEX IF NOT EXISTS oauth_token_expiry ON oauth_token(expires_at)")
             .execute(&pool)
             .await?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS research_job (
+            id TEXT PRIMARY KEY, api_key_id TEXT NOT NULL, provider TEXT NOT NULL,
+            status TEXT NOT NULL, created_at INTEGER NOT NULL, finished_at INTEGER,
+            result TEXT, error TEXT
+        )",
+        )
+        .execute(&pool)
+        .await?;
         if bump {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {SCHEMA}"
@@ -425,6 +434,54 @@ impl Store {
             .await?;
         }
         Ok(Self { pool })
+    }
+
+    pub(crate) async fn recover_research_jobs(&self) -> Result<()> {
+        sqlx::query("UPDATE research_job SET status = 'failed', error = 'Research interrupted by server restart; start a new deep_research call.', finished_at = ? WHERE status = 'running'")
+            .bind(Utc::now().timestamp()).execute(&self.pool).await?;
+        self.cleanup_research_jobs().await
+    }
+
+    pub(crate) async fn cleanup_research_jobs(&self) -> Result<()> {
+        sqlx::query("DELETE FROM research_job WHERE finished_at <= ?")
+            .bind(Utc::now().timestamp() - 86400)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn create_research_job(
+        &self,
+        id: &str,
+        key: &str,
+        provider: &str,
+    ) -> Result<bool> {
+        let inserted = sqlx::query("INSERT INTO research_job (id,api_key_id,provider,status,created_at) SELECT ?,?,?,'running',? WHERE (SELECT COUNT(*) FROM research_job WHERE api_key_id = ? AND status = 'running') < 2")
+            .bind(id).bind(key).bind(provider).bind(Utc::now().timestamp()).bind(key)
+            .execute(&self.pool).await?;
+        Ok(inserted.rows_affected() == 1)
+    }
+
+    pub(crate) async fn finish_research_job(
+        &self,
+        id: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query("UPDATE research_job SET status = ?, result = ?, error = ?, finished_at = ? WHERE id = ? AND status = 'running'")
+            .bind(if error.is_some() { "failed" } else { "done" }).bind(result).bind(error)
+            .bind(Utc::now().timestamp()).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn research_job(
+        &self,
+        id: &str,
+        key: &str,
+    ) -> Result<Option<(String, Option<String>, Option<String>)>> {
+        Ok(sqlx::query_as("SELECT status,result,error FROM research_job WHERE id = ? AND api_key_id = ? AND (finished_at IS NULL OR finished_at > ?)")
+            .bind(id).bind(key).bind(Utc::now().timestamp() - 86400)
+            .fetch_optional(&self.pool).await?)
     }
 
     pub async fn save_api_key(&self, key: &auth::ApiKey, name: &str) -> Result<()> {
@@ -1670,6 +1727,67 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use tokio::sync::Barrier;
+
+    #[tokio::test]
+    async fn research_restart_persistence_and_ttl() {
+        let path = std::env::temp_dir().join(format!(
+            "fetchira_research_restart_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        assert!(store
+            .create_research_job("running", "owner", "exa")
+            .await
+            .unwrap());
+        assert!(store
+            .create_research_job("done", "owner", "exa")
+            .await
+            .unwrap());
+        store
+            .finish_research_job("done", Some("private report"), None)
+            .await
+            .unwrap();
+        store.close().await;
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        store.recover_research_jobs().await.unwrap();
+        let interrupted = store
+            .research_job("running", "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(interrupted.0, "failed");
+        assert!(interrupted.2.unwrap().contains("interrupted"));
+        assert_eq!(
+            store
+                .research_job("done", "owner")
+                .await
+                .unwrap()
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("private report")
+        );
+        assert!(store
+            .research_job("done", "foreign")
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query("UPDATE research_job SET finished_at = ? WHERE id = 'done'")
+            .bind(Utc::now().timestamp() - 86401)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store.research_job("done", "owner").await.unwrap().is_none());
+        store.cleanup_research_jobs().await.unwrap();
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM research_job WHERE id = 'done'")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        store.close().await;
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn schema_version_asset_matches_const() {

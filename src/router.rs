@@ -526,7 +526,10 @@ impl Router {
                         .await;
                 }
                 let mut debug_id = None;
-                if let Some(retention) = self.debug {
+                if let Some(retention) = self
+                    .debug
+                    .filter(|_| cap != Capability::DeepResearch || hosted_request.is_none())
+                {
                     let err = res.as_ref().err().map(|e| e.to_string());
                     let req = describe_input(cap, input);
                     debug_id = self
@@ -1949,6 +1952,62 @@ mod tests {
         assert!(!image_error_can_failover(&Error::rate_limit(
             "chatgpt_web: wait before retrying"
         )));
+    }
+
+    #[tokio::test]
+    async fn hosted_research_never_captures_payloads() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({"output":{"content":"private report"}})),
+            )
+            .mount(&server)
+            .await;
+        let path = std::env::temp_dir().join(format!(
+            "fetchira_research_capture_{}_{}.db",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        let mut router = Router::from_parts(
+            vec![Bucket {
+                provider: Provider::with_base(ProviderKind::Exa, server.uri()),
+                conn: Conn::Api(reqwest::Client::new()),
+                key: "test".into(),
+                label: "exa".into(),
+                quota: 100,
+                reset: Reset::Monthly,
+                dr_quota: 100,
+                dr_reset: Reset::Monthly,
+                pinned: true,
+                dr_pinned: true,
+                proxy: None,
+            }],
+            store.clone(),
+        );
+        router.debug = Some(24);
+        let input = Input {
+            query: Some("private question".into()),
+            ..Default::default()
+        };
+        let reply = crate::usage::HOSTED_REQUEST_ID
+            .scope(
+                "request".into(),
+                router.call(Capability::DeepResearch, &input, Some(ProviderKind::Exa)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.text, "private report");
+        assert!(store.recent_debug(10).await.unwrap().is_empty());
+        router
+            .call(Capability::DeepResearch, &input, Some(ProviderKind::Exa))
+            .await
+            .unwrap();
+        assert_eq!(store.recent_debug(10).await.unwrap().len(), 1);
+        store.close().await;
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

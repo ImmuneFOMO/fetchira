@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{auth, cli, config, mcp::Fetchira, router::Router, usage::Store};
 
 mod oauth;
+pub(crate) mod research;
 
 pub const PROTOCOL_VERSION: &str = "1";
 
@@ -59,7 +60,7 @@ struct HostedRequestLease {
     started: Instant,
     status: Option<tokio::sync::oneshot::Receiver<u16>>,
     _global: Option<tokio::sync::OwnedSemaphorePermit>,
-    _key: tokio::sync::OwnedSemaphorePermit,
+    _key: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Drop for HostedRequestLease {
@@ -129,6 +130,7 @@ async fn run_inner(
     let db_path = config::resolve_db(home, &cfg.db_path);
     crate::hosted_update::check_database(&db_path).await?;
     let store = Store::open(&db_path).await?;
+    store.recover_research_jobs().await?;
     let router = Arc::new(Router::build(cfg, store.clone()).await?);
     let listener = tokio::net::TcpListener::bind(bind).await?;
     updates.startup_complete().await?;
@@ -161,6 +163,7 @@ async fn run_inner(
             loop {
                 interval.tick().await;
                 background_work(&state, async {
+                    let _ = state.store.cleanup_research_jobs().await;
                     if state.oauth.is_some() {
                         let _ = oauth::cleanup(&state.store).await;
                     }
@@ -2025,19 +2028,40 @@ async fn authenticate(
             .clone()
     };
     let key_permit = match key_sem.try_acquire_owned() {
-        Ok(p) => p,
+        Ok(p) => Some(p),
         Err(_) => {
-            let _ = state.store.cancel_request(&request_id, &key.id).await;
-            if let Some(response) = forward_cancellation(req, next).await {
-                return response;
+            let (parts, body) = req.into_parts();
+            let bytes = match axum::body::to_bytes(body, 64 * 1024).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let _ = state.store.cancel_request(&request_id, &key.id).await;
+                    return rate_limited("API key concurrency limit exceeded", 1, Some(quota));
+                }
+            };
+            let poll = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .is_some_and(|call| {
+                    call["method"] == "tools/call"
+                        && call["params"]["name"] == "deep_research"
+                        && call["params"]["arguments"]["session"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("research:"))
+                });
+            req = Request::from_parts(parts, axum::body::Body::from(bytes));
+            if !poll {
+                let _ = state.store.cancel_request(&request_id, &key.id).await;
+                if let Some(response) = forward_cancellation(req, next).await {
+                    return response;
+                }
+                return rate_limited("API key concurrency limit exceeded", 1, Some(quota));
             }
-            return rate_limited("API key concurrency limit exceeded", 1, Some(quota));
+            None
         }
     };
     let _ = state.store.touch_api_key(&key.id).await;
     let started = Instant::now();
     let (status_tx, status_rx) = tokio::sync::oneshot::channel();
-    req.extensions_mut().insert(Arc::new(HostedRequestLease {
+    let lease = Arc::new(HostedRequestLease {
         store: state.store.clone(),
         request_id: request_id.clone(),
         key_id: key.id.clone(),
@@ -2045,7 +2069,12 @@ async fn authenticate(
         status: Some(status_rx),
         _global: Some(global_permit),
         _key: key_permit,
-    }));
+    });
+    req.extensions_mut().insert(research::Context {
+        lease: lease.clone(),
+        cancellation: state.updates.token().await,
+    });
+    req.extensions_mut().insert(lease);
     let response = crate::usage::HOSTED_REQUEST_ID
         .scope(request_id.clone(), next.run(req))
         .await;
@@ -2435,6 +2464,259 @@ mod tests {
                 "{host} {origin:?}"
             );
         }
+        server.abort();
+    }
+
+    async fn research_server(
+        delay: Duration,
+        concurrency: i64,
+    ) -> (
+        String,
+        auth::ApiKey,
+        HostedState,
+        tokio::task::JoinHandle<()>,
+        wiremock::MockServer,
+    ) {
+        use crate::{
+            config::Reset,
+            providers::{Provider, ProviderKind},
+            router::{Bucket, Conn},
+        };
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let provider = MockServer::start().await;
+        Mock::given(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(delay)
+                    .set_body_json(json!({"output":{"content":"durable report"}})),
+            )
+            .mount(&provider)
+            .await;
+        let store = fresh_store("research").await;
+        let key = auth::generate_key("research", [auth::Scope::Mcp]).unwrap();
+        store
+            .save_api_key_with_limits(&key, "test", 1000, 0, 0, concurrency, None)
+            .await
+            .unwrap();
+        let state = test_state(store.clone());
+        *state.router.write().await = Arc::new(Router::from_parts(
+            vec![Bucket {
+                provider: Provider::with_base(ProviderKind::Exa, provider.uri()),
+                conn: Conn::Api(reqwest::Client::new()),
+                key: "test".into(),
+                label: "research-exa".into(),
+                quota: 100,
+                reset: Reset::Monthly,
+                dr_quota: 100,
+                dr_reset: Reset::Monthly,
+                pinned: true,
+                dr_pinned: true,
+                proxy: None,
+            }],
+            store,
+        ));
+        let shared = state.router.clone();
+        let mcp = StreamableHttpService::new(
+            move || Ok(Fetchira::new_shared(shared.clone())),
+            Arc::new(LocalSessionManager::default()),
+            mcp_http_config(CancellationToken::new(), None),
+        );
+        let app = axum::Router::new()
+            .route("/version", get(|| async { Json(json!({"server_version":env!("CARGO_PKG_VERSION"), "protocol_version":PROTOCOL_VERSION, "schema_version":crate::usage::SCHEMA})) }))
+            .route("/auth/check", get(auth_check))
+            .route("/remote/check", get(remote_check))
+            .nest_service("/mcp", mcp)
+            .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (url, key, state, server, provider)
+    }
+
+    async fn research_call(url: &str, key: &str, args: serde_json::Value) -> serde_json::Value {
+        let text = mcp_post(&reqwest::Client::new(), url, key,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deep_research","arguments":args}}))
+            .send().await.unwrap().text().await.unwrap();
+        serde_json::from_str(
+            text.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn research_session(reply: &serde_json::Value) -> String {
+        reply["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .split('"')
+            .nth(1)
+            .unwrap()
+            .to_string()
+    }
+
+    async fn research_idle(state: &HostedState) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while state.active.available_permits() != 64 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn research_slow_poll_ownership_and_permits() {
+        let (url, key, state, server, _provider) =
+            research_server(Duration::from_millis(400), 1).await;
+        let reply = research_call(
+            &url,
+            &key.plaintext,
+            json!({"query":"question", "provider":"exa"}),
+        )
+        .await;
+        let session = research_session(&reply);
+        assert_eq!(state.active.available_permits(), 63);
+        let pending = research_call(&url, &key.plaintext, json!({"session":session})).await;
+        assert_eq!(research_session(&pending), session);
+        let foreign = auth::generate_key("foreign", [auth::Scope::Mcp]).unwrap();
+        state.store.save_api_key(&foreign, "foreign").await.unwrap();
+        let denied = research_call(&url, &foreign.plaintext, json!({"session":session})).await;
+        let unknown = research_call(
+            &url,
+            &foreign.plaintext,
+            json!({"session":"research:unknown"}),
+        )
+        .await;
+        assert_eq!(denied["error"], unknown["error"]);
+        research_idle(&state).await;
+        let done = research_call(&url, &key.plaintext, json!({"session":session})).await;
+        assert_eq!(done["result"]["content"][0]["text"], "durable report");
+        assert_eq!(
+            state.key_active.lock().await[&key.id].available_permits(),
+            1
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn research_remote_cli_waits_for_report() {
+        let (url, key, state, server, _provider) =
+            research_server(Duration::from_millis(400), 1).await;
+        let mut cfg = config::Config::default();
+        cfg.remote.endpoint = Some(url);
+        cfg.remote.api_key = Some(key.plaintext);
+        let reply = crate::remote::call_tool(
+            &cfg,
+            "deep_research",
+            json!({"query":"question", "provider":"exa"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reply.content[0].raw.as_text().unwrap().text,
+            "durable report"
+        );
+        research_idle(&state).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn research_fast_inline_and_key_cap() {
+        let (url, key, state, server, _provider) = research_server(Duration::ZERO, 4).await;
+        let reply = research_call(
+            &url,
+            &key.plaintext,
+            json!({"query":"question", "provider":"exa"}),
+        )
+        .await;
+        assert_eq!(reply["result"]["content"][0]["text"], "durable report");
+        research_idle(&state).await;
+        server.abort();
+        let (url, key, state, server, _provider) = research_server(Duration::from_secs(2), 4).await;
+        for _ in 0..2 {
+            let reply = research_call(
+                &url,
+                &key.plaintext,
+                json!({"query":"question", "provider":"exa"}),
+            )
+            .await;
+            assert!(research_session(&reply).starts_with("research:"));
+        }
+        let denied = research_call(
+            &url,
+            &key.plaintext,
+            json!({"query":"question", "provider":"exa"}),
+        )
+        .await;
+        assert!(denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Two research jobs"));
+        research_idle(&state).await;
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn research_disconnect_survives_and_forced_update_interrupts() {
+        let (url, key, state, server, provider) =
+            research_server(Duration::from_millis(400), 1).await;
+        let response = mcp_post(&reqwest::Client::new(), &url, &key.plaintext,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deep_research","arguments":{"query":"question","provider":"exa"}}}))
+            .send().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while provider.received_requests().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(response);
+        assert_eq!(state.active.available_permits(), 63);
+        research_idle(&state).await;
+        let attempts = state
+            .store
+            .recent_requests(Some(&key.id), 10)
+            .await
+            .unwrap();
+        assert!(attempts
+            .iter()
+            .any(|r| r["attempts"].as_i64().unwrap_or(0) > 0));
+        assert!(state
+            .store
+            .recent_routes(10)
+            .await
+            .unwrap()
+            .iter()
+            .any(|r| r.status == 200 && r.capability == "deep_research"));
+        server.abort();
+        let (url, key, state, server, _provider) =
+            research_server(Duration::from_secs(10), 1).await;
+        let reply = research_call(
+            &url,
+            &key.plaintext,
+            json!({"query":"question", "provider":"exa"}),
+        )
+        .await;
+        let session = research_session(&reply);
+        let barrier = crate::hosted_update::drain(state.active.clone(), &state.updates, true)
+            .await
+            .unwrap();
+        let row = state
+            .store
+            .research_job(session.strip_prefix("research:").unwrap(), &key.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.0, "failed");
+        assert!(row.2.unwrap().contains("interrupted"));
+        drop(barrier);
         server.abort();
     }
 

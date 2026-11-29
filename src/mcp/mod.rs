@@ -75,7 +75,7 @@ pub struct SearchArgs {
     /// Maximum number of results (default 5, capped at 20).
     pub max_results: Option<u32>,
     /// Resume token from a previous web-provider result; continues that conversation
-    /// on the same provider. Web providers only.
+    /// on the same provider. Hosted deep research also returns a job token here.
     pub session: Option<String>,
     /// Web-provider model and/or thinking level. Available names and levels
     /// are documented by usage for that provider; omission uses its default. Ignored by the API providers.
@@ -209,7 +209,7 @@ impl Fetchira {
         })
     }
 
-    async fn run(
+    pub(crate) async fn run(
         &self,
         cap: Capability,
         input: Input,
@@ -416,7 +416,7 @@ impl Fetchira {
 
     #[tool(
         title = "Deep research",
-        description = "Deep research over multiple sources (parallel, exa, tavily, tinyfish, linkup, you, gemini_web, grok_web, chatgpt_web); may take minutes. gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there). Knobs: `topic`, `recency`, `domains`, `depth` (\"deep\" is slower/pricier). Provider-specific extras are documented by usage(provider=…).",
+        description = "Deep research over multiple sources (parallel, exa, tavily, tinyfish, linkup, you, gemini_web, grok_web, chatgpt_web); may take minutes. Hosted HTTP returns a job `session` after 45 seconds; call deep_research with that session to poll. gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there). Knobs: `topic`, `recency`, `domains`, `depth` (\"deep\" is slower/pricier). Provider-specific extras are documented by usage(provider=…).",
         annotations(
             title = "Deep research",
             read_only_hint = false,
@@ -430,6 +430,21 @@ impl Fetchira {
         Parameters(args): Parameters<ResearchArgs>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
+        let hosted = context
+            .extensions
+            .get::<http::request::Parts>()
+            .and_then(|parts| parts.extensions.get::<crate::hosted::research::Context>())
+            .cloned();
+        if let Some(hosted) = &hosted {
+            if let Some(id) = args
+                .base
+                .session
+                .as_deref()
+                .and_then(|s| s.strip_prefix("research:"))
+            {
+                return hosted.poll(id).await;
+            }
+        }
         let (forced, session) = route(args.base.provider, args.base.session.clone())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let mut input = search_input(args.base, session);
@@ -441,6 +456,17 @@ impl Fetchira {
             input.query.is_some(),
         )
         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+        if let Some(hosted) = hosted {
+            validate_file_input(&input.file, true)?;
+            let service = Self::new_shared(self.router.clone());
+            return hosted
+                .start(forced.map_or("auto", |p| p.as_str()), async move {
+                    service
+                        .run(Capability::DeepResearch, input, forced, false, false)
+                        .await
+                })
+                .await;
+        }
         self.run_http(context, Capability::DeepResearch, input, forced)
             .await
     }
@@ -807,6 +833,11 @@ fn client_tools(tools: Vec<Tool>, http: bool, openai: bool, images: bool) -> Vec
             }
             if let Some(depth) = Arc::make_mut(&mut t.input_schema).get_mut("properties").and_then(|p| p.get_mut("depth")) {
                 depth["description"] = "Research depth: standard (default) or deep; deep research may take longer.".into();
+            }
+        }
+        if http && t.name == "deep_research" {
+            if let Some(props) = Arc::make_mut(&mut t.input_schema).get_mut("properties").and_then(serde_json::Value::as_object_mut) {
+                props.entry("session").or_insert_with(|| serde_json::json!({"type":"string","description":"Hosted research job token returned by an earlier call; pass it to poll."}));
             }
         }
         if http && openai {
@@ -1590,6 +1621,22 @@ mod tests {
             panic!("expected session text");
         };
         assert!(text.text.contains("⟦session: steel:test"));
+    }
+
+    #[test]
+    fn hosted_research_always_advertises_poll_sessions() {
+        let tools = || setup_tools(Fetchira::tool_router().list_all(), &[]);
+        let local = client_tools(tools(), false, false, false);
+        let hosted = client_tools(tools(), true, false, false);
+        let schema = |tools: Vec<Tool>| {
+            tools
+                .into_iter()
+                .find(|t| t.name == "deep_research")
+                .unwrap()
+                .input_schema
+        };
+        assert!(schema(local)["properties"].get("session").is_none());
+        assert!(schema(hosted)["properties"].get("session").is_some());
     }
 
     #[test]
