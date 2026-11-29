@@ -483,26 +483,56 @@ fn env_secret(name: &str) -> Option<String> {
         .get(name, |name| std::env::var(name).ok())
 }
 
-pub fn public_url() -> anyhow::Result<Option<reqwest::Url>> {
-    let Some(value) = std::env::var_os("FETCHIRA_PUBLIC_URL") else {
-        return Ok(None);
-    };
-    let url = reqwest::Url::parse(&value.to_string_lossy())?;
-    anyhow::ensure!(
-        url.scheme() == "https"
-            && url.host_str().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none(),
-        "FETCHIRA_PUBLIC_URL must be https://host[:port]"
-    );
-    Ok(Some(url))
+pub fn public_url() -> Result<Option<reqwest::Url>> {
+    env_secret("FETCHIRA_PUBLIC_URL")
+        .map(|url| validate_public_url(&url))
+        .transpose()
+}
+
+fn validate_public_url(raw: &str) -> Result<reqwest::Url> {
+    let url = reqwest::Url::parse(raw)
+        .map_err(|_| Error::Config("FETCHIRA_PUBLIC_URL must be an HTTPS origin".into()))?;
+    let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !(url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || url.path() != "/"
+    {
+        return Err(Error::Config(
+            "FETCHIRA_PUBLIC_URL must be an HTTPS origin (HTTP is allowed on loopback)".into(),
+        ));
+    }
+    Ok(url)
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oauth_public_origin_validation() {
+        for url in [
+            "https://mcp.example.com",
+            "https://mcp.example.com/",
+            "http://127.0.0.1:3000",
+            "http://localhost:3000",
+            "http://[::1]:3000",
+        ] {
+            assert!(super::validate_public_url(url).is_ok(), "{url}");
+        }
+        for url in [
+            "http://mcp.example.com",
+            "https://user:password@mcp.example.com",
+            "https://mcp.example.com/path",
+            "https://mcp.example.com?query",
+            "https://mcp.example.com#fragment",
+            "",
+        ] {
+            assert!(super::validate_public_url(url).is_err(), "{url}");
+        }
+    }
+
     use super::*;
 
     #[test]

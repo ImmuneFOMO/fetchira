@@ -27,6 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{auth, cli, config, mcp::Fetchira, router::Router, usage::Store};
 
+mod oauth;
+
 pub const PROTOCOL_VERSION: &str = "1";
 
 #[derive(RustEmbed)]
@@ -36,6 +38,7 @@ struct HostedAssets;
 
 #[derive(Clone)]
 struct HostedState {
+    oauth: Option<Arc<oauth::OAuthState>>,
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
     store: Store,
     active: Arc<tokio::sync::Semaphore>,
@@ -117,6 +120,9 @@ async fn run_inner(
 ) -> anyhow::Result<()> {
     updates.validate_startup().await?;
     let public_url = config::public_url()?;
+    let oauth = public_url
+        .as_ref()
+        .map(|url| Arc::new(oauth::OAuthState::new(url.origin().ascii_serialization())));
     crate::web::require_browser()?;
     let config_path = home.join("fetchira.toml");
     let cfg = config::load_hosted(&config_path)?;
@@ -128,6 +134,7 @@ async fn run_inner(
     updates.startup_complete().await?;
     let shared_router = Arc::new(tokio::sync::RwLock::new(router.clone()));
     let state = HostedState {
+        oauth,
         router: shared_router.clone(),
         store: store.clone(),
         active: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -147,6 +154,22 @@ async fn run_inner(
         });
     }
 
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                background_work(&state, async {
+                    if state.oauth.is_some() {
+                        let _ = oauth::cleanup(&state.store).await;
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
     let cancellation = CancellationToken::new();
     let http_config = mcp_http_config(cancellation.clone(), state.public_url.as_ref());
     let mcp = StreamableHttpService::new(
@@ -159,6 +182,7 @@ async fn run_inner(
     );
     let version = env!("CARGO_PKG_VERSION");
     let app = AxumRouter::new()
+        .merge(oauth::routes(state.oauth.is_some()))
         .route("/", get(|| async {
             axum::response::Redirect::temporary("/admin")
         }))
@@ -744,12 +768,9 @@ async fn admin_provider_key(
     headers: axum::http::HeaderMap,
     Json(req): Json<ProviderKeyRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     if req.provider.is_web() {
         return (
@@ -798,12 +819,9 @@ async fn admin_provider_session(
     headers: axum::http::HeaderMap,
     Json(req): Json<ProviderSessionRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     let cfg = config::load_hosted(&st.home.join("fetchira.toml"));
     let existing = cfg.as_ref().ok().and_then(|c| {
@@ -887,12 +905,9 @@ async fn admin_account_remove(
     headers: axum::http::HeaderMap,
     Json(req): Json<HostedLabelRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     match cli::remove_account(&st.home, &req.label).await {
         Ok(()) => {
@@ -914,12 +929,9 @@ async fn admin_account_rename(
     headers: axum::http::HeaderMap,
     Json(req): Json<HostedRenameRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     match cli::rename_account(&st.home, &req.label, &req.new_label).await {
         Ok(()) => {
@@ -941,12 +953,9 @@ async fn admin_account_proxy(
     headers: axum::http::HeaderMap,
     Json(req): Json<HostedProxyRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     match cli::set_proxy(&st.home, &req.label, cli::parse_proxy_arg(&req.proxy)).await {
         Ok(()) => {
@@ -962,12 +971,9 @@ async fn admin_account_test(
     headers: axum::http::HeaderMap,
     Json(req): Json<HostedLabelRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     let Some(kind) = config::load_hosted(&st.home.join("fetchira.toml"))
         .ok()
@@ -1012,12 +1018,9 @@ async fn admin_priority(
     headers: axum::http::HeaderMap,
     Json(req): Json<HostedPriorityRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     let Some(cap) = crate::providers::Capability::parse(&req.capability) else {
         return (StatusCode::BAD_REQUEST, "unknown capability").into_response();
@@ -1085,12 +1088,9 @@ async fn admin_create_challenge(
     headers: axum::http::HeaderMap,
     Json(req): Json<ChallengeRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::AccountsManage).await
+    {
+        return *response;
     }
     let cfg = match config::load_hosted(&st.home.join("fetchira.toml")) {
         Ok(cfg) => cfg,
@@ -1164,18 +1164,12 @@ async fn admin_create_challenge(
 }
 
 fn bearer(headers: &axum::http::HeaderMap) -> Option<&str> {
-    headers
+    let (scheme, token) = headers
         .get(axum::http::header::AUTHORIZATION)?
         .to_str()
         .ok()?
-        .strip_prefix("Bearer ")
-        .or_else(|| {
-            headers
-                .get(axum::http::header::AUTHORIZATION)?
-                .to_str()
-                .ok()?
-                .strip_prefix("bearer ")
-        })
+        .split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty()).then_some(token)
 }
 
 async fn challenge_key(st: &HostedState, headers: &axum::http::HeaderMap) -> Option<String> {
@@ -1547,24 +1541,43 @@ async fn require_admin_or_scope(
     st: &HostedState,
     headers: &axum::http::HeaderMap,
     scope: auth::Scope,
-) -> bool {
+) -> Result<(), Box<Response>> {
     if require_admin_mut(st, headers).await {
-        return true;
+        return Ok(());
     }
-    let Some(token) = bearer(headers) else {
-        return false;
+    if st.oauth.is_some() {
+        return oauth::resolve_caller(st, headers, scope).await.map(|_| ());
+    }
+    let key = if let Some(token) = bearer(headers) {
+        st.store
+            .find_api_key_by_hash(&auth::hash_key(token))
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
     };
-    let Ok(Some(key)) = st.store.find_api_key_by_hash(&auth::hash_key(token)).await else {
-        return false;
-    };
-    !key.revoked
-        && key
-            .expires_at
-            .as_deref()
-            .and_then(|v| v.parse::<chrono::DateTime<Utc>>().ok())
-            .is_none_or(|expires| expires > Utc::now())
-        && auth::has_scope(&key.scopes, scope)
+    if key.is_some_and(|key| {
+        !key.revoked
+            && key
+                .expires_at
+                .as_deref()
+                .and_then(|expiry| expiry.parse::<DateTime<Utc>>().ok())
+                .is_none_or(|expiry| expiry > Utc::now())
+            && auth::has_scope(&key.scopes, scope)
+    }) {
+        Ok(())
+    } else {
+        Err(Box::new(
+            (
+                StatusCode::UNAUTHORIZED,
+                "admin login and CSRF token required",
+            )
+                .into_response(),
+        ))
+    }
 }
+
 async fn admin_keys(State(st): State<HostedState>, headers: axum::http::HeaderMap) -> Response {
     if !require_admin(&st, &headers).await {
         return (StatusCode::UNAUTHORIZED, "admin login required").into_response();
@@ -1574,7 +1587,18 @@ async fn admin_keys(State(st): State<HostedState>, headers: axum::http::HeaderMa
             let mut out = Vec::with_capacity(keys.len());
             for k in keys {
                 let checked = st.store.key_was_checked(&k.id).await.unwrap_or(false);
-                out.push(json!({"id":k.id,"name":k.name,"scopes":k.scopes,"revoked":k.revoked,"expiresAt":k.expires_at,"rpm":k.rpm,"dailyLimit":k.daily_limit,"monthlyLimit":k.monthly_limit,"concurrencyLimit":k.concurrency_limit,"lastUsedAt":k.last_used_at,"remoteChecked":checked}));
+                let grant_expiry: Option<i64> =
+                    sqlx::query_scalar("SELECT expires_at FROM oauth_grant WHERE id=?")
+                        .bind(&k.id)
+                        .fetch_optional(st.store.pool())
+                        .await
+                        .unwrap_or(None);
+                let expires_at = k.expires_at.or_else(|| {
+                    grant_expiry
+                        .and_then(|expiry| DateTime::<Utc>::from_timestamp(expiry, 0))
+                        .map(|expiry| expiry.to_rfc3339())
+                });
+                out.push(json!({"id":k.id,"name":k.name,"scopes":k.scopes,"revoked":k.revoked,"expiresAt":expires_at,"rpm":k.rpm,"dailyLimit":k.daily_limit,"monthlyLimit":k.monthly_limit,"concurrencyLimit":k.concurrency_limit,"lastUsedAt":k.last_used_at,"createdAt":k.created_at,"remoteChecked":checked}));
             }
             Json(json!({"ok":true,"keys":out})).into_response()
         }
@@ -1677,12 +1701,8 @@ async fn admin_start_update(
     headers: axum::http::HeaderMap,
     Json(req): Json<UpdateRequest>,
 ) -> Response {
-    if !require_admin_or_scope(&st, &headers, auth::Scope::ServerUpdate).await {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "admin login and CSRF token required",
-        )
-            .into_response();
+    if let Err(response) = require_admin_or_scope(&st, &headers, auth::Scope::ServerUpdate).await {
+        return *response;
     }
     if st.updates.get().await.status == "disabled" {
         return (
@@ -1907,6 +1927,7 @@ async fn authenticate(
     let api = path.starts_with("/mcp")
         || path.starts_with("/admin/")
         || path.starts_with("/login-challenges/")
+        || path.starts_with("/oauth/")
         || path == "/usage"
         || path == "/auth/check"
         || path == "/remote/check";
@@ -1934,47 +1955,10 @@ async fn authenticate(
     if state.updates.rejecting_requests().await {
         return maintenance_response();
     }
-    let Some(value) = req
-        .headers()
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
+    let key = match oauth::resolve_caller(&state, req.headers(), auth::Scope::Mcp).await {
+        Ok(key) => key,
+        Err(response) => return *response,
     };
-    let Some(token) = value
-        .strip_prefix("Bearer ")
-        .or_else(|| value.strip_prefix("bearer "))
-    else {
-        return (StatusCode::UNAUTHORIZED, "expected bearer token").into_response();
-    };
-    let Some(key_id) = token
-        .strip_prefix("fk_live_")
-        .and_then(|s| s.split('_').next())
-    else {
-        return (StatusCode::UNAUTHORIZED, "invalid API key").into_response();
-    };
-    let Ok(Some(key)) = state
-        .store
-        .find_api_key_by_hash(&auth::hash_key(token))
-        .await
-    else {
-        return (StatusCode::UNAUTHORIZED, "invalid API key").into_response();
-    };
-    if key.id != key_id
-        || key.revoked
-        || key
-            .expires_at
-            .as_deref()
-            .and_then(|v| v.parse::<chrono::DateTime<Utc>>().ok())
-            .is_some_and(|expires| expires <= Utc::now())
-        || !auth::has_scope(&key.scopes, auth::Scope::Mcp)
-    {
-        return (
-            StatusCode::FORBIDDEN,
-            "API key is revoked or lacks mcp scope",
-        )
-            .into_response();
-    }
     let global_permit = match tokio::time::timeout(
         std::time::Duration::from_secs(1),
         state.active.clone().acquire_owned(),
@@ -2242,6 +2226,7 @@ mod tests {
 
     fn test_state(store: Store) -> HostedState {
         HostedState {
+            oauth: None,
             router: Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(
                 vec![],
                 store.clone(),
@@ -2921,6 +2906,7 @@ mod tests {
         let home = unique_home("admin_setup");
         let store = fresh_store("admin_setup").await;
         let state = HostedState {
+            oauth: None,
             router: Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(
                 vec![],
                 store.clone(),

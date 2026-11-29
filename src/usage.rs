@@ -54,6 +54,7 @@ pub struct ApiKeyRow {
     pub monthly_limit: i64,
     pub concurrency_limit: i64,
     pub last_used_at: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -160,6 +161,10 @@ async fn usage_has_exhausted_kind(pool: &SqlitePool) -> Result<bool> {
 }
 
 impl Store {
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
     /// Close all clones of the hosted pool before update backup and process replacement.
     pub(crate) async fn close(&self) {
         self.pool.close().await;
@@ -396,6 +401,22 @@ impl Store {
         )
         .execute(&pool)
         .await?;
+        for ddl in [
+            "CREATE TABLE IF NOT EXISTS oauth_client (id TEXT PRIMARY KEY, metadata TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS oauth_pending (id TEXT PRIMARY KEY, request TEXT NOT NULL, browser_hash TEXT NOT NULL, csrf_hash TEXT NOT NULL, session_hash TEXT, attempts INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS oauth_grant (id TEXT PRIMARY KEY, client_id TEXT NOT NULL, subject TEXT NOT NULL, resource TEXT NOT NULL, scope TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS oauth_token (hash TEXT PRIMARY KEY, kind TEXT NOT NULL, grant_id TEXT NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, challenge TEXT, redirect_uri TEXT, scope TEXT NOT NULL)",
+            "CREATE INDEX IF NOT EXISTS oauth_token_grant ON oauth_token(grant_id)",
+        ] {
+            sqlx::query(ddl).execute(&pool).await?;
+        }
+        sqlx::query("ALTER TABLE oauth_pending ADD COLUMN client_snapshot TEXT")
+            .execute(&pool)
+            .await
+            .ok();
+        sqlx::query("CREATE INDEX IF NOT EXISTS oauth_token_expiry ON oauth_token(expires_at)")
+            .execute(&pool)
+            .await?;
         if bump {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "PRAGMA user_version = {SCHEMA}"
@@ -464,7 +485,7 @@ impl Store {
 
     pub async fn api_key(&self, id: &str) -> Result<Option<ApiKeyRow>> {
         let row = sqlx::query(
-            "SELECT id,name,secret_hash,scopes,revoked,expires_at,rpm,daily_limit,monthly_limit,concurrency_limit,last_used_at FROM api_key WHERE id = ?",
+            "SELECT id,name,secret_hash,scopes,revoked,expires_at,rpm,daily_limit,monthly_limit,concurrency_limit,last_used_at,created_at FROM api_key WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -486,11 +507,12 @@ impl Store {
             monthly_limit: r.get("monthly_limit"),
             concurrency_limit: r.get("concurrency_limit"),
             last_used_at: r.get("last_used_at"),
+            created_at: r.get("created_at"),
         }))
     }
 
     pub async fn list_api_keys(&self) -> Result<Vec<ApiKeyRow>> {
-        let rows = sqlx::query("SELECT id,name,secret_hash,scopes,revoked,expires_at,rpm,daily_limit,monthly_limit,concurrency_limit,last_used_at FROM api_key ORDER BY created_at")
+        let rows = sqlx::query("SELECT id,name,secret_hash,scopes,revoked,expires_at,rpm,daily_limit,monthly_limit,concurrency_limit,last_used_at,created_at FROM api_key ORDER BY created_at")
             .fetch_all(&self.pool).await?;
         Ok(rows
             .into_iter()
@@ -511,6 +533,7 @@ impl Store {
                 monthly_limit: r.get("monthly_limit"),
                 concurrency_limit: r.get("concurrency_limit"),
                 last_used_at: r.get("last_used_at"),
+                created_at: r.get("created_at"),
             })
             .collect())
     }
@@ -813,7 +836,7 @@ impl Store {
     }
 
     pub async fn find_api_key_by_hash(&self, hash: &str) -> Result<Option<ApiKeyRow>> {
-        let row = sqlx::query("SELECT id,name,secret_hash,scopes,revoked,expires_at,rpm,daily_limit,monthly_limit,concurrency_limit,last_used_at FROM api_key WHERE secret_hash = ?")
+        let row = sqlx::query("SELECT id,name,secret_hash,scopes,revoked,expires_at,rpm,daily_limit,monthly_limit,concurrency_limit,last_used_at,created_at FROM api_key WHERE secret_hash = ?")
             .bind(hash).fetch_optional(&self.pool).await?;
         Ok(row.map(|r| ApiKeyRow {
             id: r.get("id"),
@@ -832,6 +855,7 @@ impl Store {
             monthly_limit: r.get("monthly_limit"),
             concurrency_limit: r.get("concurrency_limit"),
             last_used_at: r.get("last_used_at"),
+            created_at: r.get("created_at"),
         }))
     }
 

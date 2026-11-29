@@ -1,0 +1,1418 @@
+use super::*;
+use crate::{mcp::Fetchira, router::Router, usage::Store};
+use rmcp::transport::streamable_http_server::{
+    session::local::LocalSessionManager, StreamableHttpService,
+};
+
+const PASSWORD: &str = "test-owner-password";
+const CALLBACK: &str = "https://chatgpt.com/connector_platform_oauth_redirect";
+const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH";
+
+struct Server {
+    url: String,
+    client: reqwest::Client,
+    store: Store,
+    state: HostedState,
+    cookies: HashMap<String, String>,
+    task: tokio::task::JoinHandle<()>,
+    home: PathBuf,
+}
+
+use std::path::PathBuf;
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn encoded(pairs: &[(&str, &str)]) -> String {
+    let mut url = reqwest::Url::parse("http://localhost").unwrap();
+    url.query_pairs_mut().extend_pairs(pairs.iter().copied());
+    url.query().unwrap_or_default().to_string()
+}
+
+fn hidden(html: &str, name: &str) -> String {
+    html.split(&format!("name=\"{name}\" value=\""))
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+impl Server {
+    async fn new(enabled: bool) -> Self {
+        let home = std::env::temp_dir().join(format!("fetchira-oauth-{}", random()));
+        std::fs::create_dir(&home).unwrap();
+        let store = Store::open(home.join("usage.db").to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::write(
+            home.join("admin-password"),
+            auth::hash_password(PASSWORD).unwrap(),
+        )
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let shared_router = Arc::new(tokio::sync::RwLock::new(Arc::new(Router::from_parts(
+            vec![],
+            store.clone(),
+        ))));
+        let state = HostedState {
+            oauth: enabled.then(|| Arc::new(OAuthState::new(url.clone()))),
+            router: shared_router.clone(),
+            store: store.clone(),
+            active: Arc::new(tokio::sync::Semaphore::new(64)),
+            key_active: Default::default(),
+            public_url: enabled.then(|| reqwest::Url::parse(&url).unwrap()),
+            last_warm: Default::default(),
+            updates: Default::default(),
+            home: home.clone(),
+            db_path: home.join("usage.db").to_string_lossy().into_owned(),
+        };
+        let mcp = StreamableHttpService::new(
+            move || Ok(Fetchira::new_shared(shared_router.clone())),
+            Arc::new(LocalSessionManager::default()),
+            super::super::mcp_http_config(Default::default(), state.public_url.as_ref()),
+        );
+        let app = AxumRouter::new()
+            .merge(routes(enabled))
+            .route("/mcp/check", get(|| async { Json(json!({"ok":true})) }))
+            .route(
+                "/admin/scoped",
+                get(
+                    |State(st): State<HostedState>, headers: HeaderMap| async move {
+                        match super::super::require_admin_or_scope(
+                            &st,
+                            &headers,
+                            auth::Scope::AccountsManage,
+                        )
+                        .await
+                        {
+                            Ok(()) => StatusCode::OK.into_response(),
+                            Err(response) => *response,
+                        }
+                    },
+                ),
+            )
+            .route("/admin/login", post(super::super::admin_login))
+            .route("/admin/keys", get(super::super::admin_keys))
+            .route(
+                "/admin/keys/{id}/revoke",
+                post(super::super::admin_revoke_key),
+            )
+            .nest_service("/mcp", mcp)
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                super::super::authenticate,
+            ))
+            .with_state(state.clone());
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        Self {
+            url,
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            store,
+            state,
+            cookies: HashMap::new(),
+            task,
+            home,
+        }
+    }
+    fn cookie(&self) -> String {
+        self.cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+    fn absorb(&mut self, response: &reqwest::Response) {
+        for cookie in response.headers().get_all("set-cookie") {
+            let (name, value) = cookie
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .split_once('=')
+                .unwrap();
+            self.cookies.insert(name.to_string(), value.to_string());
+        }
+    }
+    fn post(&self, path: &str, pairs: &[(&str, &str)]) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}{path}", self.url))
+            .header("cookie", self.cookie())
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(encoded(pairs))
+    }
+    async fn register(&self) -> String {
+        let response=self.client.post(format!("{}/oauth/register",self.url)).json(&json!({"client_name":"Test client","redirect_uris":[CALLBACK],"token_endpoint_auth_method":"none"})).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        response.json::<serde_json::Value>().await.unwrap()["client_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+    async fn begin(&mut self, id: &str, scope: &str) -> (String, String, String) {
+        let challenge = auth::hash_key(VERIFIER);
+        let resource = format!("{}/mcp", self.url);
+        let response = self
+            .client
+            .get(format!(
+                "{}/oauth/authorize?{}",
+                self.url,
+                encoded(&[
+                    ("client_id", id),
+                    ("redirect_uri", CALLBACK),
+                    ("response_type", "code"),
+                    ("code_challenge", &challenge),
+                    ("code_challenge_method", "S256"),
+                    ("resource", &resource),
+                    ("scope", scope),
+                    ("state", "state-value")
+                ])
+            ))
+            .header("cookie", self.cookie())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-frame-options"], "DENY");
+        let csp = response.headers()["content-security-policy"]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'"));
+        assert!(!csp.contains("form-action"));
+        self.absorb(&response);
+        let html = response.text().await.unwrap();
+        (hidden(&html, "ticket"), hidden(&html, "csrf"), html)
+    }
+    async fn code(&mut self, id: &str, scope: &str) -> String {
+        let (ticket, mut csrf, html) = self.begin(id, scope).await;
+        if html.contains("name=\"password\"") {
+            let response = self
+                .post(
+                    "/oauth/authorize",
+                    &[
+                        ("ticket", &ticket),
+                        ("csrf", &csrf),
+                        ("action", "login"),
+                        ("password", PASSWORD),
+                    ],
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            self.absorb(&response);
+            let html = response.text().await.unwrap();
+            assert!(!html.contains("name=\"password\""));
+            csrf = hidden(&html, "csrf");
+        }
+        let response = self
+            .post(
+                "/oauth/authorize",
+                &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")],
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let url = reqwest::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+        let query: HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["state"], "state-value");
+        assert_eq!(query["iss"], self.url);
+        let replay = self
+            .post(
+                "/oauth/authorize",
+                &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")],
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+        query["code"].to_string()
+    }
+    async fn exchange(&self, id: &str, code: &str, verifier: &str) -> reqwest::Response {
+        self.post(
+            "/oauth/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", id),
+                ("code", code),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", verifier),
+                ("resource", &format!("{}/mcp", self.url)),
+            ],
+        )
+        .send()
+        .await
+        .unwrap()
+    }
+    async fn tokens(&mut self, id: &str) -> serde_json::Value {
+        let code = self.code(id, "mcp accounts:manage").await;
+        let response = self.exchange(id, &code, VERIFIER).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        response.json().await.unwrap()
+    }
+    async fn refresh(&self, id: &str, refresh: &str) -> reqwest::Response {
+        self.post(
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", id),
+                ("refresh_token", refresh),
+                ("resource", &format!("{}/mcp", self.url)),
+            ],
+        )
+        .send()
+        .await
+        .unwrap()
+    }
+    async fn check(&self, token: &str) -> reqwest::Response {
+        self.client
+            .get(format!("{}/mcp/check", self.url))
+            .bearer_auth(token)
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn discovery_login_consent_and_mcp_initialize() {
+    let mut server = Server::new(true).await;
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let metadata: serde_json::Value = server
+            .client
+            .get(format!("{}{path}", server.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(metadata["resource"], format!("{}/mcp", server.url));
+        assert_eq!(metadata["authorization_servers"], json!([server.url]));
+    }
+    let metadata: serde_json::Value = server
+        .client
+        .get(format!(
+            "{}/.well-known/oauth-authorization-server",
+            server.url
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        metadata["token_endpoint_auth_methods_supported"],
+        json!(["none"])
+    );
+    assert_eq!(metadata["client_id_metadata_document_supported"], true);
+    let missing = server
+        .client
+        .post(format!("{}/mcp", server.url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        missing.headers()["www-authenticate"],
+        format!(
+            "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource\", scope=\"mcp\"",
+            server.url
+        )
+    );
+    let id = server.register().await;
+    let tokens = server.tokens(&id).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    assert_eq!(server.check(access).await.status(), StatusCode::OK);
+    let response=server.client.post(format!("{}/mcp",server.url)).bearer_auth(access).header("accept","application/json, text/event-stream").json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"oauth-test","version":"1"}}})).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let _ = response.bytes().await.unwrap();
+    let keys = server.store.list_api_keys().await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0].name, "OAuth: Test client");
+    assert!(keys[0].last_used_at.is_some());
+    let grant = sqlx::query("SELECT subject,resource FROM oauth_grant WHERE id=?")
+        .bind(&keys[0].id)
+        .fetch_one(server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(grant.get::<String, _>("subject"), OWNER);
+    assert_eq!(
+        grant.get::<String, _>("resource"),
+        format!("{}/mcp", server.url)
+    );
+    let saved: Vec<String> = sqlx::query_scalar("SELECT hash FROM oauth_token")
+        .fetch_all(server.store.pool())
+        .await
+        .unwrap();
+    assert!(saved.iter().all(|hash| !hash.contains(access)));
+    let response = server
+        .client
+        .get(format!("{}/admin/keys", server.url))
+        .header("cookie", server.cookie())
+        .send()
+        .await
+        .unwrap();
+    let inventory: serde_json::Value = response.json().await.unwrap();
+    assert!(inventory["keys"][0]["createdAt"].is_string());
+    assert!(inventory["keys"][0]["lastUsedAt"].is_string());
+}
+
+#[tokio::test]
+async fn pkce_binding_and_code_replay() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let code = server.code(&id, "mcp").await;
+    assert_eq!(
+        server.exchange(&id, &code, "wrong").await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let other_id = server.register().await;
+    assert_eq!(
+        server.exchange(&other_id, &code, VERIFIER).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", &id),
+                ("code", &code),
+                ("redirect_uri", "https://evil.example/callback"),
+                ("code_verifier", VERIFIER),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let tokens: serde_json::Value = server
+        .exchange(&id, &code, VERIFIER)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let access = tokens["access_token"].as_str().unwrap();
+    assert_eq!(server.check(access).await.status(), StatusCode::OK);
+    assert_eq!(
+        server.exchange(&id, &code, VERIFIER).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server.check(access).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .refresh(&id, tokens["refresh_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn refresh_rotation_reuse_and_concurrent_redemption() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let tokens = server.tokens(&id).await;
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    assert_eq!(
+        server.refresh("other-client", refresh).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let response = server.refresh(&id, refresh).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let rotated: serde_json::Value = response.json().await.unwrap();
+    assert_ne!(tokens["refresh_token"], rotated["refresh_token"]);
+    assert_eq!(
+        server.refresh(&id, refresh).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        server
+            .check(rotated["access_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        server
+            .refresh(&id, rotated["refresh_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let tokens = server.tokens(&id).await;
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let (a, b) = tokio::join!(server.refresh(&id, refresh), server.refresh(&id, refresh));
+    assert!([a.status(), b.status()].contains(&StatusCode::OK));
+    assert!([a.status(), b.status()].contains(&StatusCode::BAD_REQUEST));
+    assert_eq!(
+        server
+            .check(tokens["access_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn audience_expiry_subject_scope_and_revocation() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let tokens = server.tokens(&id).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let key = server.store.list_api_keys().await.unwrap().remove(0);
+    for (column, value) in [
+        ("resource", "https://other.example/mcp"),
+        ("subject", "another-owner"),
+    ] {
+        let query = if column == "resource" {
+            "UPDATE oauth_grant SET resource=? WHERE id=?"
+        } else {
+            "UPDATE oauth_grant SET subject=? WHERE id=?"
+        };
+        sqlx::query(query)
+            .bind(value)
+            .bind(&key.id)
+            .execute(server.store.pool())
+            .await
+            .unwrap();
+        let response = server.check(access).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(response.headers()["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .contains("error=\"invalid_token\""));
+        sqlx::query(query)
+            .bind(if column == "resource" {
+                format!("{}/mcp", server.url)
+            } else {
+                OWNER.to_string()
+            })
+            .bind(&key.id)
+            .execute(server.store.pool())
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE oauth_token SET expires_at=0 WHERE hash=?")
+        .bind(auth::hash_key(access))
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        server.check(access).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    sqlx::query("UPDATE oauth_token SET expires_at=?,scope='accounts:manage' WHERE hash=?")
+        .bind(Utc::now().timestamp() + 3600)
+        .bind(auth::hash_key(access))
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    let response = server.check(access).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("insufficient_scope"));
+    sqlx::query("UPDATE oauth_token SET scope='mcp' WHERE hash=?")
+        .bind(auth::hash_key(access))
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(server.check(access).await.status(), StatusCode::OK);
+    assert_eq!(
+        server
+            .post(
+                "/oauth/revoke",
+                &[("client_id", "other-client"), ("token", access)]
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(server.check(access).await.status(), StatusCode::OK);
+    assert_eq!(
+        server
+            .post("/oauth/revoke", &[("client_id", &id), ("token", access)])
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        server.check(access).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let tokens = server.tokens(&id).await;
+    let key = server.store.list_api_keys().await.unwrap().pop().unwrap();
+    let response = server
+        .client
+        .post(format!("{}/admin/keys/{}/revoke", server.url, key.id))
+        .header("cookie", server.cookie())
+        .header("x-csrf-token", &server.cookies["fetchira_csrf"])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        server
+            .check(tokens["access_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn oauth_disabled_and_api_key_compatibility() {
+    for enabled in [false, true] {
+        let server = Server::new(enabled).await;
+        if !enabled {
+            for path in [
+                "/.well-known/oauth-protected-resource",
+                "/.well-known/oauth-protected-resource/mcp",
+                "/.well-known/oauth-authorization-server",
+                "/oauth/authorize",
+            ] {
+                assert_eq!(
+                    server
+                        .client
+                        .get(format!("{}{path}", server.url))
+                        .send()
+                        .await
+                        .unwrap()
+                        .status(),
+                    StatusCode::NOT_FOUND
+                );
+            }
+            let response = server.check("invalid").await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            assert!(!response.headers().contains_key("www-authenticate"));
+        }
+        let key = auth::generate_key("legacy", [auth::Scope::Mcp]).unwrap();
+        server.store.save_api_key(&key, "Legacy").await.unwrap();
+        assert_eq!(server.check(&key.plaintext).await.status(), StatusCode::OK);
+        server.store.revoke_api_key(&key.id).await.unwrap();
+        assert_eq!(
+            server.check(&key.plaintext).await.status(),
+            if enabled {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::FORBIDDEN
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_authorization_redirects_and_consent_csrf() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    for (name, value, error) in [
+        ("code_challenge_method", "plain", "invalid_request"),
+        ("code_challenge", "", "invalid_request"),
+        ("scope", "server:update", "invalid_scope"),
+        ("resource", "https://other.example/mcp", "invalid_target"),
+        ("response_type", "token", "unsupported_response_type"),
+    ] {
+        let challenge = auth::hash_key(VERIFIER);
+        let mut pairs = vec![
+            ("client_id", id.as_str()),
+            ("redirect_uri", CALLBACK),
+            ("response_type", "code"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("resource", server.url.as_str()),
+            ("scope", "mcp"),
+        ];
+        pairs.retain(|(key, _)| *key != "resource" && *key != name);
+        pairs.push((name, value));
+        let response = server
+            .client
+            .get(format!(
+                "{}/oauth/authorize?{}",
+                server.url,
+                encoded(&pairs)
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!response.headers().contains_key("location"));
+        let html = response.text().await.unwrap();
+        assert!(html.contains("Continue to chatgpt.com"));
+        assert!(html.contains(&format!("error={error}")));
+    }
+    let missing = server
+        .client
+        .get(format!(
+            "{}/oauth/authorize?{}",
+            server.url,
+            encoded(&[("client_id", &id), ("redirect_uri", CALLBACK)])
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+    let html = missing.text().await.unwrap();
+    assert!(html.contains("Continue to chatgpt.com"));
+    assert!(html.contains("error=invalid_request"));
+    let response = server
+        .client
+        .get(format!(
+            "{}/oauth/authorize?{}",
+            server.url,
+            encoded(&[
+                ("client_id", &id),
+                ("redirect_uri", "https://evil.example/callback"),
+                ("response_type", "code")
+            ])
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(!response.headers().contains_key("location"));
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    assert_eq!(
+        server
+            .post(
+                "/oauth/authorize",
+                &[
+                    ("ticket", &ticket),
+                    ("csrf", "wrong"),
+                    ("action", "login"),
+                    ("password", PASSWORD)
+                ]
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = server
+        .client
+        .post(format!("{}/oauth/authorize", server.url))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(encoded(&[
+            ("ticket", &ticket),
+            ("csrf", &csrf),
+            ("action", "login"),
+            ("password", PASSWORD),
+        ]))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let _ = server.tokens(&id).await;
+    let (ticket, csrf, html) = server.begin(&id, "mcp").await;
+    assert!(!html.contains("name=\"password\""));
+    let response = server
+        .post(
+            "/oauth/authorize",
+            &[("ticket", &ticket), ("csrf", &csrf), ("action", "deny")],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert!(response.headers()["location"]
+        .to_str()
+        .unwrap()
+        .contains("error=access_denied"));
+}
+
+#[tokio::test]
+async fn cimd_flow_and_metadata_limits() {
+    let mut server = Server::new(true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let id = format!("http://{}/client.json", listener.local_addr().unwrap());
+    let metadata =
+        json!({"client_id":id,"client_name":"<script>client</script>","redirect_uris":[CALLBACK]});
+    let app=AxumRouter::new().route("/client.json",get(move ||{let metadata=metadata.clone();async move{Json(metadata)}})).route("/large.json",get(||async{"x".repeat(BODY_LIMIT+1)})).route("/redirect.json",get(||async{Redirect::temporary("http://169.254.169.254/")})).route("/wrong.json",get(||async{Json(json!({"client_id":"https://other.example/client.json","redirect_uris":[CALLBACK]}))}));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let tokens = server.tokens(&id).await;
+    assert_eq!(
+        server
+            .check(tokens["access_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    for name in ["large.json", "redirect.json", "wrong.json"] {
+        assert!(fetch_client(&id.replace("client.json", name))
+            .await
+            .is_err());
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn public_registration_validation_size_and_cors() {
+    let server = Server::new(true).await;
+    for path in ["/oauth/token", "/oauth/revoke"] {
+        let response = server.post(path, &[]).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            response.json::<serde_json::Value>().await.unwrap()["error"],
+            "invalid_request"
+        );
+    }
+
+    for metadata in [
+        json!({"redirect_uris":["http://example.com/callback"]}),
+        json!({"redirect_uris":["https://example.com/callback#fragment"]}),
+        json!({"redirect_uris":[CALLBACK],"token_endpoint_auth_method":"client_secret_post"}),
+    ] {
+        let response = server
+            .client
+            .post(format!("{}/oauth/register", server.url))
+            .json(&metadata)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let response = server
+        .client
+        .post(format!("{}/oauth/register", server.url))
+        .header("content-type", "application/json")
+        .body("x".repeat(BODY_LIMIT + 1))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let response = server
+        .client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/oauth/token", server.url),
+        )
+        .header("origin", "http://localhost:6274")
+        .header("access-control-request-method", "POST")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()["access-control-allow-origin"], "*");
+}
+
+#[test]
+fn redirect_matching_and_ssrf_addresses() {
+    for host in ["127.0.0.1", "[::1]", "localhost"] {
+        assert!(redirect_matches(
+            &format!("http://{host}:3000/callback?x=1"),
+            &format!("http://{host}:4000/callback?x=1")
+        ));
+        assert!(!redirect_matches(
+            &format!("http://{host}:3000/callback?x=1"),
+            &format!("http://{host}:4000/callback?x=2")
+        ));
+    }
+    assert!(!redirect_matches(
+        "https://example.com:3000/callback",
+        "https://example.com:4000/callback"
+    ));
+    assert!(!redirect_matches(
+        "http://localhost:3000/callback",
+        "http://LOCALHOST:4000/callback"
+    ));
+    assert!(!redirect_matches(
+        "http://localhost:3000/%63allback",
+        "http://localhost:4000/callback"
+    ));
+    assert!(!redirect_matches(
+        "HTTP://localhost:3000/callback",
+        "http://localhost:4000/callback"
+    ));
+    for ip in [
+        "0.0.0.0",
+        "10.1.2.3",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "192.168.1.1",
+        "192.0.0.1",
+        "192.0.2.1",
+        "198.18.0.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fc00::1",
+        "fe80::1",
+        "2001:db8::1",
+        "2002:7f00:1::1",
+    ] {
+        assert!(!public_ip(ip.parse().unwrap()), "{ip}");
+    }
+    for ip in ["1.1.1.1", "8.8.8.8", "2606:4700:4700::1111"] {
+        assert!(public_ip(ip.parse().unwrap()), "{ip}");
+    }
+}
+
+#[tokio::test]
+async fn expired_codes_wrong_token_resource_and_scope_narrowing() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let (_, _, html) = server.begin(&id, "mcp accounts:manage").await;
+    assert!(html.contains("can replace provider credentials and delete provider accounts"));
+    assert!(html.contains("30 days"));
+    let code = server.code(&id, "mcp accounts:manage").await;
+    sqlx::query("UPDATE oauth_token SET expires_at=0 WHERE hash=?")
+        .bind(auth::hash_key(&code))
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        server.exchange(&id, &code, VERIFIER).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let code = server.code(&id, "mcp accounts:manage").await;
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", &id),
+                ("code", &code),
+                ("redirect_uri", CALLBACK),
+                ("code_verifier", VERIFIER),
+                ("resource", "https://other.example/mcp"),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.json::<serde_json::Value>().await.unwrap()["error"],
+        "invalid_target"
+    );
+    let tokens: serde_json::Value = server
+        .exchange(&id, &code, VERIFIER)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let refresh = tokens["refresh_token"].as_str().unwrap();
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &id),
+                ("refresh_token", refresh),
+                ("scope", "server:update"),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &id),
+                ("refresh_token", refresh),
+                ("scope", "mcp"),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let tokens: serde_json::Value = response.json().await.unwrap();
+    assert_eq!(tokens["scope"], "mcp");
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &id),
+                ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                ("scope", "accounts:manage"),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn oauth_quota_and_session_bound_consent() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let tokens = server.tokens(&id).await;
+    let access = tokens["access_token"].as_str().unwrap();
+    let key = server.store.list_api_keys().await.unwrap().remove(0);
+    sqlx::query("UPDATE api_key SET rpm=1 WHERE id=?")
+        .bind(&key.id)
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    assert_eq!(server.check(access).await.status(), StatusCode::OK);
+    assert_eq!(
+        server.check(access).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    let other = random();
+    server
+        .store
+        .save_admin_session(
+            &auth::hash_key(&other),
+            &(Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        )
+        .await
+        .unwrap();
+    server.cookies.insert("fetchira_admin".into(), other);
+    assert_eq!(
+        server
+            .post(
+                "/oauth/authorize",
+                &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")]
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn registration_cap_and_unused_pruning() {
+    let server = Server::new(true).await;
+    let now = Utc::now().timestamp();
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO oauth_client (id,metadata,created_at,last_used_at) SELECT CAST(i AS TEXT),'{}',?,? FROM n")
+        .bind(now).bind(now).execute(server.store.pool()).await.unwrap();
+    let metadata = json!({"redirect_uris":[CALLBACK]});
+    let response = server
+        .client
+        .post(format!("{}/oauth/register", server.url))
+        .json(&metadata)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_client WHERE id='1'")
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    sqlx::query("UPDATE oauth_client SET created_at=0,last_used_at=? WHERE id='2'")
+        .bind(now)
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    let response = server
+        .client
+        .post(format!("{}/oauth/register", server.url))
+        .json(&metadata)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_client")
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        1000
+    );
+}
+
+#[tokio::test]
+async fn pending_flood_preserves_authenticated_consent() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let _ = server.tokens(&id).await;
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<999) INSERT INTO oauth_pending (id,request,browser_hash,csrf_hash,expires_at) SELECT CAST(i AS TEXT),'{}','','',? FROM n")
+        .bind(Utc::now().timestamp()+600).execute(server.store.pool()).await.unwrap();
+    let challenge = auth::hash_key(VERIFIER);
+    for _ in 0..10 {
+        let response = server
+            .client
+            .get(format!(
+                "{}/oauth/authorize?{}",
+                server.url,
+                encoded(&[
+                    ("client_id", &id),
+                    ("redirect_uri", CALLBACK),
+                    ("response_type", "code"),
+                    ("code_challenge", &challenge),
+                    ("code_challenge_method", "S256")
+                ])
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_pending")
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        1000
+    );
+    assert_eq!(
+        server
+            .post(
+                "/oauth/authorize",
+                &[("ticket", &ticket), ("csrf", &csrf), ("action", "approve")]
+            )
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::SEE_OTHER
+    );
+}
+
+#[tokio::test]
+async fn defaults_scopes_optional_redirect_and_bounded_expiry() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let query = encoded(&[
+        ("client_id", &id),
+        ("redirect_uri", CALLBACK),
+        ("response_type", "code"),
+        ("code_challenge", &auth::hash_key(VERIFIER)),
+        ("code_challenge_method", "S256"),
+    ]);
+    let response = server
+        .client
+        .get(format!("{}/oauth/authorize?{query}", server.url))
+        .send()
+        .await
+        .unwrap();
+    let csp = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(!csp.contains("form-action"));
+    let html = response.text().await.unwrap();
+    assert!(html.contains("Permissions: mcp</p>"));
+    assert!(!html.contains("accounts:manage"));
+    let code = server.code(&id, "mcp").await;
+    let key = server.store.list_api_keys().await.unwrap().pop().unwrap();
+    let expiry = Utc::now() + chrono::Duration::seconds(60);
+    sqlx::query("UPDATE api_key SET expires_at=? WHERE id=?")
+        .bind(expiry.to_rfc3339())
+        .bind(&key.id)
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "authorization_code"),
+                ("client_id", &id),
+                ("code", &code),
+                ("code_verifier", VERIFIER),
+                (
+                    "resource",
+                    &format!("{}/mcp", server.url.replacen("http", "HTTP", 1)),
+                ),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let tokens: serde_json::Value = response.json().await.unwrap();
+    assert!((1..=60).contains(&tokens["expires_in"].as_i64().unwrap()));
+    let access = tokens["access_token"].as_str().unwrap();
+    assert_eq!(
+        server
+            .client
+            .get(format!("{}/mcp/check", server.url))
+            .header("authorization", format!("bEaReR {access}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let response = server
+        .client
+        .get(format!("{}/admin/scoped", server.url))
+        .bearer_auth(access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(response.headers()["www-authenticate"]
+        .to_str()
+        .unwrap()
+        .contains("scope=\"accounts:manage\""));
+    let response = server
+        .post(
+            "/oauth/token",
+            &[
+                ("grant_type", "refresh_token"),
+                ("client_id", &id),
+                ("refresh_token", tokens["refresh_token"].as_str().unwrap()),
+                ("client_secret", "wrong"),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(response.headers().contains_key("www-authenticate"));
+    assert!(redirect_uri("cursor://anysphere.cursor-mcp/oauth/callback").is_some());
+    assert!(redirect_uri("com.example.app:/oauth2redirect").is_some());
+    assert!(redirect_uri("javascript:alert(1)").is_none());
+    assert!(!redirect_matches(
+        "cursor://app/callback",
+        "cursor://app/callback/"
+    ));
+    assert!(resource_matches(
+        "HTTPS://MCP.EXAMPLE.COM/mcp",
+        "https://mcp.example.com/mcp"
+    ));
+    assert!(!resource_matches(
+        "https://mcp.example.com/MCP",
+        "https://mcp.example.com/mcp"
+    ));
+}
+
+#[tokio::test]
+async fn registration_rate_and_unauthorized_usage_do_not_keep_junk() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    sqlx::query("UPDATE oauth_client SET last_used_at=0 WHERE id=?")
+        .bind(&id)
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    let _ = server.begin(&id, "mcp").await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT last_used_at FROM oauth_client WHERE id=?")
+            .bind(&id)
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    let mut rejected = 0;
+    for _ in 0..60 {
+        let response = server
+            .client
+            .post(format!("{}/oauth/register", server.url))
+            .json(&json!({"redirect_uris":[CALLBACK]}))
+            .send()
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            rejected += 1;
+        } else {
+            assert_eq!(response.status(), StatusCode::CREATED);
+        }
+    }
+    assert!(rejected > 0);
+    sqlx::query("UPDATE oauth_client SET created_at=?,last_used_at=? WHERE id=?")
+        .bind(Utc::now().timestamp() - 3601)
+        .bind(Utc::now().timestamp())
+        .bind(&id)
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    cleanup(&server.store).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_client WHERE id=?")
+            .bind(&id)
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn cimd_lru_cache_policy_and_pending_snapshot() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut server = Server::new(true).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let prefix = format!("http://{}", listener.local_addr().unwrap());
+    let count = Arc::new(AtomicUsize::new(0));
+    let reads = count.clone();
+    let base = prefix.clone();
+    let app=AxumRouter::new().route("/{name}", get(move |axum::extract::Path(name): axum::extract::Path<String>| {
+        let base=base.clone();let reads=reads.clone();
+        async move {
+            reads.fetch_add(1,Ordering::Relaxed);
+            let control=if name=="no-store" {"no-store"} else if name=="short" {"max-age=1"} else {"max-age=900"};
+            let mut response=Json(json!({"client_id":format!("{base}/{name}"),"client_name":"Safe\u{202e}\nname","redirect_uris":[CALLBACK]})).into_response();
+            response.headers_mut().insert("cache-control",axum::http::HeaderValue::from_static(control));response
+        }
+    }));
+    let task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let id = format!("{prefix}/cached");
+    let client = find_client(&server.state, &id).await.unwrap();
+    assert_eq!(client.client_name, "Safename");
+    let _ = find_client(&server.state, &id).await.unwrap();
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    for _ in 0..2 {
+        let _ = find_client(&server.state, &format!("{prefix}/no-store"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 3);
+    let _ = find_client(&server.state, &format!("{prefix}/short"))
+        .await
+        .unwrap();
+    assert!(
+        server.state.oauth.as_ref().unwrap().clients.lock().await[&format!("{prefix}/short")].0
+            <= Instant::now() + Duration::from_secs(1)
+    );
+    {
+        let mut cache = server.state.oauth.as_ref().unwrap().clients.lock().await;
+        cache.clear();
+        for n in 0..128 {
+            cache.insert(
+                format!("cached-{n}"),
+                (
+                    Instant::now() + Duration::from_secs(300),
+                    Instant::now(),
+                    client.clone(),
+                ),
+            );
+        }
+        cache.get_mut("cached-0").unwrap().1 = Instant::now() - Duration::from_secs(60);
+    }
+    let _ = find_client(&server.state, &id).await.unwrap();
+    {
+        let cache = server.state.oauth.as_ref().unwrap().clients.lock().await;
+        assert_eq!(cache.len(), 128);
+        assert!(!cache.contains_key("cached-0"));
+        assert!(cache.contains_key(&id));
+    }
+    let (ticket, csrf, _) = server.begin(&id, "mcp").await;
+    server
+        .state
+        .oauth
+        .as_ref()
+        .unwrap()
+        .clients
+        .lock()
+        .await
+        .clear();
+    task.abort();
+    let response = server
+        .post(
+            "/oauth/authorize",
+            &[
+                ("ticket", &ticket),
+                ("csrf", &csrf),
+                ("action", "login"),
+                ("password", PASSWORD),
+            ],
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn refresh_rate_and_expired_family_cleanup() {
+    let mut server = Server::new(true).await;
+    let id = server.register().await;
+    let mut tokens = server.tokens(&id).await;
+    for _ in 0..30 {
+        let response = server
+            .refresh(&id, tokens["refresh_token"].as_str().unwrap())
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        tokens = response.json().await.unwrap();
+    }
+    assert_eq!(
+        server
+            .refresh(&id, tokens["refresh_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(
+        server
+            .check(tokens["access_token"].as_str().unwrap())
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let key = server.store.list_api_keys().await.unwrap().pop().unwrap();
+    sqlx::query("UPDATE oauth_token SET expires_at=0 WHERE kind='access'")
+        .execute(server.store.pool())
+        .await
+        .unwrap();
+    cleanup(&server.store).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_token WHERE kind='access'")
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_token WHERE used_at IS NOT NULL")
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap()
+            > 0
+    );
+    server.store.revoke_api_key(&key.id).await.unwrap();
+    cleanup(&server.store).await.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM oauth_token")
+            .fetch_one(server.store.pool())
+            .await
+            .unwrap(),
+        0
+    );
+}

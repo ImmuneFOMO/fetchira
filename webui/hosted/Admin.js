@@ -247,7 +247,7 @@ function HostedAdminFull({
     }
   };
   const title = {
-    keys: 'API keys',
+    keys: 'API keys and OAuth grants',
     providers: 'Providers',
     requests: 'Requests',
     audit: 'Audit',
@@ -332,7 +332,7 @@ function HostedAdminFull({
     style: {
       overflow: 'auto'
     }
-  }, /*#__PURE__*/React.createElement("table", null, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Name"), /*#__PURE__*/React.createElement("th", null, "Scopes"), /*#__PURE__*/React.createElement("th", null, "Limits"), /*#__PURE__*/React.createElement("th", null, "Status"), /*#__PURE__*/React.createElement("th", null))), /*#__PURE__*/React.createElement("tbody", null, data.keys.length ? data.keys.map(k => /*#__PURE__*/React.createElement("tr", {
+  }, /*#__PURE__*/React.createElement("table", null, /*#__PURE__*/React.createElement("thead", null, /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("th", null, "Name"), /*#__PURE__*/React.createElement("th", null, "Scopes"), /*#__PURE__*/React.createElement("th", null, "Limits"), /*#__PURE__*/React.createElement("th", null, "Created / last used"), /*#__PURE__*/React.createElement("th", null, "Status"), /*#__PURE__*/React.createElement("th", null))), /*#__PURE__*/React.createElement("tbody", null, data.keys.length ? data.keys.map(k => /*#__PURE__*/React.createElement("tr", {
     key: k.id
   }, /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement("strong", null, k.name), /*#__PURE__*/React.createElement("br", null), /*#__PURE__*/React.createElement("code", null, k.id)), /*#__PURE__*/React.createElement("td", null, (k.scopes || []).map(s => /*#__PURE__*/React.createElement(HostedBadge, {
     key: s,
@@ -340,17 +340,19 @@ function HostedAdminFull({
     variant: "outline"
   }, s))), /*#__PURE__*/React.createElement("td", {
     className: "mono"
-  }, k.rpm, " rpm \xB7 ", k.dailyLimit || '∞', " day", /*#__PURE__*/React.createElement("br", null), k.concurrencyLimit, " concurrent"), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(HostedBadge, {
-    tone: k.revoked ? 'out' : 'ok'
-  }, k.revoked ? 'revoked' : 'active')), /*#__PURE__*/React.createElement("td", null, !k.revoked && /*#__PURE__*/React.createElement(HostedButton, {
+  }, k.rpm, " rpm \xB7 ", k.dailyLimit || '∞', " day", /*#__PURE__*/React.createElement("br", null), k.concurrencyLimit, " concurrent"), /*#__PURE__*/React.createElement("td", {
+    className: "mono"
+  }, k.createdAt || '—', /*#__PURE__*/React.createElement("br", null), k.lastUsedAt || 'Never used'), /*#__PURE__*/React.createElement("td", null, /*#__PURE__*/React.createElement(HostedBadge, {
+    tone: k.revoked || k.expiresAt && Date.parse(k.expiresAt) <= Date.now() ? 'out' : 'ok'
+  }, k.revoked ? 'revoked' : k.expiresAt && Date.parse(k.expiresAt) <= Date.now() ? 'expired' : 'active')), /*#__PURE__*/React.createElement("td", null, !k.revoked && /*#__PURE__*/React.createElement(HostedButton, {
     variant: "danger",
     size: "sm",
     onClick: () => revoke(k.id),
     disabled: busy
   }, "Revoke")))) : /*#__PURE__*/React.createElement("tr", null, /*#__PURE__*/React.createElement("td", {
-    colSpan: "5",
+    colSpan: "6",
     className: "empty"
-  }, "No API keys yet")))))), tab === 'providers' && /*#__PURE__*/React.createElement(HostedCard, {
+  }, "No API keys or OAuth grants yet")))))), tab === 'providers' && /*#__PURE__*/React.createElement(HostedCard, {
     pad: 0,
     style: {
       overflow: 'hidden'

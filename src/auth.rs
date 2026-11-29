@@ -62,8 +62,13 @@ pub fn hash_key(key: &str) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(Sha256::digest(key.as_bytes()))
 }
 pub fn verify_key(key: &str, hash: &str) -> bool {
-    hash_key(key) == hash
+    constant_time_eq(&hash_key(key), hash)
 }
+pub(crate) fn constant_time_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
 pub fn has_scope(scopes: &[String], needed: Scope) -> bool {
     scopes
         .iter()

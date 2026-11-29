@@ -4,7 +4,7 @@
 
 Hosted mode runs the same router and MCP tools as local stdio, but exposes them at one private HTTPS endpoint. The `/mcp` endpoint is stateless: it issues no `Mcp-Session-Id`, and GET/DELETE return 405. POST responses use SSE with 15-second keep-alives for long calls; disconnecting cancels the call. rmcp currently ignores stateless cancellation notifications, so close the connection to cancel. Tool-list changes are fetched with `tools/list`.
 
-Set `FETCHIRA_PUBLIC_URL=https://host[:port]` to restrict MCP Host headers to that hostname and loopback hosts. Without it, Host validation remains open for compatibility. Browser Origins must match that exact public origin, or a loopback HTTP(S) origin when unset; requests without Origin are accepted.
+Setting `FETCHIRA_PUBLIC_URL=https://host[:port]` turns on OAuth and restricts MCP Host headers to that hostname and loopback hosts. Without it, Host validation remains open for compatibility. Browser Origins must match that exact public origin, or a loopback HTTP(S) origin when unset; requests without Origin are accepted.
 
 There is no signup, billing or multi-owner tenancy: one administrator owns the server and issues scoped keys to trusted users.
 
@@ -196,6 +196,34 @@ docker run --rm --read-only -v fetchira-api-hosted:/data \
 Supply `FETCHIRA_MASTER_KEY` from the same persistent secret on each HTTP start, then complete private first-visit setup as above. Browser-backed providers require the full hosted image. In the API image `FETCHIRA_SELF_UPDATE=0` makes `/admin/update` report `disabled` and disables the UI update buttons. Update by replacing the image; the executable stays on the read-only root filesystem.
 
 Hosted `server` mode disables request/response payload capture by default. To opt in, explicitly set `[debug_log]` with `enabled = true` in `/data/fetchira.toml`; local CLI and stdio defaults are unchanged. Request usage and audit metadata are still recorded. Provider limits refresh at most once every 15 seconds while the authenticated dashboard polls `/admin/state`; closing the dashboard stops periodic provider calls.
+
+## OAuth connectors
+
+Set `FETCHIRA_PUBLIC_URL=https://mcp.example.com` in the server's environment and restart
+`fetchira server`. Use the public HTTPS origin without a path; HTTP is accepted only for
+`localhost`, `127.0.0.1` and `[::1]` trials. Without this setting OAuth stays disabled and
+API-key authentication keeps its existing behavior. In Compose, pass the variable into the
+`fetchira` service's `environment` section as well as your environment file.
+
+Your reverse proxy must pass `/mcp`, `/oauth/*` and `/.well-known/*` unchanged, forward
+`Authorization`, and bypass caching for all three. The server needs outbound HTTPS and DNS
+to fetch Client ID Metadata Documents. Redirects and non-public destination IPs are rejected.
+
+1. In claude.ai, open **Customize → Connectors → Add custom connector** and enter
+   `https://mcp.example.com/mcp`.
+2. In ChatGPT, enable developer mode and add a custom MCP server using the same URL.
+3. Sign in with the existing Fetchira admin password, check the client and permissions, then
+   select **Approve**. An existing admin session skips password entry, but still asks for consent.
+
+OAuth grants appear in the admin **API keys and OAuth grants** view with their client name,
+creation time and last use. **Revoke** immediately blocks their access and refresh tokens.
+Grants act as the single server owner (`owner`). Discovery advertises `mcp`, which is the
+default scope. A client must explicitly request `accounts:manage`; consent warns that this
+can replace provider credentials and delete provider accounts, and you can decline it.
+Consent shows the client identity, callback host and 30-day grant lifetime, and warns about
+loopback callbacks to local applications. Grants share the existing per-key limits and usage ledger. Access tokens expire after at most one hour or when the grant/key expires;
+refresh tokens rotate on every exchange and expire after 30 days. Reusing a redeemed code
+or rotated refresh token revokes that grant. Reconnect after expiry or revocation.
 
 ## Bare-metal systemd
 
