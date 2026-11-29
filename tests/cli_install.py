@@ -30,7 +30,11 @@ def main():
                    FETCHIRA_NO_OPEN='1', RUST_LOG='off',
                    HTTP_PROXY='http://127.0.0.1:9', HTTPS_PROXY='http://127.0.0.1:9',
                    ALL_PROXY='http://127.0.0.1:9', NO_PROXY='127.0.0.1,localhost')
-        env.pop('CODEX_HOME', None)
+        for name in list(env):
+            if name in ('CODEX_HOME', 'CLAUDE_CONFIG_DIR') or name.startswith('XDG_'):
+                env.pop(name, None)
+        env['XDG_CONFIG_HOME'] = str(home / 'config')
+        env['PATH'] = os.pathsep.join(p for p in env.get('PATH', '').split(os.pathsep) if p != str(Path.home() / '.local/bin'))
         opener = build_opener(ProxyHandler({}))
 
         def request(path, body=None, token='install-test'):
@@ -140,6 +144,57 @@ def main():
                 assert (home / '.agents/skills/fetchira-cli/SKILL.md').exists()
                 assert any(p.read_bytes() == before_conversion for p in home.rglob('*.bak'))
                 assert not next(t for t in request('/api/install/targets')[1]['agents'] if t['name'] == 'Codex CLI')['mcpInstalled']
+                opencode = home / 'config/opencode/opencode.jsonc'
+                opencode.parent.mkdir(parents=True)
+                for v2 in (False, True):
+                    servers = {'other': {'type': 'local', 'command': ['keep']}}
+                    opencode.write_text('// user config\n' + json.dumps({'mcp': {'servers': servers} if v2 else servers}))
+                    original_jsonc = opencode.read_bytes()
+                    status, result = request('/api/install', {'targets': ['OpenCode']})
+                    assert status == 200 and all(r['ok'] for r in result['results']), result
+                    assert any('normalized JSONC' in r['msg'] for r in result['results'])
+                    assert any(p.read_bytes() == original_jsonc for p in opencode.parent.rglob('*.bak'))
+                    installed = json.loads(opencode.read_text())['mcp']
+                    installed = installed['servers'] if v2 else installed
+                    assert installed['fetchira']['command'] == [str(binary)]
+                    assert installed['fetchira']['environment']['FETCHIRA_HOME'] == str(home / 'data')
+                    assert ('enabled' in installed['fetchira']) is (not v2)
+                    assert installed['other'] == servers['other']
+                    assert next(t for t in request('/api/install/targets')[1]['agents'] if t['name'] == 'OpenCode')['mcpInstalled']
+                    installed['fetchira']['environment']['CUSTOM'] = 'keep'
+                    if v2:
+                        installed['fetchira']['enabled'] = False
+                    opencode.write_text(json.dumps({'mcp': {'servers': installed} if v2 else installed}))
+                    status, result = request('/api/install/refresh', {})
+                    assert status == 200 and all(r['ok'] for r in result['results']), result
+                    refreshed = json.loads(opencode.read_text())['mcp']
+                    refreshed = refreshed['servers'] if v2 else refreshed
+                    assert refreshed['fetchira']['environment']['CUSTOM'] == 'keep'
+                    if v2:
+                        assert refreshed['fetchira']['disabled'] is True
+                        assert 'enabled' not in refreshed['fetchira']
+                assert not opencode.with_suffix('.json').exists()
+                custom_home = home / 'claude-home'
+                custom = custom_home / 'profile'
+                custom.mkdir(parents=True)
+                custom_config = custom / '.claude.json'
+                custom_config.write_text(json.dumps({'mcpServers': {'other': {'command': 'keep'}}}))
+                custom_env = dict(env, HOME=str(custom_home), USERPROFILE=str(custom_home),
+                                  XDG_CONFIG_HOME=str(custom_home / 'config'),
+                                  FETCHIRA_HOME=str(custom_home / 'data'), CLAUDE_CONFIG_DIR=str(custom))
+                for flags in (['--mcp'], ['--cli', '--remove-mcp']):
+                    subprocess.run([str(binary), 'install', *flags, '--agents', 'claude-code'],
+                                   env=custom_env, cwd=custom_home, capture_output=True, check=True, timeout=15)
+                    custom_servers = json.loads(custom_config.read_text())['mcpServers']
+                    assert custom_servers['other']['command'] == 'keep'
+                    if '--mcp' in flags:
+                        assert custom_servers['fetchira']['command'] == str(binary)
+                        assert (custom / 'skills/fetchira-mcp/SKILL.md').is_file()
+                    else:
+                        assert 'fetchira' not in custom_servers
+                        assert (custom / 'skills/fetchira-cli/SKILL.md').is_file()
+                assert not (custom_home / '.claude.json').exists()
+                assert not (custom_home / '.claude').exists()
                 print('install API passed: auth, validation, compatibility, refresh, opt-in conversion, preservation, detection')
             finally:
                 process.terminate()

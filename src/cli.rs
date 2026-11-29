@@ -1763,14 +1763,21 @@ fn has_fetchira(path: &Path) -> bool {
             .and_then(|servers| servers.get("fetchira"))
             .is_some();
     }
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+    let Ok(doc) = parse_json_config(&text) else {
         return false;
     };
-    ["mcpServers", "servers", "mcp"].iter().any(|section| {
+    ["mcpServers", "servers"].iter().any(|section| {
         doc.get(*section)
-            .and_then(Value::as_object)
-            .is_some_and(|servers| servers.contains_key("fetchira"))
-    })
+            .and_then(|servers| servers.get("fetchira"))
+            .is_some()
+    }) || doc
+        .get("mcp")
+        .and_then(Value::as_object)
+        .is_some_and(|mcp| {
+            mcp.contains_key("fetchira")
+                || opencode_server_map(mcp)
+                    .is_ok_and(|v2| v2 && mcp["servers"].get("fetchira").is_some())
+        })
 }
 
 fn mac_or_xdg(mac: PathBuf, xdg: PathBuf) -> PathBuf {
@@ -1785,14 +1792,23 @@ fn mcp_targets(h: &Path, appsup: &Path, xdg: &Path, codex: &Path) -> Vec<McpTarg
     let p = |rel: &str| h.join(rel);
     let claude_dir = mac_or_xdg(appsup.join("Claude"), xdg.join("Claude"));
     let code_dir = mac_or_xdg(appsup.join("Code"), xdg.join("Code"));
+    let claude = claude_config_path(h);
+    let opencode = if xdg.join("opencode/opencode.jsonc").exists()
+        && (has_fetchira(&xdg.join("opencode/opencode.jsonc"))
+            || !has_fetchira(&xdg.join("opencode/opencode.json")))
+    {
+        xdg.join("opencode/opencode.jsonc")
+    } else {
+        xdg.join("opencode/opencode.json")
+    };
     vec![
         McpTarget {
             name: "Claude Code",
             present: which("claude"),
-            installed: has_fetchira(&p(".claude.json")),
+            installed: has_fetchira(&claude),
             run: Box::new(reg_claude_code),
-            remove: Some(boxed_remove(p(".claude.json"), remove_json_mcp_servers)),
-            repair: Some(boxed_repair(p(".claude.json"), repair_json_mcp_servers)),
+            remove: Some(boxed_remove(claude.clone(), remove_json_mcp_servers)),
+            repair: Some(boxed_repair(claude, repair_json_mcp_servers)),
         },
         McpTarget {
             name: "Codex CLI",
@@ -1811,13 +1827,11 @@ fn mcp_targets(h: &Path, appsup: &Path, xdg: &Path, codex: &Path) -> Vec<McpTarg
         McpTarget {
             name: "OpenCode",
             present: xdg.join("opencode").exists() || which("opencode"),
-            installed: has_fetchira(&xdg.join("opencode/opencode.json")),
-            run: boxed(xdg.join("opencode/opencode.json"), reg_opencode),
-            remove: None,
-            repair: Some(boxed_repair(
-                xdg.join("opencode/opencode.json"),
-                repair_opencode_registration,
-            )),
+            installed: has_fetchira(&opencode.with_extension("json"))
+                || has_fetchira(&opencode.with_extension("jsonc")),
+            run: boxed(opencode.clone(), reg_opencode),
+            remove: Some(boxed_remove(opencode.clone(), remove_opencode_registration)),
+            repair: Some(boxed_repair(opencode, repair_opencode_registrations)),
         },
         McpTarget {
             name: "Gemini CLI",
@@ -1899,9 +1913,30 @@ fn which(cmd: &str) -> bool {
         .any(|d| Path::new(d).join(cmd).exists())
 }
 
+fn parse_json_config(text: &str) -> anyhow::Result<Value> {
+    let comments = regex::Regex::new(r#"("(?:\\.|[^"\\])*")|//[^\r\n]*|/\*[\s\S]*?\*/"#)?;
+    let text = comments.replace_all(text, |caps: &regex::Captures<'_>| {
+        caps.get(1).map_or(" ", |value| value.as_str()).to_string()
+    });
+    let commas = regex::Regex::new(r#"("(?:\\.|[^"\\])*")|,(\s*[}\]])"#)?;
+    let text = commas.replace_all(&text, |caps: &regex::Captures<'_>| {
+        if let Some(comma) = caps.get(0).filter(|_| caps.get(2).is_some()) {
+            if text[..comma.start()].trim_end().ends_with(['[', '{']) {
+                return comma.as_str().to_string();
+            }
+        }
+        caps.get(1)
+            .or_else(|| caps.get(2))
+            .map_or("", |value| value.as_str())
+            .to_string()
+    });
+    Ok(serde_json::from_str(&text)?)
+}
+
 fn read_obj(path: &Path) -> anyhow::Result<serde_json::Map<String, Value>> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(&text)
+        Ok(text) => parse_json_config(&text)
+            .and_then(|doc| Ok(serde_json::from_value(doc)?))
             .with_context(|| format!("parse {} (expected a JSON object)", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
@@ -1912,12 +1947,33 @@ fn write_obj(path: &Path, obj: &serde_json::Map<String, Value>) -> anyhow::Resul
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
+    let normalized = if let Some(bytes) = readable_config(path)? {
+        if serde_json::from_slice::<Value>(&bytes).is_err() {
+            parse_json_config(std::str::from_utf8(&bytes)?)?;
+            Some(backup_config(
+                path,
+                path.parent().context("config has no parent")?,
+                &bytes,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     config::write_atomic(
         path,
         &serde_json::to_string_pretty(&Value::Object(obj.clone()))?,
         false,
     )?;
-    Ok(format!("wrote {}", path.display()))
+    Ok(match normalized {
+        Some(backup) => format!(
+            "wrote {}; normalized JSONC; backup: {}",
+            path.display(),
+            backup.display()
+        ),
+        None => format!("wrote {}", path.display()),
+    })
 }
 
 fn readable_config(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
@@ -2034,9 +2090,11 @@ fn remove_json_registration_in(
             path.display()
         ));
     };
-    let mut obj: serde_json::Map<String, Value> = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse {} (expected a JSON object)", path.display()))?;
-    let Some(servers) = obj.get_mut(section) else {
+    let mut obj: serde_json::Map<String, Value> =
+        serde_json::from_value(parse_json_config(std::str::from_utf8(&bytes)?)?)
+            .with_context(|| format!("parse {} (expected a JSON object)", path.display()))?;
+    let mut doc = Value::Object(obj);
+    let Some(servers) = doc.pointer_mut(&format!("/{section}")) else {
         return Ok(format!(
             "MCP registration already absent from {}",
             path.display()
@@ -2052,6 +2110,7 @@ fn remove_json_registration_in(
         ));
     }
     let backup = backup_config(path, backup_root, &bytes)?;
+    obj = serde_json::from_value(doc)?;
     write_obj(path, &obj)?;
     Ok(removed_message(path, &backup))
 }
@@ -2146,10 +2205,22 @@ fn repair_json_registration(
     let Some(bytes) = readable_config(path)? else {
         return Ok("unchanged".into());
     };
-    let mut doc: Value =
-        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    let mut doc: Value = parse_json_config(std::str::from_utf8(&bytes)?)
+        .with_context(|| format!("parse {}", path.display()))?;
+    let section = if section == "mcp"
+        && doc
+            .get("mcp")
+            .and_then(Value::as_object)
+            .map(opencode_server_map)
+            .transpose()?
+            .unwrap_or(false)
+    {
+        "/mcp/servers".to_string()
+    } else {
+        format!("/{section}")
+    };
     let Some(server) = doc
-        .get_mut(section)
+        .pointer_mut(&section)
         .and_then(|servers| servers.get_mut("fetchira"))
     else {
         return Ok("unchanged".into());
@@ -2192,7 +2263,45 @@ fn repair_opencode_registration(
     backup_root: &Path,
     bin: &str,
 ) -> anyhow::Result<String> {
-    repair_json_registration(path, backup_root, bin, "mcp")
+    let Some(bytes) = readable_config(path)? else {
+        return Ok("unchanged".into());
+    };
+    let mut obj = read_obj(path)?;
+    let mut changed = false;
+    if let Some(mcp) = obj.get_mut("mcp").and_then(Value::as_object_mut) {
+        if opencode_server_map(mcp)? {
+            if let Some(server) = mcp.remove("fetchira") {
+                mcp["servers"]
+                    .as_object_mut()
+                    .context("mcp.servers must be a JSON object")?
+                    .insert("fetchira".into(), server);
+                changed = true;
+            }
+            if let Some(server) = mcp["servers"]
+                .get_mut("fetchira")
+                .and_then(Value::as_object_mut)
+            {
+                if let Some(enabled) = server.remove("enabled") {
+                    let enabled = enabled.as_bool().context("enabled must be a boolean")?;
+                    server.entry("disabled").or_insert(json!(!enabled));
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed {
+        backup_config(path, backup_root, &bytes)?;
+        write_obj(path, &obj)?;
+    }
+    let message = repair_json_registration(path, backup_root, bin, "mcp")?;
+    if changed && message == "unchanged" {
+        Ok(format!(
+            "updated Fetchira registration in {}",
+            path.display()
+        ))
+    } else {
+        Ok(message)
+    }
 }
 fn repair_vscode_registration(
     path: &Path,
@@ -2265,16 +2374,183 @@ fn reg_vscode(path: &Path, config_home: &Path, bin: &str) -> anyhow::Result<Stri
     write_obj(path, &obj)
 }
 
-/// OpenCode: `{ "mcp": { "fetchira": { "type": "local", "command": [bin], "enabled": true } } }`.
+fn opencode_server_map(mcp: &serde_json::Map<String, Value>) -> anyhow::Result<bool> {
+    let Some(servers) = mcp.get("servers") else {
+        return Ok(false);
+    };
+    let servers = servers
+        .as_object()
+        .context("mcp.servers must be an object")?;
+    if servers.get("type").is_some_and(Value::is_string)
+        || servers.get("command").is_some_and(Value::is_array)
+        || servers.get("url").is_some_and(Value::is_string)
+    {
+        anyhow::ensure!(
+            servers.keys().all(|key| [
+                "type",
+                "command",
+                "url",
+                "environment",
+                "enabled",
+                "disabled",
+                "cwd",
+                "timeout",
+                "oauth",
+                "headers",
+                "protocol",
+                "pool",
+                "codemode"
+            ]
+            .contains(&key.as_str())),
+            "ambiguous OpenCode server named servers"
+        );
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        servers.values().all(Value::is_object),
+        "ambiguous OpenCode mcp.servers"
+    );
+    anyhow::ensure!(
+        mcp.keys()
+            .all(|key| ["servers", "timeout", "fetchira"].contains(&key.as_str())),
+        "mixed OpenCode server formats"
+    );
+    anyhow::ensure!(
+        !(mcp.contains_key("fetchira") && servers.contains_key("fetchira")),
+        "conflicting Fetchira registrations in OpenCode"
+    );
+    Ok(true)
+}
+
+fn opencode_v2(
+    mcp: &serde_json::Map<String, Value>,
+    version: Option<&str>,
+) -> anyhow::Result<bool> {
+    if opencode_server_map(mcp)? {
+        return Ok(true);
+    }
+    if mcp.keys().any(|key| key != "timeout") {
+        return Ok(false);
+    }
+    Ok(version
+        .and_then(|version| version.trim().split('.').next()?.parse::<u64>().ok())
+        .is_none_or(|major| major >= 2))
+}
+
+fn opencode_version(command: &Path, timeout: std::time::Duration) -> Option<String> {
+    let mut child = std::process::Command::new(command)
+        .arg("--version")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return child
+                    .wait_with_output()
+                    .ok()
+                    .and_then(|output| String::from_utf8(output.stdout).ok());
+            }
+            Ok(Some(_)) => return None,
+            Ok(None) if start.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+fn opencode_registration_paths(path: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    let mut shape = None;
+    for path in [path.with_extension("json"), path.with_extension("jsonc")] {
+        if readable_config(&path)?.is_none() {
+            continue;
+        }
+        let obj = read_obj(&path)?;
+        let Some(mcp) = obj.get("mcp") else {
+            continue;
+        };
+        let mcp = mcp.as_object().context("mcp must be an object")?;
+        let v2 = opencode_server_map(mcp)?;
+        if mcp.contains_key("fetchira") || (v2 && mcp["servers"].get("fetchira").is_some()) {
+            anyhow::ensure!(
+                shape.is_none_or(|shape| shape == v2),
+                "conflicting OpenCode formats across config files"
+            );
+            shape = Some(v2);
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+fn repair_opencode_registrations(
+    path: &Path,
+    backup_root: &Path,
+    bin: &str,
+) -> anyhow::Result<String> {
+    let mut messages = Vec::new();
+    for path in opencode_registration_paths(path)? {
+        let message = repair_opencode_registration(&path, backup_root, bin)?;
+        if message != "unchanged" {
+            messages.push(message);
+        }
+    }
+    Ok(if messages.is_empty() {
+        "unchanged".into()
+    } else {
+        messages.join("; ")
+    })
+}
+
+fn remove_opencode_registration(path: &Path, backup_root: &Path) -> anyhow::Result<String> {
+    let mut messages = Vec::new();
+    for path in opencode_registration_paths(path)? {
+        let obj = read_obj(&path)?;
+        let mcp = obj["mcp"].as_object().context("mcp must be an object")?;
+        let section = if opencode_server_map(mcp)? {
+            "mcp/servers"
+        } else {
+            "mcp"
+        };
+        messages.push(remove_json_registration_in(&path, backup_root, section)?);
+    }
+    Ok(messages.join("; "))
+}
+
 fn reg_opencode(path: &Path, config_home: &Path, bin: &str) -> anyhow::Result<String> {
+    opencode_registration_paths(path)?;
     let mut obj = read_obj(path)?;
     obj.entry("$schema")
         .or_insert_with(|| json!("https://opencode.ai/config.json"));
     let mcp = obj.entry("mcp").or_insert_with(|| json!({}));
     let m = mcp.as_object_mut().context("mcp must be a JSON object")?;
-    let mut server = json!({ "type": "local", "command": [bin], "enabled": true });
-    server["environment"] = registered_env(config_home);
-    m.insert("fetchira".into(), server);
+    let version = if m.is_empty() || m.keys().all(|key| key == "timeout") {
+        opencode_version(Path::new("opencode"), std::time::Duration::from_secs(2))
+    } else {
+        None
+    };
+    let v2 = opencode_v2(m, version.as_deref())?;
+    let mut server =
+        json!({ "type": "local", "command": [bin], "environment": registered_env(config_home) });
+    if v2 {
+        let servers = m.entry("servers").or_insert_with(|| json!({}));
+        let servers = servers
+            .as_object_mut()
+            .context("mcp.servers must be a JSON object")?;
+        servers.insert("fetchira".into(), server);
+        m.remove("fetchira");
+    } else {
+        server["enabled"] = json!(true);
+        m.insert("fetchira".into(), server);
+    }
     write_obj(path, &obj)
 }
 
@@ -2391,10 +2667,16 @@ fn reg_claude_code(config_home: &Path, bin: &str) -> anyhow::Result<String> {
     }
 }
 
+fn claude_config_path(home: &Path) -> PathBuf {
+    crate::skills::claude_config_dir()
+        .unwrap_or_else(|| home.to_path_buf())
+        .join(".claude.json")
+}
+
 fn user_claude_config() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|home| PathBuf::from(home).join(".claude.json"))
+        .map(|home| claude_config_path(Path::new(&home)))
 }
 
 pub fn help() {
@@ -2583,6 +2865,238 @@ mod tests {
     }
 
     #[test]
+    fn opencode_server_named_servers_is_not_a_container() {
+        let home = std::env::temp_dir().join(format!("fetchira-servers-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("opencode.jsonc");
+        let original = json!({"mcp": {
+            "servers": {"type": "local", "command": ["my-tool"]},
+            "fetchira": {"type": "local", "command": ["wrapper"], "enabled": false}
+        }});
+        std::fs::write(&path, original.to_string()).unwrap();
+        assert!(has_fetchira(&path));
+        assert!(!opencode_v2(original["mcp"].as_object().unwrap(), Some("2.0.0")).unwrap());
+        assert_eq!(
+            repair_opencode_registration(&path, &home, "new").unwrap(),
+            "unchanged"
+        );
+        assert_eq!(read_obj(&path).unwrap()["mcp"], original["mcp"]);
+        reg_opencode(&path, &home, "new").unwrap();
+        assert_eq!(
+            read_obj(&path).unwrap()["mcp"]["servers"],
+            original["mcp"]["servers"]
+        );
+        remove_opencode_registration(&path, &home).unwrap();
+        assert!(!has_fetchira(&path));
+        assert_eq!(
+            read_obj(&path).unwrap()["mcp"]["servers"],
+            original["mcp"]["servers"]
+        );
+        let ambiguous = json!({"mcp": {"servers": {"type": "local", "command": ["my-tool"], "fetchira": {"command": ["wrapper"]}}, "fetchira": {"command": ["wrapper"]}}});
+        std::fs::write(&path, ambiguous.to_string()).unwrap();
+        assert!(reg_opencode(&path, &home, "new").is_err());
+        assert!(repair_opencode_registrations(&path, &home, "new").is_err());
+        assert!(remove_opencode_registration(&path, &home).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            ambiguous.to_string()
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_version_timeout_reaps_the_child() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("fetchira-version-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let script = home.join("opencode");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
+                home.join("pid").display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let start = std::time::Instant::now();
+        assert!(opencode_version(&script, std::time::Duration::from_secs(1)).is_none());
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
+        if let Some(pid) = std::fs::read_to_string(home.join("pid"))
+            .ok()
+            .and_then(|pid| pid.trim().parse::<i32>().ok())
+        {
+            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        }
+        std::fs::write(&script, "#!/bin/sh\necho 2.0.0\n").unwrap();
+        assert_eq!(
+            opencode_version(&script, std::time::Duration::from_secs(1)).as_deref(),
+            Some("2.0.0\n")
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn opencode_removal_checks_both_files_before_writing() {
+        let home = std::env::temp_dir().join(format!("fetchira-both-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("opencode.json");
+        let jsonc = path.with_extension("jsonc");
+        let legacy = json!({"mcp": {"fetchira": {"type": "local", "command": ["wrapper"]}, "other": {"command": ["keep"]}}});
+        let v2 =
+            json!({"mcp": {"servers": {"fetchira": {"type": "local", "command": ["wrapper"]}}}});
+        std::fs::write(&path, legacy.to_string()).unwrap();
+        std::fs::write(&jsonc, v2.to_string()).unwrap();
+        assert!(repair_opencode_registrations(&path, &home, "new").is_err());
+        assert!(remove_opencode_registration(&path, &home).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy.to_string());
+        assert_eq!(std::fs::read_to_string(&jsonc).unwrap(), v2.to_string());
+        std::fs::write(&jsonc, legacy.to_string()).unwrap();
+        remove_opencode_registration(&path, &home).unwrap();
+        for path in [&path, &jsonc] {
+            assert!(!has_fetchira(path));
+            assert_eq!(
+                read_obj(path).unwrap()["mcp"]["other"]["command"],
+                json!(["keep"])
+            );
+        }
+        assert_eq!(
+            std::fs::read_dir(home.join(".fetchira-mcp-backups"))
+                .unwrap()
+                .count(),
+            2
+        );
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn opencode_format_matches_existing_config_before_version() {
+        for (mcp, version, expected) in [
+            (json!({"servers": {}}), Some("1.19.6"), true),
+            (json!({"other": {"type": "local"}}), Some("2.0.0"), false),
+            (json!({}), Some("1.19.6"), false),
+            (json!({}), Some("2.0.0"), true),
+            (json!({"timeout": {"startup": 30000}}), None, true),
+            (json!({}), None, true),
+        ] {
+            assert_eq!(
+                opencode_v2(mcp.as_object().unwrap(), version).unwrap(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_formats_survive_install_repair_and_remove() {
+        let home =
+            std::env::temp_dir().join(format!("fetchira-opencode-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("opencode.jsonc");
+        for v2 in [false, true] {
+            let mut original = json!({"model": "keep", "mcp": {}});
+            let section = if v2 { "/mcp/servers" } else { "/mcp" };
+            if v2 {
+                original["mcp"]["servers"] = json!({});
+            }
+            original.pointer_mut(section).unwrap()["other"] =
+                json!({"type": "local", "command": ["keep"]});
+            std::fs::write(&path, original.to_string()).unwrap();
+            reg_opencode(&path, &home, "/bin/fetchira").unwrap();
+            assert!(has_fetchira(&path));
+            let installed = parse_json_config(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let server = &installed.pointer(section).unwrap()["fetchira"];
+            assert_eq!(server["command"], json!(["/bin/fetchira"]));
+            assert_eq!(server["environment"], registered_env(&home));
+            assert_eq!(server.get("enabled").is_some(), !v2);
+            assert_eq!(
+                repair_opencode_registration(&path, &home, "/bin/fetchira").unwrap(),
+                "unchanged"
+            );
+            remove_opencode_registration(&path, &home).unwrap();
+            assert!(!has_fetchira(&path));
+            let removed = read_obj(&path).unwrap();
+            assert_eq!(removed["mcp"], original["mcp"]);
+            assert_eq!(removed["model"], "keep");
+        }
+        std::fs::write(
+            &path,
+            r#"{
+            // retained settings
+            "mcp": {"servers": {"other": {"command": ["keep"]}},
+                "fetchira": {"type": "local", "command": ["wrapper", "serve"],
+                    "enabled": false, "environment": {"CUSTOM": "keep"}, "cwd": "/custom",},},
+        }"#,
+        )
+        .unwrap();
+        assert!(has_fetchira(&path));
+        repair_opencode_registration(&path, &home, "/bin/fetchira").unwrap();
+        let repaired = read_obj(&path).unwrap();
+        assert!(repaired["mcp"].get("fetchira").is_none());
+        let server = &repaired["mcp"]["servers"]["fetchira"];
+        assert_eq!(server["disabled"], true);
+        assert!(server.get("enabled").is_none());
+        assert_eq!(server["command"], json!(["wrapper", "serve"]));
+        assert_eq!(server["environment"]["CUSTOM"], "keep");
+        assert_eq!(server["cwd"], "/custom");
+        assert_eq!(
+            repair_opencode_registration(&path, &home, "/bin/fetchira").unwrap(),
+            "unchanged"
+        );
+        assert!(home.join(".fetchira-mcp-backups").exists());
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn vscode_jsonc_preserves_existing_servers() {
+        let home = std::env::temp_dir().join(format!("fetchira-vscode-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{// user config
+            "servers":{"other":{"command":"keep",},},"inputs":[],}"#,
+        )
+        .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let message = reg_vscode(&path, &home, "/bin/fetchira").unwrap();
+        assert!(message.contains("normalized JSONC"));
+        let backup = std::fs::read_dir(home.join(".fetchira-mcp-backups"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        let installed = read_obj(&path).unwrap();
+        assert_eq!(installed["servers"]["other"]["command"], "keep");
+        assert_eq!(installed["servers"]["fetchira"]["type"], "stdio");
+        assert_eq!(installed["inputs"], json!([]));
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn jsonc_preserves_strings_and_rejects_malformed_content() {
+        let parsed = parse_json_config(
+            r#"{/* comment */"url":"https://example.com/a,}","text":"\"//", "items":[1,2,],}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed["url"], "https://example.com/a,}");
+        assert_eq!(parsed["text"], "\"//");
+        assert_eq!(parsed["items"], json!([1, 2]));
+        for text in [
+            "{invalid",
+            "[,]",
+            "{,}",
+            "{/* unfinished",
+            "{\"a\": [1,,]}",
+            "{\"a\": 1/* comment */2}",
+        ] {
+            assert!(parse_json_config(text).is_err());
+        }
+    }
+
+    #[test]
     fn mcp_merge_preserves_existing() {
         let path = std::env::temp_dir().join("fetchira_install_test.json");
         std::fs::write(
@@ -2699,6 +3213,7 @@ mod tests {
             (reg_mcp_servers, "{\"mcpServers\":[]}"),
             (reg_vscode, "{\"servers\":null}"),
             (reg_opencode, "{\"mcp\":false}"),
+            (reg_opencode, "{\"mcp\":{\"servers\":[]}}"),
             (reg_codex, "broken = ["),
             (reg_codex, "mcp_servers = 42"),
         ] {

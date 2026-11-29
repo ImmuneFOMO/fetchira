@@ -128,7 +128,13 @@ fn regular_file(path: &Path) -> anyhow::Result<bool> {
 }
 
 pub(crate) fn skill_destinations(home: &Path) -> Vec<SkillDestination> {
-    skill_destinations_with(home, configured_codex_home())
+    skill_destinations_with(home, configured_codex_home(), claude_config_dir())
+}
+
+pub(crate) fn claude_config_dir() -> Option<PathBuf> {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 fn configured_codex_home() -> Option<PathBuf> {
@@ -146,7 +152,11 @@ fn path_exists(path: &Path) -> bool {
 /// Codex's documented user root is `$HOME/.agents/skills`; `$CODEX_HOME/skills` is its explicit
 /// profile root, and `.codex/skills` is a legacy source migrated on install. Gemini also scans
 /// `.agents/skills`.
-fn skill_destinations_with(home: &Path, codex_home: Option<PathBuf>) -> Vec<SkillDestination> {
+fn skill_destinations_with(
+    home: &Path,
+    codex_home: Option<PathBuf>,
+    claude_home: Option<PathBuf>,
+) -> Vec<SkillDestination> {
     // macOS's system /var -> /private/var alias is outside the untrusted agent paths.
     let root = home.canonicalize().unwrap_or_else(|_| home.to_path_buf());
     let agents = root.join(".agents");
@@ -160,7 +170,12 @@ fn skill_destinations_with(home: &Path, codex_home: Option<PathBuf>) -> Vec<Skil
     let codex = codex_home.unwrap_or_else(|| agents.clone());
     let codex_uses_shared_agents = codex == agents;
     let mut specs: Vec<(&'static str, PathBuf, Vec<PathBuf>, bool)> = vec![
-        ("Claude", root.join(".claude"), vec![], false),
+        (
+            "Claude",
+            claude_home.unwrap_or_else(|| root.join(".claude")),
+            vec![],
+            false,
+        ),
         ("Cursor", root.join(".cursor"), vec![], false),
         (
             "Codex",
@@ -258,6 +273,7 @@ pub(crate) fn install_skills_for_agents(
         bin,
         variant,
         configured_codex_home(),
+        claude_config_dir(),
         Some(agents),
     )
 }
@@ -332,7 +348,7 @@ pub(crate) fn preflight_skills_for_agents(
         .unwrap_or_else(|_| home.to_path_buf())
         .to_path_buf();
     let shared_agents = root.join(".agents");
-    let destinations = skill_destinations_with(home, configured_codex_home());
+    let destinations = skill_destinations_with(home, configured_codex_home(), claude_config_dir());
     let managed: Vec<PathBuf> = destinations
         .iter()
         .filter(|destination| destination_selected(destination, &shared_agents, agents))
@@ -347,7 +363,8 @@ pub(crate) fn preflight_skills_for_agents(
     // user selecting one agent gets an actionable conflict before another config file is edited.
     let visible = [".claude", ".cursor", ".agents", ".codex"]
         .into_iter()
-        .map(|name| root.join(name));
+        .map(|name| root.join(name))
+        .chain(claude_config_dir());
     let mut conflicts = Vec::new();
     for visible_root in visible {
         if managed.iter().any(|path| path == &visible_root) {
@@ -411,7 +428,7 @@ fn install_skills_with(
 ) -> Vec<SkillInstallResult> {
     let config_home = crate::cli::home();
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("fetchira"));
-    install_skills_with_agents(home, &config_home, &bin, variant, codex_home, None)
+    install_skills_with_agents(home, &config_home, &bin, variant, codex_home, None, None)
 }
 
 fn install_skills_with_agents(
@@ -420,13 +437,14 @@ fn install_skills_with_agents(
     bin: &Path,
     variant: SkillVariant,
     codex_home: Option<PathBuf>,
+    claude_home: Option<PathBuf>,
     selected_agents: Option<&[String]>,
 ) -> Vec<SkillInstallResult> {
     let shared_agents = home
         .canonicalize()
         .unwrap_or_else(|_| home.to_path_buf())
         .join(".agents");
-    skill_destinations_with(home, codex_home)
+    skill_destinations_with(home, codex_home, claude_home)
         .into_iter()
         .map(|dest| {
             let result = if variant == SkillVariant::Skip {
@@ -637,7 +655,7 @@ mod tests {
         fs::write(legacy.join("custom.md"), "user notes").unwrap();
         let run = |apply| {
             refresh_destinations(
-                skill_destinations_with(&home, None),
+                skill_destinations_with(&home, None, None),
                 &home.join("config"),
                 Path::new("/usr/local/bin/fetchira"),
                 apply,
@@ -690,7 +708,7 @@ mod tests {
         ));
         fs::create_dir_all(home.join(".codex")).unwrap();
         assert_eq!(
-            skill_destinations_with(&home, Some(home.join(".codex")))[2].parent,
+            skill_destinations_with(&home, Some(home.join(".codex")), None)[2].parent,
             home.canonicalize().unwrap().join(".agents")
         );
         let check = |v| assert!(install_skills_with(&home, v, None).iter().all(|r| r.ok));
@@ -722,7 +740,7 @@ mod tests {
             "keep"
         );
         assert_eq!(
-            skill_destinations_with(&home, None)[2].variants,
+            skill_destinations_with(&home, None, None)[2].variants,
             [SkillVariant::Cli]
         );
         fs::create_dir_all(home.join(".codex/skills")).unwrap();
@@ -788,7 +806,7 @@ mod tests {
 
         let results = install_skills_with(&home, SkillVariant::Both, None);
         assert!(results.iter().all(|result| result.ok), "{results:?}");
-        let destinations = skill_destinations_with(&home, None);
+        let destinations = skill_destinations_with(&home, None, None);
         assert_eq!(destinations.len(), 3, "Gemini shares .agents with Codex");
         let codex = destinations.iter().find(|d| d.name == "Codex").unwrap();
         assert_eq!(codex.parent, home.canonicalize().unwrap().join(".agents"));
@@ -859,7 +877,7 @@ mod tests {
         let custom = home.join("codex-profile");
         fs::create_dir_all(&custom).unwrap();
         fs::create_dir_all(home.join(".agents")).unwrap();
-        let destinations = skill_destinations_with(&home, Some(custom.clone()));
+        let destinations = skill_destinations_with(&home, Some(custom.clone()), None);
         assert_eq!(
             destinations.iter().map(|d| d.name).collect::<Vec<_>>(),
             ["Claude", "Cursor", "Codex", "Gemini"]

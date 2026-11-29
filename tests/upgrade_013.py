@@ -103,8 +103,12 @@ def wait_for_mcp(process):
 def isolated_env(home):
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
                XDG_CONFIG_HOME=str(home / "config"), FETCHIRA_HOME=str(home), RUST_LOG="off")
-    for name in ("FETCHIRA_MASTER_KEY", "FETCHIRA_MASTER_KEY_FILE", "CODEX_HOME"):
+    for name in list(env):
+        if name not in ("FETCHIRA_MASTER_KEY", "FETCHIRA_MASTER_KEY_FILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR") and not name.startswith("XDG_"):
+            continue
         env.pop(name, None)
+    env["XDG_CONFIG_HOME"] = str(home / "config")
+    env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if p != str(Path.home() / ".local/bin"))
     return env
 
 

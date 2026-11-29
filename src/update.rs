@@ -84,16 +84,30 @@ fn complete_integrations(home: &Path) -> anyhow::Result<Vec<crate::cli::Integrat
     let lock = options.open(home.join("agent-upgrade.lock"))?;
     lock.lock()?;
     let marker = home.join("agent-upgrade-complete");
-    if std::fs::read_to_string(&marker).ok().as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+    let agent_home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .context("HOME is required to refresh agent skills")?;
+    let mut roots: Vec<_> = crate::skills::skill_destinations(&agent_home)
+        .into_iter()
+        .map(|destination| destination.parent)
+        .collect();
+    roots.push(agent_home.clone());
+    for name in ["CODEX_HOME", "XDG_CONFIG_HOME"] {
+        if let Some(path) = std::env::var_os(name).filter(|value| !value.is_empty()) {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    let stamp = serde_json::to_string(&roots)?;
+    let profile_marker = home.join("agent-upgrade-roots");
+    if std::fs::read_to_string(&marker).ok().as_deref() == Some(env!("CARGO_PKG_VERSION"))
+        && std::fs::read_to_string(&profile_marker).ok().as_deref() == Some(&stamp)
+    {
         return Ok(vec![]);
     }
     if let Ok(cfg) = crate::cli::load_or_builtin(home) {
         crate::web::remove_unused_profiles(home, &cfg.accounts);
     }
-    let agent_home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .context("HOME is required to refresh agent skills")?;
     let bin = crate::cli::installation_binary()?;
     let results = refresh_integrations(&agent_home, home, &bin);
     let errors: Vec<_> = results
@@ -102,6 +116,7 @@ fn complete_integrations(home: &Path) -> anyhow::Result<Vec<crate::cli::Integrat
         .map(|r| format!("{}: {}", r.name, r.msg))
         .collect();
     anyhow::ensure!(errors.is_empty(), "{}", errors.join("; "));
+    crate::config::write_atomic(&profile_marker, &stamp, true)?;
     crate::config::write_atomic(&marker, env!("CARGO_PKG_VERSION"), true)?;
     Ok(results)
 }

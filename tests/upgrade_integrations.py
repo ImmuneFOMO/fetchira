@@ -52,9 +52,27 @@ CUSTOM = "keep"
 [mcp_servers.other]
 command = "/user/other"
 ''')
+            opencode = home / 'config/opencode/opencode.jsonc'
+            opencode.parent.mkdir(parents=True)
+            opencode_v2 = mode in ('bare', 'finish')
+            servers = {
+                'fetchira': {'type': 'local', 'command': [str(old), 'serve'],
+                             'environment': {'FETCHIRA_HOME': str(data), 'CUSTOM': 'keep'},
+                             'enabled': False, 'cwd': '/custom'},
+                'other': {'type': 'local', 'command': ['/user/other']},
+            }
+            opencode.write_text('// user config\n' + json.dumps({'mcp': {'servers': servers} if opencode_v2 else servers}))
+            opencode_json = opencode.with_suffix('.json')
+            opencode_json.write_text(json.dumps({'mcp': {'servers': servers} if opencode_v2 else servers}))
+            before_opencode = opencode.read_bytes()
             before_registration = registration.read_text()
+            claude = home / 'claude-profile'
+            claude.mkdir()
+            claude_registration = claude / '.claude.json'
+            claude_server = {'command': str(old), 'args': ['serve'], 'env': {'CUSTOM': 'keep'}}
+            claude_registration.write_text(json.dumps({'mcpServers': {'fetchira': claude_server}}))
             env = isolated_env(home)
-            env.update(FETCHIRA_HOME=str(data), FETCHIRA_NO_OPEN='1', PATH=str(stable.parent) + os.pathsep + env['PATH'])
+            env.update(CLAUDE_CONFIG_DIR=str(claude), FETCHIRA_HOME=str(data), FETCHIRA_NO_OPEN='1', PATH=str(stable.parent) + os.pathsep + env['PATH'])
             version = subprocess.run([str(stable), '--version'], env=env, cwd=home,
                                      capture_output=True, text=True, check=True).stdout.split()[-1]
             assert registration.read_text() == before_registration, '--version must not migrate integrations'
@@ -109,6 +127,18 @@ command = "/user/other"
                                    capture_output=True, check=True, timeout=15)
                 assert (data / 'agent-upgrade-complete').read_text() == version
                 assert tomllib.loads(registration.read_text()) == tomllib.loads(before_registration.replace(str(old), str(stable)))
+                assert json.loads(claude_registration.read_text())['mcpServers']['fetchira'] == dict(claude_server, command=str(stable))
+                assert not (home / '.claude.json').exists()
+                expected_servers = json.loads(json.dumps(servers).replace(str(old), str(stable)))
+                if opencode_v2:
+                    expected_servers['fetchira']['disabled'] = True
+                    del expected_servers['fetchira']['enabled']
+                repaired = json.loads(opencode.read_text())['mcp']
+                assert (repaired['servers'] if opencode_v2 else repaired) == expected_servers
+                assert any(p.read_bytes() == before_opencode for p in data.rglob('*.bak'))
+                repaired_json = json.loads(opencode_json.read_text())['mcp']
+                assert (repaired_json['servers'] if opencode_v2 else repaired_json) == expected_servers
+                opencode_time = opencode.stat().st_mtime_ns
                 assert config.read_bytes() == before_config
                 current_skill = home / '.agents/skills/fetchira-mcp'
                 assert (current_skill / 'references.md').is_file()
@@ -121,6 +151,16 @@ command = "/user/other"
                                capture_output=True, check=True, timeout=15)
                 assert (data / 'agent-upgrade-complete').stat().st_mtime_ns == marker_time
                 assert len(list(home.rglob('custom.txt'))) == 1
+                assert opencode.stat().st_mtime_ns == opencode_time
+                if mode == 'finish':
+                    second = home / 'second-profile'
+                    second.mkdir()
+                    second_config = second / '.claude.json'
+                    second_config.write_text(json.dumps({'mcpServers': {'fetchira': claude_server}}))
+                    second_env = dict(env, CLAUDE_CONFIG_DIR=str(second))
+                    subprocess.run([str(stable), '--finish-upgrade'], env=second_env, cwd=home,
+                                   capture_output=True, check=True, timeout=15)
+                    assert json.loads(second_config.read_text())['mcpServers']['fetchira']['command'] == str(stable)
                 print(f'PASS automatic {mode}: skill migration, Homebrew launcher repair, backups, choices, idempotency', flush=True)
             finally:
                 for process in processes:
