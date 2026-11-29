@@ -1,7 +1,25 @@
 use super::*;
 use crate::gateway::proxy::{self, Context};
 
-pub(super) async fn gateway(st: &HostedState, mut req: Request<axum::body::Body>) -> Response {
+pub(super) async fn gateway(st: &HostedState, req: Request<axum::body::Body>) -> Response {
+    let private = req.uri().path().strip_prefix("/t/").is_some_and(|path| {
+        path.split_once('/')
+            .is_some_and(|(_, tail)| tail.starts_with("settings"))
+    });
+    let mut response = dispatch(st, req).await;
+    if private {
+        response
+            .headers_mut()
+            .insert("cache-control", http::HeaderValue::from_static("no-store"));
+        response.headers_mut().insert(
+            "referrer-policy",
+            http::HeaderValue::from_static("no-referrer"),
+        );
+    }
+    response
+}
+
+async fn dispatch(st: &HostedState, mut req: Request<axum::body::Body>) -> Response {
     let identity = st.identity.as_ref().unwrap();
     let path = req.uri().path().to_string();
     let settings = proxy::settings_path(&path);
@@ -51,7 +69,7 @@ pub(super) async fn gateway(st: &HostedState, mut req: Request<axum::body::Body>
         )
     } else {
         let session = crate::gateway::session(&headers).unwrap_or_default();
-        let fresh = settings.unwrap().1 == "settings/key";
+        let fresh = matches!(settings.unwrap().1, "settings/key" | "settings/export");
         let Ok(member) = identity.owner(&session, fresh).await else {
             return StatusCode::FORBIDDEN.into_response();
         };
@@ -260,6 +278,72 @@ mod tests {
             .register_finish("browser", &id, Some(voucher), &credential)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn export_requires_fresh_matching_owner() {
+        let public = "https://gateway.example".parse().unwrap();
+        let db = PathBuf::from(format!("/tmp/export-identity-{}.db", rand::random::<u64>()));
+        let identity = crate::gateway::identity::Identity::open(&db, &public)
+            .await
+            .unwrap();
+        let (_, owner) = enroll(&identity, &identity.mint_voucher("tenant").await.unwrap()).await;
+        let (_, other) = enroll(&identity, &identity.mint_voucher("other").await.unwrap()).await;
+        identity.set_entitlement("tenant", "team").await.unwrap();
+        let (subject, member) =
+            enroll(&identity, &identity.invite(&owner, "Member").await.unwrap()).await;
+        identity.approve(&owner, &subject).await.unwrap();
+        let mut st = crate::hosted::tests::test_state(
+            crate::hosted::tests::fresh_store("export-auth").await,
+        );
+        st.identity = Some(identity);
+        st.socket_root = Some(PathBuf::from("/nonexistent"));
+        let request = |path: &str, token: &str| {
+            Request::builder()
+                .method("POST")
+                .uri(path)
+                .header("cookie", format!("__Host-fetchira_session={token}"))
+                .body(Body::empty())
+                .unwrap()
+        };
+        for path in [
+            "/t/tenant/settings/export/",
+            "/t/tenant/settings/%65xport",
+            "/t/other/../tenant/settings/export",
+            "/t/tenant%2f/settings/export",
+        ] {
+            assert_eq!(
+                gateway(&st, request(path, &owner)).await.status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        for token in [&other, &member, &"expired".to_string()] {
+            let response = gateway(&st, request("/t/tenant/settings/export", token)).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        }
+        let response = gateway(&st, request("/t/tenant/settings/export", &owner)).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["referrer-policy"], "no-referrer");
+        let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", db.display()))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session SET uv=? WHERE hash=?")
+            .bind(Utc::now().timestamp() - 301)
+            .bind(auth::hash_key(&owner))
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            gateway(&st, request("/t/tenant/settings/export", &owner))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        pool.close().await;
+        std::fs::remove_file(db).unwrap();
     }
 
     #[tokio::test]

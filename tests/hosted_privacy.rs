@@ -158,9 +158,11 @@ async fn worker_fixture() {
     let stderr_path = home.join("worker.stderr");
     let stdout = std::fs::File::create(&stdout_path).unwrap();
     let stderr = std::fs::File::create(&stderr_path).unwrap();
+    std::fs::create_dir(home.join("working")).unwrap();
     let mut server = Command::new(env!("CARGO_BIN_EXE_fetchira"))
         .arg("server")
         .env("FETCHIRA_BIND", addr.to_string())
+        .env("FETCHIRA_WORK_DIR", home.join("working"))
         .env("FETCHIRA_TENANT_ID", "privacy")
         .env("FETCHIRA_WORKER_SOCKET", home.join("worker.sock"))
         .env(

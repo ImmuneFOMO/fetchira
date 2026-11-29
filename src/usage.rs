@@ -919,7 +919,11 @@ impl Store {
         let actor = if worker { "worker" } else { actor };
         let action = if worker { fixed_action(action) } else { action };
         let target = if worker { None } else { target };
-        let detail = if worker { None } else { detail };
+        let detail = if worker {
+            detail.filter(|value| action == "instance.export" && value.parse::<u64>().is_ok())
+        } else {
+            detail
+        };
         self.expire_worker_logs().await?;
         sqlx::query(
             "INSERT INTO audit_log (created_at,actor,action,target,detail) VALUES (?,?,?,?,?)",
@@ -1990,7 +1994,7 @@ fn fixed_capability(value: &str) -> &str {
 fn fixed_action(value: &str) -> &str {
     match value {
         "setup" | "login" | "provider.replace" | "provider.add" | "provider.session"
-        | "api_key.create" | "api_key.revoke" | "remote.check" => value,
+        | "api_key.create" | "api_key.revoke" | "remote.check" | "instance.export" => value,
         _ => "admin",
     }
 }

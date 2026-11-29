@@ -99,6 +99,7 @@ pub(super) fn routes() -> AxumRouter<HostedState> {
         .route("/settings/script.js", get(script))
         .route("/settings/exchange", axum::routing::post(exchange))
         .route("/settings/key", axum::routing::post(save))
+        .route("/settings/export", axum::routing::post(export))
         .layer(middleware::from_fn(headers))
 }
 
@@ -130,7 +131,12 @@ async fn page(State(st): State<HostedState>) -> Response {
         .as_ref()
         .map(|w| format!("/t/{}", w.tenant))
         .unwrap_or_default();
-    axum::response::Html(format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Provider settings</title><script src=\"{prefix}/settings/script.js\" defer></script><body><h1>Provider settings</h1><p id=\"status\">Click to open your settings link.</p><button id=\"open\" type=\"button\">Open settings</button><form id=\"credentials\" hidden><label>Provider <select id=\"provider\">{options}</select></label><p><label>Account label (optional; use an existing label to replace its key) <input id=\"label\"></label></p><p><label>API key <input id=\"key\" type=\"password\" required autocomplete=\"off\"></label></p><button>Save credentials</button></form></body></html>")).into_response()
+    let export = if st.worker.is_some() {
+        "<section id=\"export\" hidden><h2>Export</h2><p>Download your configuration and workload state. Sessions and access tokens are excluded.</p><label><input id=\"include-credentials\" type=\"checkbox\">Include provider credentials</label><p><button id=\"download\" type=\"button\">Download export</button></p></section>"
+    } else {
+        ""
+    };
+    axum::response::Html(format!("<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>Provider settings</title><script src=\"{prefix}/settings/script.js\" defer></script><body><h1>Provider settings</h1><p id=\"status\">Click to open your settings link.</p><button id=\"open\" type=\"button\">Open settings</button><form id=\"credentials\" hidden><label>Provider <select id=\"provider\">{options}</select></label><p><label>Account label (optional; use an existing label to replace its key) <input id=\"label\"></label></p><p><label>API key <input id=\"key\" type=\"password\" required autocomplete=\"off\"></label></p><button>Save credentials</button></form>{export}</body></html>")).into_response()
 }
 
 async fn script(State(st): State<HostedState>) -> Response {
@@ -232,6 +238,49 @@ struct Key {
     provider: ProviderKind,
     key: String,
     label: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportForm {
+    #[serde(default)]
+    csrf: String,
+    #[serde(default)]
+    include_credentials: bool,
+}
+
+async fn export(
+    State(st): State<HostedState>,
+    mut headers: HeaderMap,
+    axum::Form(input): axum::Form<ExportForm>,
+) -> Response {
+    if st.worker.is_none() || st.identity.is_some() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let id = match browser_session(&st, &headers) {
+        Ok(id) => id,
+        Err(message) => return (StatusCode::FORBIDDEN, message).into_response(),
+    };
+    if let Ok(csrf) = input.csrf.parse() {
+        headers.insert("x-csrf-token", csrf);
+    }
+    let mut records = st.settings.lock().await;
+    if !records
+        .sessions
+        .get(&id)
+        .is_some_and(|session| valid_csrf(session, &headers))
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    records.sessions.remove(&id);
+    drop(records);
+    super::export::download(
+        st,
+        super::export::Options {
+            include_credentials: input.include_credentials,
+        },
+    )
+    .await
 }
 
 async fn save(
@@ -352,8 +401,19 @@ mod tests {
             .header("cookie", cookie)
             .header("x-csrf-token", csrf)
             .header("origin", origin)
-            .header("content-type", "application/json")
-            .body(Body::from(data.to_string()))
+            .header(
+                "content-type",
+                if path == "/settings/export" {
+                    "application/x-www-form-urlencoded"
+                } else {
+                    "application/json"
+                },
+            )
+            .body(Body::from(if path == "/settings/export" {
+                format!("csrf={csrf}&include_credentials=false")
+            } else {
+                data.to_string()
+            }))
             .unwrap()
     }
 
@@ -366,6 +426,61 @@ mod tests {
             .nth(1)
             .unwrap()
             .to_string()
+    }
+
+    #[tokio::test]
+    async fn export_requires_worker_settings_session_and_exact_origin() {
+        let mut st = state().await;
+        st.worker = Some(crate::gateway::proxy::Worker {
+            tenant: "tenant".into(),
+            socket: PathBuf::from("/unused"),
+            gateway_uid: 0,
+        });
+        let token = link(&st, None).await;
+        let response = app(&st)
+            .oneshot(post(
+                "/settings/exchange",
+                "",
+                "",
+                "https://settings.example",
+                json!({"token":token}),
+            ))
+            .await
+            .unwrap();
+        let (cookie, csrf) = exchanged(response).await;
+        for (cookie, csrf, origin) in [
+            (cookie.as_str(), csrf.as_str(), "https://other.example"),
+            (cookie.as_str(), "wrong", "https://settings.example"),
+            (
+                "__Host-fetchira_settings_other=wrong",
+                csrf.as_str(),
+                "https://settings.example",
+            ),
+        ] {
+            assert_eq!(
+                app(&st)
+                    .oneshot(post("/settings/export", cookie, csrf, origin, json!({})))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::FORBIDDEN
+            );
+        }
+        st.worker = None;
+        assert_eq!(
+            app(&st)
+                .oneshot(post(
+                    "/settings/export",
+                    &cookie,
+                    &csrf,
+                    "https://settings.example",
+                    json!({})
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[tokio::test]

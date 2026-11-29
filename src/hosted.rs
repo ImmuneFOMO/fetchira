@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{auth, cli, config, mcp::Fetchira, router::Router, usage::Store};
 
+mod export;
 mod identity;
 mod oauth;
 pub(crate) mod research;
@@ -244,6 +245,13 @@ async fn run_inner(
     let worker = config::hosted_worker()
         .then(crate::gateway::proxy::Worker::load)
         .transpose()?;
+    if worker.is_some() {
+        let work = std::env::var_os("FETCHIRA_WORK_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("export working directory unavailable"))?;
+        export::cleanup(&work)?;
+    }
     let socket_root = if identity.is_some() {
         let root = PathBuf::from(std::env::var("FETCHIRA_TENANT_SOCKET_ROOT")?);
         anyhow::ensure!(root.is_absolute(), "tenant socket root must be absolute");

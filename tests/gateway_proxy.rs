@@ -74,7 +74,13 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
     let gateway_home = root.join("gateway");
     let worker_home = root.join("worker");
     let socket_root = root.join("s");
-    for path in [&gateway_home, &worker_home, &socket_root.join("tenant")] {
+    let working = root.join("working");
+    for path in [
+        &gateway_home,
+        &worker_home,
+        &working,
+        &socket_root.join("tenant"),
+    ] {
         std::fs::create_dir_all(path).unwrap();
     }
     let mut fixture = Fixture {
@@ -136,6 +142,7 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
     fixture.children.push(
         worker_command
             .env("FETCHIRA_HOSTED_WORKER", "1")
+            .env("FETCHIRA_WORK_DIR", &working)
             .env("FETCHIRA_TENANT_ID", "tenant")
             .env("FETCHIRA_WORKER_SOCKET", &socket)
             .env(
@@ -182,6 +189,7 @@ async fn binaries_proxy_mcp_and_tenant_settings() {
     );
     let mut occupied = command(&worker_home)
         .env("FETCHIRA_HOSTED_WORKER", "1")
+        .env("FETCHIRA_WORK_DIR", &working)
         .env("FETCHIRA_TENANT_ID", "tenant")
         .env("FETCHIRA_WORKER_SOCKET", &socket)
         .env(

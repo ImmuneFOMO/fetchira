@@ -52,7 +52,11 @@ pub(crate) fn settings_path(path: &str) -> Option<(&str, &str)> {
     (valid_tenant(tenant)
         && matches!(
             tail,
-            "settings" | "settings/script.js" | "settings/exchange" | "settings/key"
+            "settings"
+                | "settings/script.js"
+                | "settings/exchange"
+                | "settings/key"
+                | "settings/export"
         ))
     .then_some((tenant, tail))
 }
@@ -72,7 +76,10 @@ pub(crate) fn allowed(method: &http::Method, path: &str, context: &Context) -> b
         && matches!(
             (method.as_str(), path),
             ("GET", "/settings" | "/settings/script.js")
-                | ("POST", "/settings/exchange" | "/settings/key")
+                | (
+                    "POST",
+                    "/settings/exchange" | "/settings/key" | "/settings/export"
+                )
         );
     (context.role == "owner" || context.role == "member") && (mcp || settings)
 }
@@ -448,7 +455,12 @@ mod tests {
         assert!(!allowed(&http::Method::POST, REVOKE_PATH, &revocation));
         assert!(allowed(&http::Method::POST, "/mcp", &ctx));
         assert!(allowed(&http::Method::POST, "/settings/key", &ctx));
+        assert!(allowed(&http::Method::POST, "/settings/export", &ctx));
+        ctx.scopes = vec!["mcp".into()];
+        assert!(!allowed(&http::Method::POST, "/settings/export", &ctx));
+        ctx.scopes.push("accounts:manage".into());
         ctx.role = "member".into();
+        assert!(!allowed(&http::Method::POST, "/settings/export", &ctx));
         assert!(!allowed(&http::Method::POST, "/settings/key", &ctx));
         assert!(!peer_allowed(Some(42), 43));
         assert!(!peer_allowed(None, 43));

@@ -77,8 +77,8 @@ refresh-token and key use checks the identity record. Removal cancels tracked
 requests, streams and durable research jobs and waits up to ten seconds for termination before reporting success. A timeout reports
 failure and can be retried. Research jobs reach a cancelled state with a fixed
 membership removal reason before success. A new invitation creates a new
-subject and fresh grants rather than rebinding the removed identity. Export delivery remains a separate
-implementation slice.
+subject and fresh grants rather than rebinding the removed identity. Owners can
+export through their worker settings.
 
 ## Tenant socket transport
 
@@ -99,12 +99,16 @@ Each worker runs `fetchira server` with:
 
 ```sh
 FETCHIRA_HOSTED_WORKER=1
+FETCHIRA_WORK_DIR=/work
 FETCHIRA_TENANT_ID=tenant-id
 FETCHIRA_WORKER_SOCKET=/run/fetchira/tenants/tenant-id/worker.sock
 FETCHIRA_GATEWAY_UID=10001
 FETCHIRA_PUBLIC_URL=https://mcp.fetchira.dev
 FETCHIRA_MASTER_KEY_FILE=/run/secrets/tenant-master-key
 ```
+
+Mount a private, separately quota-limited working directory at `/work` for
+transient exports. The worker removes leftover export files there at startup.
 
 Worker HTTP clients filter every DNS result and redirect to public hosts, including
 proxy endpoints; local browsers are unavailable. Self-host HTTP, stdio and CLI behavior is unchanged.
@@ -151,6 +155,21 @@ or chmods a path, and no socket directory is mounted. The runtime explicitly
 maps the gateway's host UID to worker-namespace UID 60000 and sets
 `FETCHIRA_GATEWAY_UID=60000`; unmapped host users remain 65534. See
 [node runtime](node-runtime.md) for provisioning and firewall prerequisites.
+
+Owners can POST `/t/<tenant-id>/settings/export` after verifying their passkey
+within five minutes and exchanging a settings link. The request uses the settings
+cookie, exact Origin and CSRF token, consuming that settings session. The settings
+page downloads a streamed tar containing `fetchira.toml` and a consistent, sanitized
+`usage.db` retaining only `usage`, `provider_cooldown`, `live_quota` and
+`research_job`, including stored research results; everything else is excluded.
+Extract these into a self-hosted instance home. Provider credentials
+are excluded unless `include_credentials=true` is explicitly confirmed. Sessions,
+OAuth state, API keys, debug captures and gateway state are always excluded.
+Responses use attachment, no-store and no-referrer headers. Transient snapshots
+use the separately quota-limited working area and are removed after completion or
+disconnect and at worker startup. Only one export runs per tenant; concurrent
+requests return 409. The browser submits a native form to stream the download to
+disk; the audit records only the export action and byte count. Export remains available during an owner export-only window.
 
 ## Directory reviewer
 

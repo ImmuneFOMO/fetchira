@@ -27,7 +27,8 @@ open.addEventListener('click', () => {
       provider.disabled = true;
     }
     form.hidden = false;
-    status.textContent = 'Enter your provider key here. This link permits saving credentials once.';
+    if (exportSection) exportSection.hidden = false;
+    status.textContent = exportSection ? 'Save credentials or download an export. This link permits one action.' : 'Enter your provider key here. This link permits saving credentials once.';
   }).catch(error => { status.textContent = error.message; });
 });
 form.addEventListener('submit', async event => {
@@ -41,5 +42,30 @@ form.addEventListener('submit', async event => {
   } finally {
     key.value = '';
     form.hidden = true;
+    if (exportSection) exportSection.hidden = true;
   }
 });
+const exportSection = document.getElementById('export');
+if (exportSection) {
+  document.getElementById('download').addEventListener('click', event => {
+    const include = document.getElementById('include-credentials').checked;
+    if (!confirm(include ? 'Include provider credentials? Anyone with this archive can use them.' : 'Download your instance without provider credentials?')) return;
+    event.target.disabled = true;
+    const download = document.createElement('form');
+    download.method = 'POST';
+    download.action = `${base}/export`;
+    for (const [name, value] of Object.entries({ csrf, include_credentials: String(include) })) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = name;
+      input.value = value;
+      download.appendChild(input);
+    }
+    document.body.appendChild(download);
+    download.submit();
+    download.remove();
+    form.hidden = true;
+    exportSection.hidden = true;
+    status.textContent = 'Export requested. If rejected, verify your passkey and request a new settings link.';
+  });
+}
