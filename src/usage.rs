@@ -1,6 +1,7 @@
 use chrono::{Datelike, Utc};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
 use sqlx::Row;
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::Duration;
 
 use crate::auth;
@@ -8,7 +9,7 @@ use crate::config::Reset;
 use crate::error::{Error, Result};
 use crate::providers::{LiveBalance, ProviderKind};
 
-tokio::task_local! { pub static HOSTED_REQUEST_ID: String; }
+tokio::task_local! { pub static HOSTED_REQUEST_ID: String; pub static HOSTED_CHARGE: Arc<AtomicBool>; }
 
 /// Keep provider recovery hints useful in both the local dashboard and hosted MCP responses.
 pub fn provider_login_hint(provider: &str) -> String {
@@ -22,6 +23,52 @@ pub fn provider_login_hint(provider: &str) -> String {
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
+}
+
+pub struct ProviderReservation {
+    store: Store,
+    provider: String,
+    label: String,
+    period: String,
+    probe_until: Option<i64>,
+    pending: bool,
+}
+
+impl ProviderReservation {
+    fn finish(&mut self, cost: i64, release_probe: bool) -> tokio::task::JoinHandle<()> {
+        self.pending = false;
+        let store = self.store.clone();
+        let provider = self.provider.clone();
+        let label = self.label.clone();
+        let period = self.period.clone();
+        let probe_until = if release_probe {
+            self.probe_until
+        } else {
+            None
+        };
+        tokio::spawn(async move {
+            if cost == 0 {
+                let _ = store.refund(&label, &period, 1).await;
+            } else if cost != 1 {
+                let _ = store.record(&provider, &label, &period, cost - 1).await;
+            }
+            if let Some(until) = probe_until {
+                let _ = store.release_cooldown(&label, until).await;
+            }
+        })
+    }
+
+    pub async fn settle(mut self, cost: Option<i64>) {
+        let _ = self.finish(cost.unwrap_or(0), cost.is_some()).await;
+    }
+}
+
+impl Drop for ProviderReservation {
+    fn drop(&mut self) {
+        if self.pending {
+            self.finish(0, true);
+        }
+    }
 }
 
 pub struct UsageRow {
@@ -1329,6 +1376,38 @@ impl Store {
         Ok(res.rows_affected() == 1)
     }
 
+    pub async fn reserve_provider(
+        &self,
+        provider: &str,
+        label: &str,
+        quota: i64,
+        period: &str,
+        probe_until: Option<i64>,
+    ) -> Result<Option<ProviderReservation>> {
+        let store = self.clone();
+        let provider = provider.to_string();
+        let label = label.to_string();
+        let period = period.to_string();
+        tokio::spawn(async move {
+            if !store
+                .reserve(&provider, &label, quota, &period, 1, probe_until)
+                .await?
+            {
+                return Ok(None);
+            }
+            Ok(Some(ProviderReservation {
+                store,
+                provider,
+                label,
+                period,
+                probe_until,
+                pending: true,
+            }))
+        })
+        .await
+        .map_err(|error| Error::Config(error.to_string()))?
+    }
+
     /// Hand back a reserved `cost` after the attempt it was claimed for failed.
     pub async fn refund(&self, label: &str, period: &str, cost: i64) -> Result<()> {
         sqlx::query("UPDATE usage SET used = max(used - ?, 0) WHERE label = ? AND period = ?")
@@ -2023,6 +2102,42 @@ mod tests {
         let out = clip(&big);
         assert!(out.contains("truncated"));
         assert!(out.starts_with('𝓍'));
+    }
+
+    #[tokio::test]
+    async fn dropped_provider_reservations_refund_but_settled_costs_remain() {
+        let path = std::env::temp_dir().join(format!(
+            "fetchira_reservation_drop_{}.db",
+            rand::random::<u64>()
+        ));
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        let reservation = store
+            .reserve_provider("tavily", "test", 3, "d", None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.usage_for("test", "d").await.unwrap().used, 1);
+        drop(reservation);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.usage_for("test", "d").await.unwrap().used != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let reservation = store
+            .reserve_provider("tavily", "test", 3, "d", None)
+            .await
+            .unwrap()
+            .unwrap();
+        reservation.settle(Some(2)).await;
+        assert_eq!(store.usage_for("test", "d").await.unwrap().used, 2);
+        assert!(store
+            .reserve_provider("tavily", "test", 2, "d", None)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(store.usage_for("test", "d").await.unwrap().used, 2);
     }
 
     #[tokio::test]

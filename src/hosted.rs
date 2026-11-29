@@ -61,6 +61,8 @@ struct HostedRequestLease {
     status: Option<tokio::sync::oneshot::Receiver<u16>>,
     _global: Option<tokio::sync::OwnedSemaphorePermit>,
     _key: Option<tokio::sync::OwnedSemaphorePermit>,
+    cancellation: CancellationToken,
+    charged: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Drop for HostedRequestLease {
@@ -72,14 +74,29 @@ impl Drop for HostedRequestLease {
         let store = self.store.clone();
         let request_id = self.request_id.clone();
         let key_id = self.key_id.clone();
+        let cancelled = self.cancellation.is_cancelled();
+        let charged = self.charged.load(std::sync::atomic::Ordering::Acquire);
         let latency_ms = self.started.elapsed().as_millis() as i64;
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 let _permit = permit;
-                let status = status.await.unwrap_or(500) as i64;
-                let _ = store
-                    .log_request(&request_id, &key_id, status, latency_ms)
-                    .await;
+                let status = status.await;
+                if (cancelled || status.is_err()) && !charged {
+                    let _ = store.cancel_request(&request_id, &key_id).await;
+                } else {
+                    let _ = store
+                        .log_request(
+                            &request_id,
+                            &key_id,
+                            if cancelled {
+                                499
+                            } else {
+                                status.unwrap_or(500) as i64
+                            },
+                            latency_ms,
+                        )
+                        .await;
+                }
             });
         }
     }
@@ -92,8 +109,9 @@ struct HostedResponse {
 
 impl Drop for HostedResponse {
     fn drop(&mut self) {
-        self.cancellation.cancel();
+        // Only an unfinished body is a disconnect; research jobs read this token after a normal reply.
         if let Some(mut stream) = self.stream.take() {
+            self.cancellation.cancel();
             // Keep RMCP's receiver alive until its terminal send signals service termination.
             tokio::spawn(async move {
                 use futures_util::StreamExt;
@@ -1988,6 +2006,21 @@ async fn authenticate(
         "x-fetchira-request-id",
         axum::http::HeaderValue::from_str(&request_id).unwrap(),
     );
+    let cancellation = state.updates.token().await.child_token();
+    let charged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (status_tx, status_rx) = tokio::sync::oneshot::channel();
+    let mut lease = HostedRequestLease {
+        store: state.store.clone(),
+        request_id: request_id.clone(),
+        key_id: key.id.clone(),
+        started: Instant::now(),
+        status: Some(status_rx),
+        _global: Some(global_permit),
+        _key: None,
+        cancellation: cancellation.clone(),
+        charged: charged.clone(),
+    };
+    let guard = cancellation.clone().drop_guard();
     let quota = match state
         .store
         .reserve_request(
@@ -2013,9 +2046,8 @@ async fn authenticate(
             return (StatusCode::SERVICE_UNAVAILABLE, "quota store unavailable").into_response();
         }
     };
-    let cancellation = state.updates.token().await.child_token();
-    let guard = cancellation.clone().drop_guard();
     req.extensions_mut().insert(cancellation.clone());
+    req.extensions_mut().insert(charged);
     let key_sem = {
         let mut active = state.key_active.lock().await;
         active
@@ -2059,17 +2091,8 @@ async fn authenticate(
         }
     };
     let _ = state.store.touch_api_key(&key.id).await;
-    let started = Instant::now();
-    let (status_tx, status_rx) = tokio::sync::oneshot::channel();
-    let lease = Arc::new(HostedRequestLease {
-        store: state.store.clone(),
-        request_id: request_id.clone(),
-        key_id: key.id.clone(),
-        started,
-        status: Some(status_rx),
-        _global: Some(global_permit),
-        _key: key_permit,
-    });
+    lease._key = key_permit;
+    let lease = Arc::new(lease);
     req.extensions_mut().insert(research::Context {
         lease: lease.clone(),
         cancellation: state.updates.token().await,
@@ -2197,12 +2220,19 @@ mod tests {
                 ClientRequest::InitializeRequest(_) => {
                     Ok(ServerResult::InitializeResult(self.get_info()))
                 }
-                ClientRequest::CallToolRequest(_) => {
+                ClientRequest::CallToolRequest(request) => {
                     let parts = context
                         .extensions
                         .get::<http::request::Parts>()
                         .expect("RMCP request parts");
                     assert!(parts.extensions.get::<Arc<HostedRequestLease>>().is_some());
+                    if request.params.name == "charged" {
+                        parts
+                            .extensions
+                            .get::<Arc<std::sync::atomic::AtomicBool>>()
+                            .unwrap()
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
                     self.started.add_permits(1);
                     let result = crate::mcp::cancellable(
                         parts.extensions.get::<CancellationToken>().unwrap().clone(),
@@ -2593,6 +2623,13 @@ mod tests {
         .await;
         assert_eq!(denied["error"], unknown["error"]);
         research_idle(&state).await;
+        let rows = state
+            .store
+            .recent_requests(Some(&key.id), 10)
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["status"] == 200), "{rows:?}");
         let done = research_call(&url, &key.plaintext, json!({"session":session})).await;
         assert_eq!(done["result"]["content"][0]["text"], "durable report");
         assert_eq!(
@@ -2737,6 +2774,86 @@ mod tests {
             mask_proxy("http://user:pass@192.0.2.123:6184"),
             "192.0.2.x:6184"
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_calls_refund_only_unused_quota() {
+        for json_response in [false, true] {
+            for charged in [false, true] {
+                let store = fresh_store("cancelled_quota").await;
+                let key = auth::generate_key("quota", [auth::Scope::Mcp]).unwrap();
+                store
+                    .save_api_key_with_limits(&key, "test", 100, 1, 0, 1, None)
+                    .await
+                    .unwrap();
+                let service = BlockingMcp {
+                    started: Arc::new(tokio::sync::Semaphore::new(0)),
+                    release: Arc::new(tokio::sync::Semaphore::new(0)),
+                    cancelled: Arc::new(tokio::sync::Semaphore::new(0)),
+                };
+                let state = test_state(store.clone());
+                let mcp = StreamableHttpService::new(
+                    {
+                        let service = service.clone();
+                        move || Ok(service.clone())
+                    },
+                    Arc::new(LocalSessionManager::default()),
+                    mcp_http_config(CancellationToken::new(), None)
+                        .with_json_response(json_response),
+                );
+                let app = axum::Router::new()
+                    .nest_service("/mcp", mcp)
+                    .layer(middleware::from_fn_with_state(state.clone(), authenticate))
+                    .with_state(state.clone());
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+                let server = tokio::spawn(async move {
+                    axum::serve(listener, app).await.unwrap();
+                });
+                let request = mcp_post(
+                    &reqwest::Client::new(),
+                    &url,
+                    &key.plaintext,
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":if charged { "charged" } else { "slow" },"arguments":{}}}),
+                );
+                let call = tokio::spawn(async move { request.send().await.unwrap() });
+                tokio::time::timeout(Duration::from_secs(2), service.started.acquire())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .forget();
+                if json_response {
+                    state.updates.token().await.cancel();
+                    let response = call.await.unwrap();
+                    let _ = response.bytes().await.unwrap();
+                } else {
+                    drop(call.await.unwrap());
+                }
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let rows = store.recent_requests(Some(&key.id), 10).await.unwrap();
+                        if (charged && rows.iter().any(|row| row["status"] == 499))
+                            || (!charged && rows.is_empty())
+                        {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("cancelled quota settles");
+                assert_eq!(
+                    store
+                        .reserve_request("replacement", &key.id, 100, 1, 0)
+                        .await
+                        .unwrap()
+                        .is_some(),
+                    !charged
+                );
+                assert_eq!(state.active.available_permits(), 64);
+                server.abort();
+            }
+        }
     }
 
     #[tokio::test]

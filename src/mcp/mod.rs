@@ -990,6 +990,9 @@ impl ServerHandler for Fetchira {
                 None,
             ));
         }
+        let charged = http
+            .and_then(|parts| parts.extensions.get::<Arc<std::sync::atomic::AtomicBool>>())
+            .cloned();
         let hosted_cancel = context
             .extensions
             .get::<tokio_util::sync::CancellationToken>()
@@ -1012,6 +1015,12 @@ impl ServerHandler for Fetchira {
             .call(rmcp::handler::server::tool::ToolCallContext::new(
                 self, request, context,
             ));
+        let call = async {
+            match charged {
+                Some(charged) => crate::usage::HOSTED_CHARGE.scope(charged, call).await,
+                None => call.await,
+            }
+        };
         let cancellation = async {
             match hosted_cancel {
                 Some(token) => token.cancelled().await,

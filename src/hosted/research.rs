@@ -48,7 +48,8 @@ impl Context {
                 return Err(ErrorData::invalid_params("Two research jobs are already running for this key; poll an existing session or wait for it to finish.", None));
             }
             let request_id = ctx.lease.request_id.clone();
-            tokio::spawn(crate::usage::HOSTED_REQUEST_ID.scope(request_id, async move {
+            let charged = ctx.lease.charged.clone();
+            tokio::spawn(crate::usage::HOSTED_REQUEST_ID.scope(request_id, crate::usage::HOSTED_CHARGE.scope(charged, async move {
                 let outcome = tokio::select! {
                     result = work => result,
                     _ = ctx.cancellation.cancelled() => Err(ErrorData::internal_error("Research interrupted by server update; start a new deep_research call.", None)),
@@ -61,7 +62,7 @@ impl Context {
                     Err(error) => (None, Some(error.message.to_string())),
                 };
                 let _ = ctx.lease.store.finish_research_job(&job, result.as_deref(), error.as_deref()).await;
-            }));
+            })));
             Ok(())
         });
         admission

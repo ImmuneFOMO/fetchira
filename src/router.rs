@@ -461,13 +461,13 @@ impl Router {
             for (i, _rem, blabel, quota, period, probe_until) in cands {
                 let b = &self.buckets[i];
                 // Reserve 1 before the call so concurrent callers can't overrun the quota.
-                if !self
+                let Some(reservation) = self
                     .store
-                    .reserve(kind.as_str(), &blabel, quota, &period, 1, probe_until)
+                    .reserve_provider(kind.as_str(), &blabel, quota, &period, probe_until)
                     .await?
-                {
+                else {
                     continue;
-                }
+                };
                 let t0 = Instant::now();
                 let mut http_trace = None;
                 let res = match &b.conn {
@@ -497,6 +497,22 @@ impl Router {
                     }
                     Conn::Web(c, _) => b.provider.call_web(c, cap, input, &b.label).await,
                 };
+                let cost = match &res {
+                    Ok(out)
+                        if cap != Capability::Read
+                            || !out.text.trim().is_empty()
+                            || out.image.is_some() =>
+                    {
+                        Some(out.cost)
+                    }
+                    _ => None,
+                };
+                if cost.is_some_and(|cost| cost > 0) {
+                    let _ = crate::usage::HOSTED_CHARGE.try_with(|charged| {
+                        charged.store(true, std::sync::atomic::Ordering::Release)
+                    });
+                }
+                reservation.settle(cost).await;
                 // Keep rotated cookies so the next process starts from the freshest token.
                 if let Ok(out) = &res {
                     if !out.cookie_updates.is_empty() {
@@ -559,20 +575,9 @@ impl Router {
                         // An empty read isn't an answer: let failover or the browser try.
                         if cap == Capability::Read && o.text.trim().is_empty() && o.image.is_none()
                         {
-                            let _ = self.store.refund(&blabel, &period, 1).await;
                             prev_fail = Some((acct.to_string(), 0));
                             last_err = Some(Error::BadResponse(kind.as_str()));
                             continue;
-                        }
-                        if let Some(until) = probe_until {
-                            let _ = self.store.release_cooldown(&blabel, until).await;
-                        }
-                        // The reservation already charged 1; settle the rest for costlier calls.
-                        if o.cost != 1 {
-                            let _ = self
-                                .store
-                                .record(kind.as_str(), &blabel, &period, o.cost - 1)
-                                .await;
                         }
                         if let Some(live) = o.live {
                             let _ = self.store.save_reply_live(&blabel, &period, &live).await;
@@ -628,7 +633,6 @@ impl Router {
                         });
                     }
                     Err(e) => {
-                        let _ = self.store.refund(&blabel, &period, 1).await;
                         match e {
                             Error::RateLimit {
                                 message,
@@ -2051,6 +2055,77 @@ mod tests {
         assert!(unavailable(Capability::Read, Some(ProviderKind::Exa))
             .to_string()
             .contains("exa"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_provider_call_refunds_its_reservation() {
+        use wiremock::{
+            matchers::{method, path},
+            Mock, MockServer, ResponseTemplate,
+        };
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_secs(30))
+                    .set_body_json(serde_json::json!({"results":[]})),
+            )
+            .mount(&server)
+            .await;
+        let path = std::env::temp_dir().join(format!(
+            "fetchira_cancelled_provider_{}.db",
+            rand::random::<u64>()
+        ));
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        let bucket = Bucket {
+            provider: Provider::with_base(ProviderKind::Tavily, server.uri()),
+            conn: Conn::Api(reqwest::Client::new()),
+            key: "test".into(),
+            label: "cancelled".into(),
+            quota: 1,
+            reset: Reset::Daily,
+            dr_quota: 0,
+            dr_reset: Reset::Daily,
+            pinned: true,
+            dr_pinned: true,
+            proxy: None,
+        };
+        let router = std::sync::Arc::new(Router::from_parts(vec![bucket], store.clone()));
+        let task = tokio::spawn(async move {
+            router
+                .call(
+                    Capability::Search,
+                    &Input {
+                        query: Some("test".into()),
+                        ..Default::default()
+                    },
+                    Some(ProviderKind::Tavily),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while server.received_requests().await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let period = period_key(Reset::Daily);
+        assert_eq!(store.usage_for("cancelled", &period).await.unwrap().used, 1);
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while store.usage_for("cancelled", &period).await.unwrap().used != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(store
+            .reserve("tavily", "cancelled", 1, &period, 1, None)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
