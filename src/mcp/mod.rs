@@ -1,3 +1,4 @@
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
@@ -115,12 +116,20 @@ pub struct ReadArgs {
     /// serper "scrape", steel "screenshot"/"pdf", jina "screenshot"/"links", linkup "js",
     /// scrapingant "browser", zenrows "js". The exact set is documented by usage(provider=…).
     pub mode: Option<String>,
+    /// Return at most this many characters; a cut read ends with the `offset` that continues it.
+    pub max_chars: Option<NonZeroUsize>,
+    /// Characters to skip, to continue a cut read.
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 pub struct BrowserArgs {
     /// The URL to load in a headless browser.
     pub url: String,
+    /// Return at most this many characters; a cut read ends with the `offset` that continues it.
+    pub max_chars: Option<NonZeroUsize>,
+    /// Characters to skip, to continue a cut read.
+    pub offset: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -356,7 +365,7 @@ impl Fetchira {
 
     #[tool(
         title = "Web search",
-        description = "Web search across quota-aware providers. API providers return ranked title/url/snippet results; web providers (gemini_web, grok_web, chatgpt_web) return a synthesized answer with sources and a `session` token for follow-up turns. For chatgpt_web this is a full chat turn with web search on by default — `mode=\"chat\"` answers from the model alone. Local stdio supports attachments in `file`. Niche knobs: `topic`, `recency`, `domains`. Provider-specific extras (scholar/patents/places, structured extract…) are documented by usage(provider=…).",
+        description = "Web search across quota-aware providers. API providers return ranked title/url/snippet results; gemini_web, grok_web and chatgpt_web return a synthesized answer with sources and a `session` for follow-ups. chatgpt_web searches by default; `mode=\"chat\"` answers from the model alone. Provider extras (scholar, patents, places, extract…): usage(provider=…).",
         annotations(
             title = "Web search",
             read_only_hint = false,
@@ -383,7 +392,7 @@ impl Fetchira {
 
     #[tool(
         title = "Read web page",
-        description = "Read a known URL and return its main content as markdown; the default for page extraction. Falls back to a headless browser on failed or empty reads unless a provider is forced. Provider-specific extras via `mode` (crawl, structured extract, screenshot…) are documented by usage(provider=…).",
+        description = "Read a known URL and return its main content as markdown; the default for page extraction. Falls back to a headless browser on failed or empty reads unless a provider is forced. For long pages, pass `max_chars` (e.g. 8000) and continue with the `offset` the cut marker names. Provider-specific extras via `mode` (crawl, structured extract, screenshot…) are documented by usage(provider=…).",
         annotations(
             title = "Read web page",
             read_only_hint = true,
@@ -404,8 +413,12 @@ impl Fetchira {
         };
         validate_input(Capability::Read, &input, args.provider, true)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        self.run_http(context, Capability::Read, input, args.provider)
-            .await
+        let http = context.extensions.get::<http::request::Parts>().is_some();
+        let mut reply = self
+            .run_http(context, Capability::Read, input, args.provider)
+            .await?;
+        page_reply(&mut reply, args.offset, args.max_chars, http);
+        Ok(reply)
     }
 
     #[tool(
@@ -535,8 +548,12 @@ impl Fetchira {
         };
         validate_input(Capability::Browser, &input, None, true)
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        self.run_http(context, Capability::Browser, input, None)
-            .await
+        let http = context.extensions.get::<http::request::Parts>().is_some();
+        let mut reply = self
+            .run_http(context, Capability::Browser, input, None)
+            .await?;
+        page_reply(&mut reply, args.offset, args.max_chars, http);
+        Ok(reply)
     }
 
     #[tool(
@@ -725,10 +742,9 @@ fn inline_artifact(img: &crate::providers::OutImage) -> Content {
 }
 
 /// Web-only parts of the tool descriptions, cut while no web provider is set up.
-const WEB_NOTES: [&str; 6] = [
-    "; web providers (gemini_web, grok_web, chatgpt_web) return a synthesized answer with sources and a `session` token for follow-up turns",
-    " For chatgpt_web this is a full chat turn with web search on by default — `mode=\"chat\"` answers from the model alone.",
-    " Local stdio supports attachments in `file`.",
+const WEB_NOTES: [&str; 5] = [
+    "; gemini_web, grok_web and chatgpt_web return a synthesized answer with sources and a `session` for follow-ups",
+    " chatgpt_web searches by default; `mode=\"chat\"` answers from the model alone.",
     ", gemini_web, grok_web, chatgpt_web",
     " gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there).",
     " For logged-in web sessions (grok/gemini/chatgpt) also includes live per-tier limits and the selectable model/mode catalog with thinking levels — a locked mode (e.g. grok Expert/Heavy on a lapsed sub) reads 0/0.",
@@ -1008,6 +1024,7 @@ fn push_hit(hits: &mut Vec<serde_json::Value>, url: &str, title: &str) {
 }
 
 const HTTP_TEXT_CAP: usize = 100_000;
+const HTTP_PAGE_CAP: usize = HTTP_TEXT_CAP - 200;
 
 fn truncate_text(text: &mut String, cap: usize) {
     let count = text.chars().count();
@@ -1018,6 +1035,37 @@ fn truncate_text(text: &mut String, cap: usize) {
     let end = text.char_indices().nth(keep).map_or(text.len(), |(i, _)| i);
     text.truncate(end);
     text.push_str(&format!("\n[Truncated: {} characters cut.]", count - keep));
+}
+
+fn page_reply(
+    reply: &mut CallToolResult,
+    offset: Option<usize>,
+    max_chars: Option<NonZeroUsize>,
+    http: bool,
+) {
+    // Page inside cap_result's limit so a cut HTTP read still names its continuing offset.
+    let max_chars = match max_chars.map(NonZeroUsize::get) {
+        Some(max) if http => Some(max.min(HTTP_PAGE_CAP)),
+        None if http => Some(HTTP_PAGE_CAP),
+        max => max,
+    };
+    if reply.is_error == Some(true) || (offset.is_none() && max_chars.is_none()) {
+        return;
+    }
+    let text = reply
+        .content
+        .iter()
+        .filter_map(|c| c.raw.as_text().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    reply
+        .content
+        .retain(|c| !matches!(c.raw, RawContent::Text(_)));
+    reply.content.push(Content::text(crate::invoke::page(
+        &text,
+        offset.unwrap_or(0),
+        max_chars,
+    )));
 }
 
 fn cap_result(reply: &mut CallToolResult) {
@@ -2017,6 +2065,44 @@ mod tests {
         let json = serde_json::to_string(&tools).unwrap();
         for web in ["_web", "web session", "logged-in", "eb-provider", "`file`"] {
             assert!(!json.contains(web), "{web}");
+        }
+    }
+
+    #[test]
+    fn search_description_reads_cleanly_without_web_notes() {
+        let tools = setup_tools(Fetchira::tool_router().list_all(), &[]);
+        let search = tools.iter().find(|t| t.name == "search").unwrap();
+        assert_eq!(
+            search.description.as_deref(),
+            Some("Web search across quota-aware providers. API providers return ranked title/url/snippet results. Provider extras (scholar, patents, places, extract…): usage(provider=…).")
+        );
+    }
+
+    #[test]
+    fn read_window_joins_text_and_keeps_artifacts() {
+        let mut reply = CallToolResult::success(vec![
+            Content::text("abc"),
+            Content::image("AA==", "image/png"),
+            Content::text("def"),
+        ]);
+        page_reply(&mut reply, Some(2), NonZeroUsize::new(3), false);
+        assert_eq!(reply.content.len(), 2);
+        assert!(matches!(reply.content[0].raw, RawContent::Image(_)));
+        let RawContent::Text(text) = &reply.content[1].raw else {
+            panic!();
+        };
+        assert_eq!(
+            text.text,
+            "c\nd\n[Truncated: 2 characters cut; continue with offset=5.]"
+        );
+        for max_chars in [None, NonZeroUsize::new(150_000)] {
+            let mut reply = CallToolResult::success(vec![Content::text("é".repeat(150_000))]);
+            page_reply(&mut reply, None, max_chars, true);
+            cap_result(&mut reply);
+            let RawContent::Text(text) = &reply.content[0].raw else {
+                panic!();
+            };
+            assert!(text.text.ends_with("continue with offset=99800.]"));
         }
     }
 
