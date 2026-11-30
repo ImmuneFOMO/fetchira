@@ -438,14 +438,15 @@ impl Fetchira {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         let id = args.id;
+        // Not via read: its paging marker names an offset that fetch cannot take.
+        let input = Input {
+            url: Some(id.clone()),
+            ..Default::default()
+        };
+        validate_input(Capability::Read, &input, None, true)
+            .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let mut reply = self
-            .read(
-                Parameters(ReadArgs {
-                    url: id.clone(),
-                    ..Default::default()
-                }),
-                context,
-            )
+            .run_http(context, Capability::Read, input, None)
             .await?;
         if reply.is_error != Some(true) {
             let text = reply
@@ -1712,6 +1713,42 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| matches!(r.url.path(), "/search" | "/contents")));
+        mock.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/contents"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"results":[{"text":"a".repeat(150_000)}]})),
+            )
+            .mount(&mock)
+            .await;
+        let fetched: Value = post(
+            "/directory/openai",
+            "tools/call",
+            json!({"name":"fetch", "arguments":{"id":"https://example.com"}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        let text = fetched["result"]["structuredContent"]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text.ends_with(" characters cut.]") && !text.contains("offset="));
+        let read: Value = post(
+            "",
+            "tools/call",
+            json!({"name":"read", "arguments":{"url":"https://example.com", "offset":99_800}}),
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(read["result"]["content"][0]["text"], "a".repeat(50_200));
         match images {
             Some(value) => std::env::set_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE", value),
             None => std::env::remove_var("FETCHIRA_HTTP_ALLOW_CREATE_IMAGE"),
