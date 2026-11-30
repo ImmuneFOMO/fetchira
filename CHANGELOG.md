@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.26](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.25...v0.1.26) - 2026-11-30
+
+### Added
+
+- *(node)* add mtls node management api
+- *(node)* back up and restore tenants
+- *(node)* wake tenants on demand and stop idle ones
+- *(gateway)* enforce tenant-wide plan limits
+- *(hosted)* stream owner exports from tenant workers
+- *(gateway)* add reviewer password login
+- *(node)* run tenant workers in podman sandboxes with filtered egress
+- *(gateway)* authorize and proxy tenant requests over unix sockets
+- *(gateway)* add team members, invitations and revocation
+- *(hosted)* run tenant workers without payload logs
+- *(gateway)* add passkey login and tenant claim links
+- *(hosted)* bind directory profiles to their own resource urls
+- *(node)* add wrapped tenant keys and mtls unlock
+- *(mcp)* add setup tool with one-time settings links
+- *(deploy)* add self-host compose with caddy and oauth
+- *(mcp)* persist hosted research jobs
+- *(hosted)* add oauth authorization server
+- *(mcp)* prepare hosted directory tool surface
+- *(dist)* add plugin manifests, client adapters and registry releases
+- *(hosted)* serve mcp statelessly with host and origin checks
+- *(docker)* add api image and hosted defaults
+
+### Fixed
+
+- gdelt attribution, capture expiry and nimble allowance
+- *(hosted)* protect first-visit setup and password login
+- *(update)* preserve integrations owned by other installs
+- *(quota)* refund unused reservations on cancellation
+- *(install)* support opencode jsonc and claude config directory
+- *(npm)* run the pinned release binary
+
+### Other
+
+- add client install guide and release checks
+- add provider request template
+- add feature request template
+- add bug report template
+- add issue template config
+- add pull request template
+- add accessibility statement
+- add code of conduct
+
 ## [0.1.25](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.24...v0.1.25) - 2026-11-24
 
 ### Fixed
