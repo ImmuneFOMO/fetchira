@@ -1,4 +1,5 @@
 //! Local one-shot commands and the small pieces shared with MCP.
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
@@ -12,6 +13,27 @@ pub(crate) const IMAGE_PENDING: &str =
     "pass as `session` to create_image to fetch or edit this image";
 pub(crate) const IMAGE_READY: &str =
     "pass as `session` to create_image to edit this image in the same chat";
+
+/// Cut a page to `max_chars` from `offset`; the marker names the offset that continues it.
+pub(crate) fn page(text: &str, offset: usize, max_chars: Option<usize>) -> String {
+    let total = text.chars().count();
+    if offset > 0 && offset >= total {
+        return format!("[Offset {offset} is past the end; the page has {total} characters.]");
+    }
+    let rest = text.chars().skip(offset);
+    let Some(max) = max_chars else {
+        return rest.collect();
+    };
+    let mut out: String = rest.take(max).collect();
+    let cut = (total - offset).saturating_sub(max);
+    if cut > 0 {
+        out.push_str(&format!(
+            "\n[Truncated: {cut} characters cut; continue with offset={}.]",
+            offset + max
+        ));
+    }
+    out
+}
 
 pub(crate) fn session_footer(text: &mut String, session: Option<&str>, hint: &str) {
     if let Some(s) = session {
@@ -230,8 +252,8 @@ pub fn command_help(command: &str) -> String {
     let args = match command {
         "search" => format!("QUERY... {search_flags}"),
         "deep_research" | "dr" => format!("QUERY... {search_flags} [--depth standard|deep]"),
-        "read" => "URL [--provider P] [--mode M]".into(),
-        "browser" => "URL".into(),
+        "read" => "URL [--provider P] [--mode M] [--max-chars N] [--offset N]".into(),
+        "browser" => "URL [--max-chars N] [--offset N]".into(),
         "create_image" => {
             "PROMPT... [--provider P] [--path DEST] [--session S] [--file PATH]...".into()
         }
@@ -249,6 +271,8 @@ struct Request {
     /// Keep the prefixed form for a hosted MCP call; local routing consumes the prefix.
     remote_session: Option<String>,
     path: Option<PathBuf>,
+    max_chars: Option<NonZeroUsize>,
+    offset: Option<usize>,
 }
 
 fn parse(command: &str, args: impl Iterator<Item = String>) -> anyhow::Result<Request> {
@@ -265,6 +289,8 @@ fn parse_args(command: &str, mut args: impl Iterator<Item = String>) -> anyhow::
         provider: None,
         remote_session: None,
         path: None,
+        max_chars: None,
+        offset: None,
     };
     let mut words = Vec::new();
     let mut session = None;
@@ -285,6 +311,9 @@ fn parse_args(command: &str, mut args: impl Iterator<Item = String>) -> anyhow::
             "--max" | "--model" | "--topic" | "--recency" | "--domain" => search,
             "--depth" => cap == Some(Capability::DeepResearch),
             "--path" => image,
+            "--max-chars" | "--offset" => {
+                matches!(cap, Some(Capability::Read | Capability::Browser))
+            }
             _ => false,
         };
         if !allowed {
@@ -301,6 +330,20 @@ fn parse_args(command: &str, mut args: impl Iterator<Item = String>) -> anyhow::
                     value
                         .parse::<u32>()
                         .context("--max must be an unsigned integer")?,
+                )
+            }
+            "--max-chars" => {
+                req.max_chars = Some(
+                    value
+                        .parse()
+                        .context("--max-chars must be a positive integer")?,
+                )
+            }
+            "--offset" => {
+                req.offset = Some(
+                    value
+                        .parse()
+                        .context("--offset must be an unsigned integer")?,
                 )
             }
             "--model" => req.input.model = Some(value),
@@ -434,6 +477,12 @@ fn remote_arguments(req: &Request) -> rmcp::model::JsonObject {
                     insert(&mut args, "mode", serde_json::json!(mode));
                 }
             }
+            if let Some(max_chars) = req.max_chars {
+                insert(&mut args, "max_chars", serde_json::json!(max_chars));
+            }
+            if let Some(offset) = req.offset {
+                insert(&mut args, "offset", serde_json::json!(offset));
+            }
         }
         Some(Capability::Image) => {
             // MCP's image schema requires prompt even for a provider poll. An empty prompt
@@ -555,11 +604,15 @@ pub async fn run(
     let store = crate::usage::Store::open(&crate::config::resolve_db(home, &cfg.db_path)).await?;
     let router = Router::build(cfg, store).await?;
     let text = match req.capability {
-        Some(cap) => reply_text(
-            router.call(cap, &req.input, req.provider).await?,
-            cap,
-            req.path.as_deref(),
-        )?,
+        Some(cap) => page(
+            &reply_text(
+                router.call(cap, &req.input, req.provider).await?,
+                cap,
+                req.path.as_deref(),
+            )?,
+            req.offset.unwrap_or(0),
+            req.max_chars.map(NonZeroUsize::get),
+        ),
         None => {
             let views = router.usage_snapshot().await?;
             match req.provider {
@@ -689,6 +742,9 @@ mod tests {
             ("search", vec!["x", "--max", "no"]),
             ("search", vec!["x", "--provider", "unknown"]),
             ("read", vec!["a", "--file", "x"]),
+            ("search", vec!["x", "--max-chars", "5"]),
+            ("read", vec!["a", "--max-chars", "0"]),
+            ("browser", vec!["a", "--offset", "no"]),
             ("search", vec!["x", "--model", "--max", "5"]),
             ("search", vec!["x", "--bogus"]),
             ("search", vec!["x", "--session", "broken-token"]),
@@ -807,6 +863,10 @@ mod tests {
                 "steel",
                 "--mode",
                 "pdf",
+                "--max-chars",
+                "8000",
+                "--offset",
+                "100",
             ],
         )
         .unwrap();
@@ -814,6 +874,8 @@ mod tests {
         assert_eq!(args["url"], "https://example.test");
         assert_eq!(args["provider"], "steel");
         assert_eq!(args["mode"], "pdf");
+        assert_eq!(args["max_chars"], 8000);
+        assert_eq!(args["offset"], 100);
 
         let browser = request("browser", &["https://example.test"]).unwrap();
         let args = remote_arguments(&browser);
@@ -824,6 +886,22 @@ mod tests {
         let args = remote_arguments(&usage);
         assert_eq!(args["provider"], "serper");
         assert_eq!(args.len(), 1);
+    }
+
+    #[test]
+    fn page_windows_text_and_names_the_next_offset() {
+        assert_eq!(page("éabc", 0, None), "éabc");
+        assert_eq!(page("éabc", 1, None), "abc");
+        assert_eq!(
+            page("éabcdef", 1, Some(2)),
+            "ab\n[Truncated: 4 characters cut; continue with offset=3.]"
+        );
+        assert_eq!(page("éabc", 1, Some(3)), "abc");
+        assert_eq!(
+            page("éabc", 4, None),
+            "[Offset 4 is past the end; the page has 4 characters.]"
+        );
+        assert_eq!(page("", 0, Some(3)), "");
     }
 
     #[tokio::test]

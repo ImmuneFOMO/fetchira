@@ -17,9 +17,9 @@ The command forms are:
 
 ```text
 fetchira search QUERY... [--provider P] [--max N] [--session S] [--model M] [--mode M] [--topic T] [--recency R] [--domain D]... [--file PATH]...
-fetchira read URL [--provider P] [--mode M]
+fetchira read URL [--provider P] [--mode M] [--max-chars N] [--offset N]
 fetchira deep_research QUERY... [--provider P] [--max N] [--session S] [--model M] [--mode M] [--topic T] [--recency R] [--domain D]... [--file PATH]... [--depth standard|deep]
-fetchira browser URL
+fetchira browser URL [--max-chars N] [--offset N]
 fetchira create_image PROMPT... [--provider P] [--path DEST] [--session S] [--file PATH]...
 fetchira usage [PROVIDER]
 ```
@@ -63,6 +63,10 @@ mode only starts a provider job and returns the job ID; Fetchira does not poll c
 `browser` returns page content from Hyperbrowser, Browserless or Steel. It does not control
 your signed-in browser or perform arbitrary clicks. `read` can fall back to browser rendering
 when content is empty.
+
+`--max-chars N` returns at most N characters of a `read` or `browser` page. A cut page ends with
+`[Truncated: … continue with offset=X.]`; pass `--offset X` to read the next part. MCP takes the
+same `max_chars` and `offset` arguments.
 
 ## Sessions and research
 

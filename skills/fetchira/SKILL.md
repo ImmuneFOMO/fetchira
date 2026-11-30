@@ -28,9 +28,9 @@ known-URL read, or page read are already covered here.
 
 ```text
 fetchira search "QUERY" [--provider P] [--max N] [--session S] [--model M] [--mode M] [--topic T] [--recency R] [--domain D]... [--file PATH]...
-fetchira read "URL" [--provider P] [--mode M]
+fetchira read "URL" [--provider P] [--mode M] [--max-chars N] [--offset N]
 fetchira deep_research "QUERY" [same search flags] [--depth standard|deep]
-fetchira browser "URL"
+fetchira browser "URL" [--max-chars N] [--offset N]
 fetchira create_image "PROMPT" [--provider P] [--path DEST] [--session S] [--file PATH]...
 fetchira usage [PROVIDER]
 ```
