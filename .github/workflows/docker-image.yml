@@ -10,13 +10,29 @@ permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  image:
-    runs-on: ubuntu-latest
+  build:
+    name: ${{ matrix.image }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    strategy:
+      matrix:
+        image: [fetchira, fetchira-api]
+        arch: [amd64, arm64]
+        include:
+          - image: fetchira
+            file: Dockerfile
+            check: tests/hosted_container.py
+          - image: fetchira-api
+            file: Dockerfile.api
+            check: tests/api_container.py
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}" >> "$GITHUB_ENV"
 
       - uses: docker/setup-buildx-action@v3
 
@@ -29,44 +45,70 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ghcr.io/${{ github.repository_owner }}/fetchira
-          tags: |
-            type=ref,event=branch
-            type=ref,event=tag
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha
+          images: ${{ env.IMAGE }}
 
       - name: Build native image for runtime checks
         uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
+          file: ${{ matrix.file }}
           load: true
-          platforms: linux/amd64
-          tags: fetchira:smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          tags: ${{ matrix.image }}:smoke
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }},mode=max
 
-      - name: Check hosted auth, assets and headful Chrome
-        run: python3 tests/hosted_container.py fetchira:smoke
+      - name: Runtime checks
+        run: python3 ${{ matrix.check }} ${{ matrix.image }}:smoke
 
-      - uses: docker/build-push-action@v6
+      - name: Push by digest
+        id: push
+        uses: docker/build-push-action@v6
         with:
           context: .
-          file: Dockerfile
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
+          file: ${{ matrix.file }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
 
-  api-image:
+      - run: mkdir -p "$RUNNER_TEMP/digests" && touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish ${{ matrix.image }}
+    needs: build
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - image: fetchira
+            tags: |
+              type=ref,event=branch
+              type=ref,event=tag
+              type=raw,value=latest,enable={{is_default_branch}}
+              type=sha
+          - image: fetchira-api
+            tags: |
+              type=ref,event=branch
+              type=semver,pattern={{version}}
+              type=semver,pattern={{major}}.{{minor}}
+              type=raw,value=latest,enable={{is_default_branch}}
+              type=sha
     steps:
-      - uses: actions/checkout@v4
+      - run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${{ matrix.image }}" >> "$GITHUB_ENV"
 
-      - uses: docker/setup-qemu-action@v3
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: digests-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
 
       - uses: docker/setup-buildx-action@v3
 
@@ -79,35 +121,13 @@ jobs:
       - uses: docker/metadata-action@v5
         id: meta
         with:
-          images: ghcr.io/${{ github.repository_owner }}/fetchira-api
-          tags: |
-            type=ref,event=branch
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable={{is_default_branch}}
-            type=sha
+          images: ${{ env.IMAGE }}
+          tags: ${{ matrix.tags }}
 
-      - name: Build native image for runtime checks
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.api
-          load: true
-          platforms: linux/amd64
-          tags: fetchira-api:smoke
-          cache-from: type=gha,scope=api
-          cache-to: type=gha,scope=api,mode=max
-
-      - name: Check API stdio and HTTP runtimes
-        run: python3 tests/api_container.py fetchira-api:smoke
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: Dockerfile.api
-          push: true
-          platforms: linux/amd64,linux/arm64
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=api
-          cache-to: type=gha,scope=api,mode=max
+      - name: Push multi-platform manifest
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          args=()
+          for tag in $DOCKER_METADATA_OUTPUT_TAGS; do args+=(-t "$tag"); done
+          for digest in *; do args+=("$IMAGE@sha256:$digest"); done
+          docker buildx imagetools create "${args[@]}"
