@@ -76,7 +76,7 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: digests-${{ matrix.image }}-${{ matrix.arch }}
+          name: digests-${{ matrix.arch }}-${{ matrix.image }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -106,7 +106,8 @@ jobs:
 
       - uses: actions/download-artifact@v8
         with:
-          pattern: digests-${{ matrix.image }}-*
+          # Arch first: digests-fetchira-* would also match fetchira-api.
+          pattern: digests-*-${{ matrix.image }}
           path: ${{ runner.temp }}/digests
           merge-multiple: true
 
