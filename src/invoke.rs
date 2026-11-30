@@ -16,12 +16,16 @@ pub(crate) const IMAGE_READY: &str =
 
 /// Cut a page to `max_chars` from `offset`; the marker names the offset that continues it.
 pub(crate) fn page(text: &str, offset: usize, max_chars: Option<usize>) -> String {
+    let total = text.chars().count();
+    if offset > 0 && offset >= total {
+        return format!("[Offset {offset} is past the end; the page has {total} characters.]");
+    }
     let rest = text.chars().skip(offset);
     let Some(max) = max_chars else {
         return rest.collect();
     };
-    let mut out: String = rest.clone().take(max).collect();
-    let cut = rest.count().saturating_sub(max);
+    let mut out: String = rest.take(max).collect();
+    let cut = (total - offset).saturating_sub(max);
     if cut > 0 {
         out.push_str(&format!(
             "\n[Truncated: {cut} characters cut; continue with offset={}.]",
@@ -893,7 +897,11 @@ mod tests {
             "ab\n[Truncated: 4 characters cut; continue with offset=3.]"
         );
         assert_eq!(page("éabc", 1, Some(3)), "abc");
-        assert_eq!(page("éabc", 9, Some(3)), "");
+        assert_eq!(
+            page("éabc", 4, None),
+            "[Offset 4 is past the end; the page has 4 characters.]"
+        );
+        assert_eq!(page("", 0, Some(3)), "");
     }
 
     #[tokio::test]
