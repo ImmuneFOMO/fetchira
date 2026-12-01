@@ -1,6 +1,6 @@
 {
   "name": "fetchira",
-  "version": "0.1.26",
+  "version": "0.1.27",
   "title": "Fetchira",
   "description": "Web search, page reading and deep research across configured providers.",
   "icon": "icon.png",
@@ -21,7 +21,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "fetchira@0.1.26",
+        "fetchira@0.1.27",
         "serve"
       ],
       "env": {

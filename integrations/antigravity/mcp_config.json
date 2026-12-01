@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "fetchira@0.1.26",
+        "fetchira@0.1.27",
         "serve"
       ],
       "env": {

@@ -7,12 +7,12 @@
     "url": "https://github.com/ImmuneFOMO/fetchira",
     "source": "github"
   },
-  "version": "0.1.26",
+  "version": "0.1.27",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "fetchira",
-      "version": "0.1.26",
+      "version": "0.1.27",
       "transport": {
         "type": "stdio"
       },
