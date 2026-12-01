@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.27](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.26...v0.1.27) - 2026-12-01
+
+### Added
+
+- *(mcp)* page read and browser output with max_chars and offset
+
+### Fixed
+
+- *(mcp)* explain an offset past the end of a page
+- *(mcp)* keep fetch text out of read paging
+
+### Other
+
+- add glama score badge
+- *(docker)* keep each image's digests separate
+- *(docker)* build arm64 images on native runners
+
 ## [0.1.26](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.25...v0.1.26) - 2026-11-30
 
 ### Added
