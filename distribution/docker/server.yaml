@@ -7,10 +7,10 @@ meta:
 about:
   title: Fetchira
   description: Web search, page reading and deep research across configured providers.
-  icon: https://raw.githubusercontent.com/ImmuneFOMO/fetchira/v0.1.26/distribution/icon.png
+  icon: https://raw.githubusercontent.com/ImmuneFOMO/fetchira/v0.1.27/distribution/icon.png
 source:
   project: https://github.com/ImmuneFOMO/fetchira
-  branch: v0.1.26
+  branch: v0.1.27
   dockerfile: Dockerfile.api
 config:
   description: Keyless providers work without configuration.

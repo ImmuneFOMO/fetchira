@@ -2,7 +2,7 @@
 
 Web search, page reading and deep research across configured providers.
 
-Requires Node.js/npm and macOS or Linux. Starts `npx -y fetchira@0.1.26 serve` over local stdio.
+Requires Node.js/npm and macOS or Linux. Starts `npx -y fetchira@0.1.27 serve` over local stdio.
 
 Install with Claude Code:
 
