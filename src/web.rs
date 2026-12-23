@@ -203,6 +203,11 @@ pub(crate) fn detect_browser() -> Option<Browser> {
     browser_candidates(None).into_iter().next()
 }
 
+pub(crate) fn detect_chromium() -> Option<PathBuf> {
+    let mut found = browser_candidates(Some("chrome")).into_iter();
+    found.next().map(|browser| browser.bin)
+}
+
 // Chrome honours only the last `--disable-features`. DBSC binds Google cookies to the TPM so they
 // can't be replayed over HTTP; MacAppCodeSignClone leaks a Chrome.app copy per killed macOS run.
 pub(crate) const CHROME_DISABLE_FEATURES: &str =
@@ -1435,6 +1440,7 @@ mod tests {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         };
         remove_unused_profiles(
             &home,

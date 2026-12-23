@@ -1458,6 +1458,7 @@ async fn rate_limited_providers_are_unmetered() {
         reset: None,
         dr_quota: None,
         dr_reset: None,
+        model: None,
     };
     let cfg = Config {
         accounts: vec![
@@ -1494,6 +1495,7 @@ async fn unresolved_key_reference_skips_a_keyless_provider() {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         }],
         ..Default::default()
     };

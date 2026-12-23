@@ -84,7 +84,11 @@ provider reports its real remaining balance, Fetchira caches it and routes on it
 own calls down between reads; built-in quotas are only estimates for providers that report
 nothing. An explicit `quota` (or, for deep research, `dr_quota`) caps a live balance, so it can
 hold back a paid one; set `reset`/`dr_reset` to match your plan. A forced provider still obeys
-these limits.
+these limits. An optional `model` on a `chatgpt_web` or `gemini_web` `[[account]]` sets the default
+model (and, for ChatGPT, thinking level such as `"gpt-6.2 high"`) used when a call omits `model`.
+Unset, or once ChatGPT no longer offers that model, the provider's own default is used. Passing
+`model` on a call overrides it for that call only and doesn't change what is selected in the account
+itself.
 
 `FETCHIRA_DISABLE=create_image,grok_web` switches off MCP tools and providers by name: a listed
 tool is left out of the tool list and its calls are refused, and a listed provider is never
@@ -111,8 +115,9 @@ fetchira proxy LABEL direct
 
 `pool` needs `[proxy_pool]` in the config; see the example file. Accounts keep a stable pool
 assignment. Provider availability can depend on the account's region and proxy. A proxy can be
-`http`, `https` or `socks5`, with or without a login. In a URL, percent-encode special characters
-of the login (`%25` for `%`); `ip:port:user:password` is taken as it is.
+`http`, `https` or `socks5`, with or without a login, and ChatGPT's browser uses it too. In a URL,
+percent-encode special characters of the login (`%25` for `%`); `ip:port:user:password` is taken as
+it is.
 
 Logs go to stderr; set `RUST_LOG=fetchira=debug` for diagnostics. The dashboard Debug tab
 uses a bounded request/response log (24-hour retention by default). Disable capture with:

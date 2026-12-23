@@ -1,19 +1,25 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::time::{sleep, timeout};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::time::{sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 
-use super::{chatgpt_web, uuid4, Capability, Input, OutImage, Outcome};
+use super::{chatgpt_web, Capability, Input, OutImage, Outcome};
 use crate::error::{Error, Result};
-use crate::web::{close, detect_browser, Cookie, CHROME_DISABLE_FEATURES};
+use crate::proxy::{Relay, SocksLogin};
+use crate::web::{detect_chromium, Cookie, CHROME_DISABLE_FEATURES};
 
 // chatgpt.com generation is gated by an anti-bot defense pure HTTP can't pass (the real browser works,
 // a byte-identical replay 403s "unusual activity"). So we drive a real Chrome over CDP: inject the
@@ -26,7 +32,37 @@ use crate::web::{close, detect_browser, Cookie, CHROME_DISABLE_FEATURES};
 // browser matches the local, proven environment — headless new-mode renders differently enough
 // that image-heavy ChatGPT pages wedged its renderer on the hosted server.
 
-type Ws = WebSocketStream<MaybeTlsStream<TcpStream>>;
+/// One page's CDP socket and what its events told us.
+struct Ws {
+    sock: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    images: Vec<CdpImageResponse>,
+    models: Option<Value>,
+    /// What to change in the next send, and whether that send has left the page.
+    turn: Option<Turn>,
+    sent: Option<bool>,
+    proxy_login: Option<Value>,
+}
+
+/// The page keeps the account's own model and tools; only the request carries these.
+#[derive(Default)]
+struct Turn {
+    model: Option<(String, Option<String>)>,
+    search: bool,
+}
+
+impl Ws {
+    async fn connect(url: &str) -> Result<Self> {
+        let (sock, _) = connect_async(url).await?;
+        Ok(Self {
+            sock,
+            images: Vec::new(),
+            models: None,
+            turn: None,
+            sent: None,
+            proxy_login: None,
+        })
+    }
+}
 
 const CHAT_WAIT: u64 = 120;
 // Image generation runs longer than a chat turn (often 30-60s).
@@ -34,13 +70,33 @@ const CHAT_WAIT: u64 = 120;
 // an `img|poll|` session instead of failing the call, and the follow-up resumes the wait.
 const IMAGE_KICKOFF_WAIT: u64 = 90;
 const DRIVE_WAIT: Duration = Duration::from_secs(240);
+// Fits inside router::bounded_browser (30s) so limits() exits cleanly before cancellation.
+const LIMITS_WAIT: Duration = Duration::from_secs(24);
 const CDP_COMMAND_WAIT: Duration = Duration::from_secs(20);
+const PARK_CDP_WAIT: Duration = Duration::from_secs(2);
+const WARM_IDLE: Duration = Duration::from_secs(180);
+const EXTRA_TAB_IDLE: Duration = Duration::from_secs(30);
+const TRIM_AFTER: Duration = Duration::from_secs(2);
+// Past this another provider answers sooner than a free tab turns up.
+const BUSY_WAIT: Duration = Duration::from_secs(60);
+pub(crate) const BUSY: &str = "chatgpt_web: every browser tab is busy";
 // A normal-Chrome UA: the default `--headless` UA contains "HeadlessChrome", an instant Cloudflare tell.
 const UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
                   (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36";
+// Chrome honours only the last `--disable-features`, so append to CHROME_DISABLE_FEATURES.
+// Drops background browser services, preloaded TopChrome omnibox WebUIs, and the idle spare
+// renderer without touching site isolation (deep research drives a cross-origin OOPIF) or JS fingerprints.
+const CHATGPT_EXTRA_DISABLE_FEATURES: &str =
+    ",Translate,MediaRouter,OptimizationHints,BackForwardCache,\
+     PreloadTopChromeWebUI,WebUIOmniboxPopup,WebUIOmniboxFullPopup,WebUIOmniboxAimPopup,\
+     SpareRendererForSitePerProcess";
 
 fn headless_arg() -> Option<&'static str> {
     (std::env::var("FETCHIRA_BROWSER_HEADFUL").as_deref() != Ok("1")).then_some("--headless=new")
+}
+
+fn in_container() -> bool {
+    std::env::var("FETCHIRA_CONTAINER").as_deref() == Ok("1") || Path::new("/.dockerenv").exists()
 }
 
 fn normalize_conversation_cid(raw: &str) -> Result<String> {
@@ -102,10 +158,10 @@ pub(crate) fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `img|poll|<cid>|<query>` — `cid` is empty when ChatGPT accepted the prompt but the
+/// `img|poll|<cid>|<query>|<after>` — `cid` is empty when ChatGPT accepted the prompt but the
 /// conversation list has not listed it yet. The follow-up then scans recent threads
-/// for that exact submitted query instead of opening `/c/`.
-fn parse_img_poll(session: Option<&str>) -> Result<Option<(String, String)>> {
+/// for that exact query submitted since `after` instead of opening `/c/`.
+fn parse_img_poll(session: Option<&str>) -> Result<Option<(String, String, f64)>> {
     let Some(rest) = session.and_then(|s| s.strip_prefix("img|poll|")) else {
         return Ok(None);
     };
@@ -115,209 +171,982 @@ fn parse_img_poll(session: Option<&str>) -> Result<Option<(String, String)>> {
     } else {
         normalize_conversation_cid(raw_cid)?
     };
-    Ok(Some((cid, percent_decode(raw_query))))
+    let (raw_query, after) = raw_query.split_once('|').unwrap_or((raw_query, ""));
+    let after = after.parse().unwrap_or(0.0);
+    Ok(Some((cid, percent_decode(raw_query), after)))
 }
 
-/// Aborted callers can leave a headless profile behind after the parent process is killed.
-fn cleanup_stale_profiles() {
-    let now = SystemTime::now();
-    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+/// Names a profile after its owner. The second half tells runs apart when a container reuses pids.
+static PROFILE_PREFIX: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{PROFILE_NAME}{}-{:08x}",
+        std::process::id(),
+        rand::random::<u32>()
+    )
+});
+const PROFILE_NAME: &str = "fetchira-chatgpt-p";
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: signal 0 only asks whether the process exists.
+        let gone = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0;
+        !gone || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(not(unix))]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/NH", "/FI", &format!("PID eq {pid}")])
+            .output()
+            .map_or(true, |out| {
+                String::from_utf8_lossy(&out.stdout).contains(&format!(" {pid} "))
+            })
+    }
+}
+
+/// A killed process leaves its browser running on a profile that holds the session cookies.
+fn reap_orphans(dir: &Path) {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let (orphans, old): (Vec<_>, Vec<_>) = entries
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let owner = name
+                .strip_prefix(PROFILE_NAME)
+                .and_then(|rest| rest.split('-').next()?.parse::<u32>().ok());
+            let orphan = match owner {
+                Some(pid) => {
+                    !name.starts_with(PROFILE_PREFIX.as_str())
+                        && (pid == std::process::id() || !process_alive(pid))
+                }
+                // Older versions named no owner.
+                None => {
+                    name.starts_with("fetchira-cgpt-")
+                        && entry.metadata().ok()?.modified().ok()?.elapsed().ok()?
+                            > Duration::from_secs(3600)
+                }
+            };
+            orphan.then_some((entry.path(), owner.is_some()))
+        })
+        .partition(|(_, owned)| *owned);
+    if orphans.is_empty() && old.is_empty() {
+        return;
+    }
+    let ps = std::process::Command::new("ps")
+        .args(["-axww", "-o", "pid=,command="])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+    let users = |profile: &Path| -> Option<Vec<i32>> {
+        let arg = format!("--user-data-dir={}", profile.display());
+        let lines = ps.as_deref()?.lines().filter(|line| line.contains(&arg));
+        Some(
+            lines
+                .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+                .collect(),
+        )
+    };
+    for (profile, _) in &orphans {
+        #[cfg(unix)]
+        for pid in users(profile).unwrap_or_default() {
+            // SAFETY: the command line names a profile whose owner is gone.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        // A browser killed just now can still be writing.
+        if std::fs::remove_dir_all(profile).is_err() {
+            std::thread::sleep(Duration::from_millis(300));
+            let _ = std::fs::remove_dir_all(profile);
+        }
+    }
+    for (profile, _) in &old {
+        if users(profile).is_some_and(|pids| pids.is_empty()) {
+            let _ = std::fs::remove_dir_all(profile);
+        }
+    }
+}
+
+/// Calls that may run at once, each in its own tab. A small hosted server resets CDP under two.
+fn tab_limit() -> usize {
+    if headless_arg().is_none() || in_container() {
+        1
+    } else {
+        3
+    }
+}
+
+static TABS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(tab_limit()));
+// Held until the browser is reaped, so a hosted launch never overlaps the previous one's shutdown.
+static CHROMES: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(tab_limit())));
+// Parallel cold calls wait here for the first one's browser instead of starting their own.
+static LAUNCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static WARM_ENABLED: AtomicBool = AtomicBool::new(false);
+static BROWSERS: Mutex<Vec<Weak<Browser>>> = Mutex::new(Vec::new());
+static PARKED: Mutex<Vec<Tab>> = Mutex::new(Vec::new());
+
+pub struct WarmBrowserGuard;
+
+pub fn enable_warm_reuse() -> WarmBrowserGuard {
+    WARM_ENABLED.store(true, Ordering::SeqCst);
+    WarmBrowserGuard
+}
+
+impl Drop for WarmBrowserGuard {
+    fn drop(&mut self) {
+        WARM_ENABLED.store(false, Ordering::SeqCst);
+        drop(take_parked(|_| true));
+    }
+}
+
+/// Close every browser, also one that is in the middle of a call.
+pub async fn close_warm() {
+    WARM_ENABLED.store(false, Ordering::SeqCst);
+    let open: Vec<_> = std::mem::take(&mut *lock(&BROWSERS))
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect();
+    for browser in &open {
+        browser.close();
+    }
+    drop(take_parked(|_| true));
+    let _ = timeout(
+        Duration::from_secs(6),
+        CHROMES.acquire_many(tab_limit() as u32),
+    )
+    .await;
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn warm_enabled() -> bool {
+    WARM_ENABLED.load(Ordering::SeqCst)
+}
+
+fn warm_idle() -> Duration {
+    std::env::var("FETCHIRA_CHATGPT_WARM_IDLE_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(WARM_IDLE)
+}
+
+/// Whether a new browser could do better. Shutdown closes busy browsers and must not start one.
+fn should_retry_fresh(prompt_sent: bool, err: &Error) -> bool {
+    !prompt_sent
+        && warm_enabled()
+        && !matches!(
+            err,
+            Error::RateLimit { .. }
+                | Error::Provider {
+                    status: 400 | 404 | 503,
+                    ..
+                }
+        )
+}
+
+fn hash_account(cookies: &[Cookie], proxy: Option<&str>) -> [u8; 32] {
+    let mut parts: Vec<(&str, &str, &str, &str)> = cookies
+        .iter()
+        .map(|c| {
+            (
+                c.domain.as_str(),
+                c.path.as_str(),
+                c.name.as_str(),
+                c.value.as_str(),
+            )
+        })
+        .collect();
+    parts.sort_unstable();
+    let mut hasher = Sha256::new();
+    hasher.update(proxy.unwrap_or_default().as_bytes());
+    hasher.update([0]);
+    for (domain, path, name, value) in parts {
+        hasher.update(domain.as_bytes());
+        hasher.update([0]);
+        hasher.update(path.as_bytes());
+        hasher.update([0]);
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+        hasher.update(value.as_bytes());
+        hasher.update([0]);
+    }
+    hasher.finalize().into()
+}
+
+/// The process and its profile. Dropping it blocks until both are gone.
+struct Proc {
+    child: tokio::process::Child,
+    profile: PathBuf,
+    _relay: Option<Relay>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Proc {
+    fn drop(&mut self) {
+        // SIGTERM lets the browser remove its own temp dirs; SIGKILL after 3s, as `web::close`.
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            // SAFETY: `child` is not reaped yet, so the pid still names our browser.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+        }
+        #[cfg(not(unix))]
+        let _ = self.child.start_kill();
+        for i in 0..80 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
+            }
+            if i == 60 {
+                let _ = self.child.start_kill();
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_dir_all(&self.profile);
+    }
+}
+
+/// A Chrome signed in to one account, shared by the tabs of its calls. It closes with the last one.
+struct Browser {
+    proc: Mutex<Option<Proc>>,
+    account: [u8; 32],
+    endpoint: OnceLock<String>,
+    broken: AtomicBool,
+}
+
+impl Browser {
+    fn usable(&self, account: &[u8; 32]) -> bool {
+        self.account == *account
+            && !self.broken.load(Ordering::SeqCst)
+            && matches!(self.exited(), Ok(None))
+    }
+
+    fn exited(&self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match lock(&self.proc).as_mut() {
+            Some(proc) => proc.child.try_wait(),
+            None => Err(std::io::ErrorKind::NotConnected.into()),
+        }
+    }
+
+    /// Off the response path. Blocking work only: a runtime shutting down waits for a running
+    /// blocking task, and one it no longer starts is dropped, which closes the browser in place.
+    fn close(&self) {
+        let Some(proc) = lock(&self.proc).take() else {
+            return;
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => drop(rt.spawn_blocking(move || drop(proc))),
+            Err(_) => drop(proc),
+        }
+    }
+
+    /// Run one command on the browser itself rather than on a page.
+    async fn cmd(&self, method: &str, params: Value) -> Result<Value> {
+        let endpoint = self.endpoint.get().map(String::as_str).unwrap_or_default();
+        cmd(&mut Ws::connect(endpoint).await?, method, params).await
+    }
+}
+
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+struct Tab {
+    ws: Ws,
+    id: String,
+    /// The conversation it shows, so a follow-up can skip loading it.
+    session: Option<String>,
+    loaded: bool,
+    /// Set once trimmed; holds the window to restore.
+    asleep: Option<Option<i64>>,
+    parked_at: Instant,
+    browser: Arc<Browser>,
+}
+
+impl Drop for Tab {
+    fn drop(&mut self) {
+        // The last tab takes the browser with it; any other has to be closed on its own.
+        if Arc::strong_count(&self.browser) == 1 {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let (browser, id) = (self.browser.clone(), std::mem::take(&mut self.id));
+            rt.spawn(async move {
+                let close = browser.cmd("Target.closeTarget", json!({ "targetId": id }));
+                let _ = timeout(PARK_CDP_WAIT, close).await;
+            });
+        }
+    }
+}
+
+fn take_parked(pick: impl Fn(&Tab) -> bool) -> Vec<Tab> {
+    let mut parked = lock(&PARKED);
+    let (taken, kept) = std::mem::take(&mut *parked).into_iter().partition(pick);
+    *parked = kept;
+    taken
+}
+
+/// The parked tab that shows `session`, else the one unused for longest.
+fn take_reusable(account: &[u8; 32], session: Option<&str>) -> Option<Tab> {
+    let mut parked = lock(&PARKED);
+    let fits = |t: &Tab| t.browser.usable(account);
+    let i = parked
+        .iter()
+        .position(|t| session.is_some() && t.session.as_deref() == session && fits(t))
+        .or_else(|| parked.iter().position(fits))?;
+    Some(parked.remove(i))
+}
+
+/// Keep the tab for the next call. Trimming waits until the answer is out and no call follows.
+fn park(mut tab: Tab, idle: Duration) {
+    let at = Instant::now();
+    tab.parked_at = at;
+    let mut parked = lock(&PARKED);
+    if !warm_enabled() {
+        return;
+    }
+    parked.push(tab);
+    drop(parked);
+    tokio::spawn(async move {
+        sleep(TRIM_AFTER.min(idle)).await;
+        trim_parked(at).await;
+        sleep(EXTRA_TAB_IDLE.min(idle.saturating_sub(at.elapsed()))).await;
+        let has_sibling = {
+            let parked = lock(&PARKED);
+            parked.iter().find(|t| t.parked_at == at).is_some_and(|t| {
+                let same = |o: &&Tab| Arc::ptr_eq(&o.browser, &t.browser);
+                parked.iter().filter(same).count() > 1
+            })
+        };
+        if !has_sibling {
+            sleep(idle.saturating_sub(at.elapsed())).await;
+        }
+        drop(take_parked(|t| t.parked_at == at));
+    });
+}
+
+async fn trim_parked(at: Instant) {
+    let Some(mut tab) = take_parked(|t| t.parked_at == at).pop() else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with("fetchira-cgpt-"))
-        {
-            continue;
-        }
-        let stale = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| now.duration_since(t).ok())
-            .is_some_and(|age| age > Duration::from_secs(3600));
-        if stale {
-            let _ = std::fs::remove_dir_all(path);
-        }
+    let alone = Arc::strong_count(&tab.browser) == 1;
+    tab.asleep = Some(trim_for_park(&mut tab.ws, alone).await);
+    let mut parked = lock(&PARKED);
+    // A launch that emptied `PARKED` meanwhile may be waiting for this browser's permit.
+    if warm_enabled() && LAUNCH.try_lock().is_ok() {
+        parked.push(tab);
     }
 }
 
-fn foreign_img_poll(cap: Capability, session: Option<&str>) -> bool {
-    !matches!(cap, Capability::Image) && session.is_some_and(|s| s.starts_with("img|poll|"))
+/// Memory pressure hits every tab of the browser, so it waits until this is the only one.
+async fn trim_for_park(ws: &mut Ws, alone: bool) -> Option<i64> {
+    ws.images.clear();
+    let quiet = [
+        ("Network.disable", json!({})),
+        ("DOM.disable", json!({})),
+        ("Runtime.discardConsoleEntries", json!({})),
+        (
+            "Emulation.setFocusEmulationEnabled",
+            json!({ "enabled": false }),
+        ),
+    ];
+    for (method, params) in quiet {
+        let _ = cmd_on_within(ws, None, method, params, PARK_CDP_WAIT).await;
+    }
+    let window_id = cmd_on_within(
+        ws,
+        None,
+        "Browser.getWindowForTarget",
+        json!({}),
+        PARK_CDP_WAIT,
+    )
+    .await
+    .ok()
+    .and_then(|v| v.get("windowId").and_then(Value::as_i64));
+    // Hidden pages release GPU surfaces and caches much more aggressively than visible ones.
+    // A lost reply may still have minimized it, so wake restores whenever the id is known.
+    if let Some(id) = window_id {
+        let _ = cmd_on_within(
+            ws,
+            None,
+            "Browser.setWindowBounds",
+            json!({ "windowId": id, "bounds": { "windowState": "minimized" } }),
+            PARK_CDP_WAIT,
+        )
+        .await;
+    }
+    let _ = cmd_on_within(
+        ws,
+        None,
+        "HeapProfiler.collectGarbage",
+        json!({}),
+        PARK_CDP_WAIT,
+    )
+    .await;
+    if alone {
+        let _ = cmd_on_within(
+            ws,
+            None,
+            "Memory.simulatePressureNotification",
+            json!({ "level": "critical" }),
+            PARK_CDP_WAIT,
+        )
+        .await;
+    }
+    window_id
 }
 
-pub async fn run(cookies: &[Cookie], cap: Capability, input: &Input) -> Result<Outcome> {
-    // A switched-off create_image must not be reachable through another tool's session.
-    if foreign_img_poll(cap, input.session.as_deref()) && crate::mcp::switched_off("create_image") {
-        return Err(Error::Provider {
-            provider: "chatgpt_web",
-            status: 400,
-            body: "image session belongs to create_image".into(),
-        });
+async fn wake_warm(ws: &mut Ws, window_id: Option<i64>) -> Result<()> {
+    // A page left hidden fails Turnstile, so a failed restore discards the browser.
+    if let Some(id) = window_id {
+        cmd_on_within(
+            ws,
+            None,
+            "Browser.setWindowBounds",
+            json!({ "windowId": id, "bounds": { "windowState": "normal" } }),
+            PARK_CDP_WAIT,
+        )
+        .await?;
     }
-    let query = input.query.as_deref().unwrap_or_default().to_string();
-    let search = matches!(cap, Capability::Search) && chatgpt_web::web_search_on(input);
-    let browser = detect_browser()
-        .ok_or_else(|| Error::Config("no Chrome/Chromium for chatgpt_web browser mode".into()))?;
-    cleanup_stale_profiles();
-    clear_cdp_image_responses();
-    let profile = std::env::temp_dir().join(format!("fetchira-cgpt-{}", &uuid4()[..8]));
-    let port = free_port();
-    let mut child = tokio::process::Command::new(&browser.bin)
+    enable_page(ws).await
+}
+
+async fn enable_page(ws: &mut Ws) -> Result<()> {
+    for method in ["Network.enable", "DOM.enable"] {
+        cmd_on_within(ws, None, method, json!({}), PARK_CDP_WAIT).await?;
+    }
+    // Windows of one browser cover each other, and a covered page stops drawing.
+    if headless_arg().is_some() {
+        let on = json!({ "enabled": true });
+        cmd_on_within(
+            ws,
+            None,
+            "Emulation.setFocusEmulationEnabled",
+            on,
+            PARK_CDP_WAIT,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn start_err(why: impl std::fmt::Display) -> Error {
+    Error::Provider {
+        provider: "chatgpt_web",
+        status: 503,
+        body: format!("browser did not start: {why}"),
+    }
+}
+
+/// A new tab in this account's running Chrome, else in a new Chrome, which rules out a retry.
+async fn open_tab(
+    cookies: &[Cookie],
+    proxy: Option<&str>,
+    account: [u8; 32],
+    may_retry: &mut bool,
+) -> Result<Tab> {
+    let launching = LAUNCH.lock().await;
+    let running = lock(&BROWSERS)
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|b| b.usable(&account));
+    if let Some(browser) = running {
+        drop(launching);
+        // Its own window, since a background tab never draws.
+        let params = json!({ "url": "about:blank", "newWindow": true });
+        let tab = async {
+            let target = browser.cmd("Target.createTarget", params).await?;
+            attach_tab(browser.clone(), &target["targetId"]).await
+        }
+        .await;
+        if tab.is_err() {
+            browser.broken.store(true, Ordering::SeqCst);
+        }
+        return tab;
+    }
+    *may_retry = false;
+    let bin = detect_chromium().ok_or_else(|| start_err("no Chrome/Chromium found"))?;
+    // Another account's parked Chrome would keep its memory, and a hosted server's only permit.
+    drop(take_parked(|_| true));
+    launch(&bin, cookies, proxy, account).await
+}
+
+/// The account's proxy the way Chrome takes it: its address and the login it asks for.
+async fn chrome_proxy(proxy: &str) -> Result<(String, Option<(String, String)>, Option<Relay>)> {
+    if let Some(socks) = SocksLogin::new(proxy) {
+        let relay = socks.relay().await.map_err(start_err)?;
+        return Ok((relay.url.clone(), Some(relay.login.clone()), Some(relay)));
+    }
+    let (url, login) = crate::proxy::split_auth(proxy);
+    Ok((url.replacen("socks5h://", "socks5://", 1), login, None))
+}
+
+async fn launch(
+    bin: &Path,
+    cookies: &[Cookie],
+    proxy: Option<&str>,
+    account: [u8; 32],
+) -> Result<Tab> {
+    let (server, login, relay) = match proxy {
+        Some(proxy) => {
+            let (server, login, relay) = chrome_proxy(proxy).await?;
+            (Some(server), login, relay)
+        }
+        None => (None, None, None),
+    };
+    let permit = CHROMES
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| start_err("closed"))?;
+    let profile =
+        std::env::temp_dir().join(format!("{}{:08x}", *PROFILE_PREFIX, rand::random::<u32>()));
+    tokio::task::spawn_blocking(|| reap_orphans(&std::env::temp_dir()));
+    let child = tokio::process::Command::new(bin)
         .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--remote-debugging-port={port}"))
+        .arg("--remote-debugging-port=0")
         .arg("--remote-allow-origins=*")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("--disable-logging")
         .arg("--log-level=3")
-        .arg(CHROME_DISABLE_FEATURES)
+        .arg(format!(
+            "{CHROME_DISABLE_FEATURES}{CHATGPT_EXTRA_DISABLE_FEATURES}"
+        ))
+        .arg("--disable-extensions")
+        .arg("--disable-component-extensions-with-background-pages")
+        .arg("--disable-background-networking")
+        .arg("--disable-component-update")
+        .arg("--disable-sync")
+        .arg("--disable-default-apps")
+        .arg("--mute-audio")
+        // The system keychain or keyring may open a prompt that blocks the launch.
+        .arg("--use-mock-keychain")
+        .arg("--password-store=basic")
         .arg("--disable-dev-shm-usage")
         .args(headless_arg())
+        .args(server.as_ref().map(|url| format!("--proxy-server={url}")))
         .arg("--disable-blink-features=AutomationControlled")
         .arg(format!("--user-agent={UA}"))
         .arg("--window-size=1280,1000")
         // The Debian sandbox cannot initialize inside the unprivileged hosted container.
         // The container itself is the isolation boundary; keep the normal local-browser
         // launch sandboxed.
-        .args(
-            (std::env::var("FETCHIRA_CONTAINER").as_deref() == Ok("1")
-                || Path::new("/.dockerenv").exists())
-            .then_some("--no-sandbox"),
-        )
+        .args(in_container().then_some("--no-sandbox"))
         .arg("about:blank")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .kill_on_drop(true)
-        .spawn()?;
+        .spawn()
+        .map_err(start_err)?;
+    let port_file = profile.join("DevToolsActivePort");
+    let browser = Arc::new(Browser {
+        proc: Mutex::new(Some(Proc {
+            child,
+            profile,
+            _relay: relay,
+            _permit: permit,
+        })),
+        account,
+        endpoint: OnceLock::new(),
+        broken: AtomicBool::new(false),
+    });
+    {
+        let mut open = lock(&BROWSERS);
+        open.retain(|b| b.strong_count() > 0);
+        open.push(Arc::downgrade(&browser));
+    }
+    // Hosted Chromium can cold-start under CPU contention while loading the ChatGPT shell.
+    // Ten seconds made a healthy browser look unavailable and caused an unnecessary failover.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let endpoint = loop {
+        let ready = std::fs::read_to_string(&port_file).unwrap_or_default();
+        if let Some((port, path)) = ready.trim().split_once('\n') {
+            break format!("ws://127.0.0.1:{port}{path}");
+        }
+        if let Some(status) = browser.exited().map_err(start_err)? {
+            return Err(start_err(status));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Timeout("chrome devtools"));
+        }
+        sleep(Duration::from_millis(25)).await;
+    };
+    let _ = browser.endpoint.set(endpoint);
+    let targets = browser.cmd("Target.getTargets", json!({})).await?;
+    let page = targets["targetInfos"]
+        .as_array()
+        .and_then(|all| all.iter().find(|t| t["type"] == "page"))
+        .ok_or_else(|| start_err("no page"))?;
+    let mut tab = attach_tab(browser, &page["targetId"]).await?;
+    // Install cookies before the first navigation: a conversation opened without them redirects
+    // to login and loses the requested cid. `cdp_cookies` gives __Host-* cookies a URL, so they
+    // are accepted from about:blank.
+    let result = cmd(
+        &mut tab.ws,
+        "Network.setCookies",
+        json!({ "cookies": cdp_cookies(cookies) }),
+    )
+    .await?;
+    if result.get("success").is_some_and(|v| v == false) {
+        return Err(Error::BadResponse(
+            "chatgpt_web: browser rejected session cookies",
+        ));
+    }
+    if let Some((username, password)) = login {
+        // Chrome asks once and remembers the login for all its tabs.
+        tab.ws.proxy_login = Some(json!({
+            "response": "ProvideCredentials", "username": username, "password": password,
+        }));
+        let all = json!({ "handleAuthRequests": true });
+        cmd(&mut tab.ws, "Fetch.enable", all).await?;
+        let page = json!({ "url": "https://chatgpt.com/favicon.ico" });
+        cmd(&mut tab.ws, "Page.navigate", page).await?;
+        cmd(&mut tab.ws, "Fetch.disable", json!({})).await?;
+    }
+    Ok(tab)
+}
 
-    // Surface an immediate browser exit instead of waiting for the generic CDP timeout.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-    if let Some(status) = child.try_wait()? {
-        return Err(Error::Config(format!(
-            "chatgpt browser exited before CDP started ({status})"
-        )));
+async fn attach_tab(browser: Arc<Browser>, id: &Value) -> Result<Tab> {
+    let id = id.as_str().unwrap_or_default().to_string();
+    let endpoint = browser.endpoint.get().map(String::as_str);
+    let base = endpoint.and_then(|url| url.split_once("browser/"));
+    let mut ws = Ws::connect(&format!("{}page/{id}", base.unwrap_or_default().0)).await?;
+    cmd(&mut ws, "Page.enable", json!({})).await?;
+    let _ = cmd(&mut ws, "Runtime.enable", json!({})).await;
+    enable_page(&mut ws).await?;
+    Ok(Tab {
+        ws,
+        id,
+        session: None,
+        loaded: false,
+        asleep: None,
+        parked_at: Instant::now(),
+        browser,
+    })
+}
+
+/// One call's place among the running ones, and its tries at finding a working tab.
+struct Call<'a> {
+    cookies: &'a [Cookie],
+    proxy: Option<&'a str>,
+    session: Option<&'a str>,
+    account: [u8; 32],
+    deadline: tokio::time::Instant,
+    may_retry: bool,
+    browser: Weak<Browser>,
+    _slot: SemaphorePermit<'static>,
+}
+
+impl<'a> Call<'a> {
+    async fn start(
+        cookies: &'a [Cookie],
+        proxy: Option<&'a str>,
+        session: Option<&'a str>,
+        wait: Duration,
+    ) -> Result<Self> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let slot = timeout(wait.min(BUSY_WAIT), TABS.acquire()).await;
+        Ok(Self {
+            cookies,
+            proxy,
+            session,
+            account: hash_account(cookies, proxy),
+            deadline,
+            may_retry: true,
+            browser: Weak::new(),
+            _slot: slot.ok().and_then(|s| s.ok()).ok_or_else(busy_err)?,
+        })
     }
 
-    let out = match timeout(
-        DRIVE_WAIT,
-        drive(
-            port,
-            cookies,
-            cap,
-            input.model.as_deref(),
-            search,
-            input.session.as_deref(),
-            &input.file,
-            &query,
-        ),
-    )
-    .await
+    async fn tab(&mut self) -> Result<Tab> {
+        if let Some(socks) = self.proxy.and_then(SocksLogin::new) {
+            // In Chrome a dead proxy is just a page that never loads.
+            let reached = socks.connect("chatgpt.com", 443).await;
+            reached.map_err(|e| Error::Provider {
+                provider: "chatgpt_web",
+                status: 503,
+                body: format!("the account's SOCKS proxy failed: {e}"),
+            })?;
+        }
+        let mut tab = match take_reusable(&self.account, self.session) {
+            Some(tab) => tab,
+            None => {
+                let may_retry = &mut self.may_retry;
+                open_tab(self.cookies, self.proxy, self.account, may_retry).await?
+            }
+        };
+        self.browser = Arc::downgrade(&tab.browser);
+        if let Some(window_id) = tab.asleep.take() {
+            wake_warm(&mut tab.ws, window_id).await?;
+        }
+        Ok(tab)
+    }
+
+    /// The outcome, or `None` when a stale browser failed before the send and a new one should try.
+    fn settle<T>(&mut self, res: Result<(Tab, T)>, sent: bool, keep: bool) -> Result<Option<T>> {
+        match res {
+            Ok((mut tab, out)) => {
+                let idle = warm_idle();
+                if keep && warm_enabled() && headless_arg().is_some() && !idle.is_zero() {
+                    tab.loaded = true;
+                    park(tab, idle);
+                }
+                Ok(Some(out))
+            }
+            Err(err)
+                if std::mem::take(&mut self.may_retry)
+                    && tokio::time::Instant::now() < self.deadline
+                    && should_retry_fresh(sent, &err) =>
+            {
+                tracing::debug!(error = %err, "warm chatgpt browser failed before send; retrying fresh");
+                if let Some(browser) = self.browser.upgrade() {
+                    browser.broken.store(true, Ordering::SeqCst);
+                }
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn busy_err() -> Error {
+    Error::rate_limit_after(BUSY, Some(Duration::from_secs(5)))
+}
+
+/// Two turns at once in one conversation would read each other's answers.
+fn conversation_lock(cid: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static BUSY: Mutex<Vec<(String, Weak<tokio::sync::Mutex<()>>)>> = Mutex::new(Vec::new());
+    let mut busy = lock(&BUSY);
+    busy.retain(|(_, turn)| turn.strong_count() > 0);
+    if let Some(turn) = busy
+        .iter()
+        .find(|(id, _)| id == cid)
+        .and_then(|(_, t)| t.upgrade())
     {
-        Ok(result) => result,
-        Err(_) => Err(Error::Timeout("chatgpt_web: browser drive")),
+        return turn;
+    }
+    let turn = Arc::new(tokio::sync::Mutex::new(()));
+    busy.push((cid.to_string(), Arc::downgrade(&turn)));
+    turn
+}
+
+fn foreign_img_poll(cap: Capability, session: Option<&str>) -> bool {
+    !matches!(cap, Capability::Image) && session.is_some_and(|s| s.starts_with("img|poll|"))
+}
+
+/// The conversation a chat session continues, if it is one.
+fn chat_cid(session: Option<&str>) -> Result<Option<String>> {
+    session
+        .filter(|s| !s.starts_with("dr|") && !s.starts_with("img|"))
+        .map(|s| s.strip_prefix("chatgpt_web:").unwrap_or(s))
+        .map(|s| s.split('|').next().unwrap_or(s))
+        .map(normalize_conversation_cid)
+        .transpose()
+}
+
+pub async fn run(
+    cookies: &[Cookie],
+    proxy: Option<&str>,
+    cap: Capability,
+    input: &Input,
+) -> Result<Outcome> {
+    let session = input.session.as_deref();
+    // A switched-off create_image must not be reachable through another tool's session.
+    if foreign_img_poll(cap, session) && crate::mcp::switched_off("create_image") {
+        return Err(Error::Provider {
+            provider: "chatgpt_web",
+            status: 400,
+            body: "image session belongs to create_image".into(),
+        });
+    }
+    let query = input.query.as_deref().unwrap_or_default();
+    let search = matches!(cap, Capability::Search) && chatgpt_web::web_search_on(input);
+    let cid = chat_cid(session)?;
+    let turn = cid.as_deref().map(conversation_lock);
+    let _turn = match &turn {
+        Some(turn) => Some(
+            timeout(BUSY_WAIT, turn.lock())
+                .await
+                .map_err(|_| busy_err())?,
+        ),
+        None => None,
     };
-    close(&mut child).await;
-    let _ = std::fs::remove_dir_all(&profile);
-    out
+    // Images and research kickoffs leave the page in a state no later call wants.
+    let keep = match cap {
+        Capability::Search => true,
+        Capability::DeepResearch => session.is_some_and(|s| s.starts_with("dr|poll|")),
+        _ => false,
+    };
+    let mut call = Call::start(cookies, proxy, cid.as_deref().or(session), DRIVE_WAIT).await?;
+    loop {
+        let mut sent = false;
+        let res = timeout_at(call.deadline, async {
+            let mut tab = call.tab().await?;
+            tab.ws.images.clear();
+            let out = drive(
+                &mut tab.ws,
+                tab.loaded,
+                cap,
+                input.model.as_deref(),
+                input.default_model,
+                search,
+                session,
+                &input.file,
+                query,
+                &mut sent,
+            )
+            .await?;
+            tab.session.clone_from(&out.session);
+            Ok((tab, out))
+        })
+        .await
+        .unwrap_or(Err(Error::Timeout("chatgpt_web: browser drive")));
+        if let Some(out) = call.settle(res, sent, keep)? {
+            return Ok(out);
+        }
+    }
 }
 
 /// Read the same authenticated account/model endpoints as the local UI, through the browser
 /// session. ChatGPT blocks these reads from the impersonating HTTP client on some VPS networks.
-pub async fn limits(cookies: &[Cookie]) -> Result<super::LiveLimits> {
-    let browser = detect_browser()
-        .ok_or_else(|| Error::Config("no Chrome/Chromium for chatgpt_web browser mode".into()))?;
-    cleanup_stale_profiles();
-    let profile = std::env::temp_dir().join(format!("fetchira-cgpt-limits-{}", &uuid4()[..8]));
-    let port = free_port();
-    let mut child = tokio::process::Command::new(&browser.bin)
-        .arg(format!("--user-data-dir={}", profile.display()))
-        .arg(format!("--remote-debugging-port={port}"))
-        .arg("--remote-allow-origins=*")
-        .arg("--no-first-run")
-        .arg("--no-default-browser-check")
-        .arg("--disable-logging")
-        .arg("--log-level=3")
-        .arg(CHROME_DISABLE_FEATURES)
-        .arg("--disable-dev-shm-usage")
-        .args(headless_arg())
-        .arg("--disable-blink-features=AutomationControlled")
-        .arg(format!("--user-agent={UA}"))
-        .arg("--window-size=1280,1000")
-        .args(
-            (std::env::var("FETCHIRA_CONTAINER").as_deref() == Ok("1")
-                || Path::new("/.dockerenv").exists())
-            .then_some("--no-sandbox"),
-        )
-        .arg("about:blank")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let result = timeout(Duration::from_secs(45), async {
-        let ws_url = wait_for_page(port).await?;
-        let (mut ws, _) = connect_async(ws_url.as_str()).await?;
-        cmd(&mut ws, "Network.enable", json!({})).await?;
-        cmd(&mut ws, "Page.enable", json!({})).await?;
-        let _ = cmd(&mut ws, "Runtime.enable", json!({})).await;
-        cmd(&mut ws, "Page.navigate", json!({"url":"https://chatgpt.com/"})).await?;
-        sleep(Duration::from_millis(300)).await;
-        let result = cmd(&mut ws, "Network.setCookies", json!({"cookies": cdp_cookies(cookies)})).await?;
-        if result.get("success").is_some_and(|v| v == false) {
-            return Err(Error::BadResponse("chatgpt_web: browser rejected session cookies"));
+pub async fn limits(cookies: &[Cookie], proxy: Option<&str>) -> Result<super::LiveLimits> {
+    let mut call = Call::start(cookies, proxy, None, LIMITS_WAIT).await?;
+    loop {
+        let res = timeout_at(call.deadline, async {
+            let mut tab = call.tab().await?;
+            let limits = fetch_limits(&mut tab.ws, tab.loaded).await?;
+            Ok((tab, limits))
+        })
+        .await
+        .unwrap_or(Err(Error::Timeout("chatgpt_web: limits browser")));
+        if let Some(limits) = call.settle(res, false, true)? {
+            return Ok(limits);
         }
-        cmd(&mut ws, "Page.navigate", json!({"url":"https://chatgpt.com/"})).await?;
-        sleep(Duration::from_secs(3)).await;
-        // The backend endpoints return a Guest view unless the browser also supplies the
-        // short-lived access token from `/api/auth/session`. The UI does this same exchange.
-        // Keep the token browser-side; it never leaves the page or appears in logs.
-        let js = r#"(async()=>{const s=async(r)=>({status:r.status,text:await r.text()});const sig=()=>AbortSignal.timeout(15000);let auth={},sess=null;try{const a=await fetch('/api/auth/session',{credentials:'include',signal:sig()});sess=await a.json();if(sess.accessToken){auth={'Authorization':'Bearer '+sess.accessToken};try{let b=sess.accessToken.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');while(b.length%4)b+='=';const p=JSON.parse(atob(b));const id=p['https://api.openai.com/auth']&&p['https://api.openai.com/auth'].chatgpt_account_id;if(id)auth['ChatGPT-Account-ID']=id;}catch(_){}}}catch(_){}const get=(url,options={})=>fetch(url,{...options,credentials:'include',headers:{...auth,...(options.headers||{})},signal:sig()}).then(s).catch(e=>({status:0,text:String(e)}));const [i,m,t]=await Promise.all([get('/backend-api/conversation/init',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),get('/backend-api/models?history_and_training_disabled=false'),get('/backend-api/accounts/check/v4-2023-04-27')]);return JSON.stringify({init:i,models:m,tier:t,session:sess});})()"#;
-        // Cookie injection reloads chatgpt.com; the inspected context can vanish for a beat.
-        for _ in 0..4 {
-            let Ok(raw) = eval(&mut ws, js).await else {
-                sleep(Duration::from_secs(2)).await;
-                continue;
-            };
-            let Some(body) = raw.as_str() else {
-                sleep(Duration::from_secs(2)).await;
-                continue;
-            };
-            let Ok(v) = serde_json::from_str::<Value>(body) else {
-                sleep(Duration::from_secs(2)).await;
-                continue;
-            };
-            if !v["init"]["status"].as_u64().is_some_and(|s| (200..300).contains(&s)) {
-                sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-            let payload = json!({
-                "init": v["init"]["text"],
-                "models": v["models"]["text"],
-                "tier": v["tier"]["text"],
-                "session": v["session"],
-            });
-            return chatgpt_web::parse_limits_json(&payload);
+    }
+}
+
+async fn fetch_limits(ws: &mut Ws, reused: bool) -> Result<super::LiveLimits> {
+    if reused {
+        let origin = eval_within(ws, "location.origin", Duration::from_secs(3))
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if origin != "https://chatgpt.com" {
+            return Err(Error::BadResponse("chatgpt_web: warm browser unavailable"));
         }
-        Err(Error::BadResponse("chatgpt_web: limits endpoint rejected session"))
-    }).await.map_err(|_| Error::Timeout("chatgpt_web: limits browser"));
-    close(&mut child).await;
-    let _ = std::fs::remove_dir_all(&profile);
-    result?
+    } else {
+        cmd(ws, "Page.navigate", json!({"url":"https://chatgpt.com/"})).await?;
+        wait_until(ws, "location.origin === 'https://chatgpt.com'", 15).await?;
+    }
+    // The backend endpoints return a Guest view unless the browser also supplies the
+    // short-lived access token from `/api/auth/session`. The UI does this same exchange.
+    // Keep the token browser-side; it never leaves the page or appears in logs.
+    let js = r#"(async()=>{const s=async(r)=>({status:r.status,text:await r.text()});const sig=()=>AbortSignal.timeout(10000);let auth={},sess=null;try{const a=await fetch('/api/auth/session',{credentials:'include',signal:sig()});sess=await a.json();if(sess.accessToken){auth={'Authorization':'Bearer '+sess.accessToken};try{let b=sess.accessToken.split('.')[1].replace(/-/g,'+').replace(/_/g,'/');while(b.length%4)b+='=';const p=JSON.parse(atob(b));const id=p['https://api.openai.com/auth']&&p['https://api.openai.com/auth'].chatgpt_account_id;if(id)auth['ChatGPT-Account-ID']=id;}catch(_){}}}catch(_){}const get=(url,options={})=>fetch(url,{...options,credentials:'include',headers:{...auth,...(options.headers||{})},signal:sig()}).then(s).catch(e=>({status:0,text:String(e)}));const [i,m,t]=await Promise.all([get('/backend-api/conversation/init',{method:'POST',headers:{'content-type':'application/json'},body:'{}'}),get('/backend-api/models?history_and_training_disabled=false'),get('/backend-api/accounts/check/v4-2023-04-27')]);return JSON.stringify({init:i,models:m,tier:t,session:sess});})()"#;
+    for _ in 0..4 {
+        let Ok(raw) = eval(ws, js).await else {
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        let Some(body) = raw.as_str() else {
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(body) else {
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        };
+        if !v["init"]["status"]
+            .as_u64()
+            .is_some_and(|s| (200..300).contains(&s))
+        {
+            sleep(Duration::from_secs(2)).await;
+            continue;
+        }
+        let payload = json!({
+            "init": v["init"]["text"],
+            "models": v["models"]["text"],
+            "tier": v["tier"]["text"],
+            "session": v["session"],
+        });
+        return chatgpt_web::parse_limits_json(&payload);
+    }
+    Err(Error::BadResponse(
+        "chatgpt_web: limits endpoint rejected session",
+    ))
+}
+
+fn same_conversation_url(href: &str, cid: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    let cid = cid.to_ascii_lowercase();
+    lower.starts_with("https://chatgpt.com/c/")
+        && (lower.contains(&format!("/c/{cid}")) || lower.contains(&format!("/c/web:{cid}")))
+}
+
+fn fresh_chat_ready_js() -> String {
+    let sels = serde_json::to_string(&COMPOSER_SELECTORS.join(",")).unwrap_or_default();
+    format!(
+        "(()=>location.origin==='https://chatgpt.com'&&!location.href.includes('/c/')&&document.querySelectorAll('[data-message-author-role=\"assistant\"]').length===0&&[...document.querySelectorAll({sels})].some(e=>{{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled}}))()"
+    )
+}
+
+async fn prepare_fresh_chat_in_spa(ws: &mut Ws) -> Result<bool> {
+    let ready = fresh_chat_ready_js();
+    if eval_within(ws, &ready, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Ok(true);
+    }
+    let find_new = r#"(()=>{
+        const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none'};
+        const pt=el=>{const r=el.getBoundingClientRect();return [r.left+r.width/2,r.top+r.height/2];};
+        for(const sel of ['[data-testid="create-new-chat-button"]','a[href="/"]']){
+            const el=[...document.querySelectorAll(sel)].find(vis);
+            if(el)return pt(el);
+        }
+        const labeled=[...document.querySelectorAll('a,button')].find(e=>{
+            if(!vis(e))return false;
+            const s=(e.getAttribute('aria-label')||e.getAttribute('title')||e.innerText||'').trim().toLowerCase();
+            return s==='new chat';
+        });
+        return labeled?pt(labeled):null;
+    })()"#;
+    let point = eval_within(ws, find_new, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| {
+            let a = v.as_array()?;
+            (a.len() == 2).then(|| (a[0].as_f64().unwrap_or(0.0), a[1].as_f64().unwrap_or(0.0)))
+        });
+    let Some((x, y)) = point else {
+        return Ok(false);
+    };
+    click_at(ws, x, y).await?;
+    wait_until_within(ws, &ready, 2500).await;
+    Ok(eval_within(ws, &ready, Duration::from_secs(2))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        == Some(true))
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn drive(
-    port: u16,
-    cookies: &[Cookie],
+    ws: &mut Ws,
+    reused: bool,
     cap: Capability,
     model: Option<&str>,
+    default_model: bool,
     search: bool,
     session: Option<&str>,
     files: &[PathBuf],
     query: &str,
+    prompt_sent: &mut bool,
 ) -> Result<Outcome> {
     // Deep research has a plan step: kickoff drafts a plan (parked), then `dr|plan|<cid>` + "start"
     // approves it. A non-`dr|`/non-`img|` session is a chat conversation to continue
@@ -336,24 +1165,14 @@ async fn drive(
     let img_poll = parse_img_poll(session)?;
     let approve =
         matches!(cap, Capability::DeepResearch) && dr_plan_cid.is_some() && is_start_word(query);
-    let resume = session
-        .filter(|s| !s.starts_with("dr|") && !s.starts_with("img|"))
-        .map(|s| s.strip_prefix("chatgpt_web:").unwrap_or(s))
-        .map(|s| s.split('|').next().unwrap_or(s))
-        .map(normalize_conversation_cid)
-        .transpose()?;
+    let resume = chat_cid(session)?;
 
-    let ws_url = wait_for_page(port).await?;
-    let (mut ws, _) = connect_async(ws_url.as_str()).await?;
-    cmd(&mut ws, "Network.enable", json!({})).await?;
-    cmd(&mut ws, "Page.enable", json!({})).await?;
-    cmd(&mut ws, "DOM.enable", json!({})).await?;
     let url = match (
         approve.then_some(dr_plan_cid.as_deref()).flatten(),
         dr_poll_cid.as_deref(),
         img_poll
             .as_ref()
-            .map(|(cid, _)| cid.as_str())
+            .map(|(cid, ..)| cid.as_str())
             .filter(|cid| !cid.is_empty()),
         resume.as_deref(),
     ) {
@@ -363,43 +1182,55 @@ async fn drive(
         (None, None, None, Some(c)) => format!("https://chatgpt.com/c/{c}"),
         (None, None, None, None) => "https://chatgpt.com/".to_string(),
     };
-    // Establish the ChatGPT origin before injecting cookies. In particular, __Host-* cookies
-    // are host-only and are rejected by Chromium when set against the initial about:blank page.
-    // Navigating to a conversation before cookies are installed redirects to login; reloading
-    // that redirected page would lose the requested conversation and break follow-ups.
-    cmd(
-        &mut ws,
-        "Page.navigate",
-        json!({ "url": "https://chatgpt.com/" }),
-    )
-    .await?;
-    sleep(Duration::from_millis(300)).await;
-    let cookie_result = cmd(
-        &mut ws,
-        "Network.setCookies",
-        json!({ "cookies": cdp_cookies(cookies) }),
-    )
-    .await?;
-    if cookie_result.get("success").is_some_and(|v| v == false) {
-        return Err(Error::BadResponse(
-            "chatgpt_web: browser rejected session cookies",
-        ));
-    }
-    cmd(&mut ws, "Page.navigate", json!({ "url": url })).await?;
-    if resume.is_some()
+    let wants_conv = resume.is_some()
         || approve
         || dr_poll_cid.is_some()
-        || img_poll.as_ref().is_some_and(|(cid, _)| !cid.is_empty())
-    {
-        let cid = url.rsplit('/').next().unwrap_or_default();
-        let escaped = serde_json::to_string(cid).unwrap_or_else(|_| "\"\"".into());
-        wait_until(
-            &mut ws,
-            &format!("location.href.includes('/c/') && location.href.includes({escaped})"),
-            45,
-        )
-        .await?;
-    }
+        || img_poll.as_ref().is_some_and(|(cid, ..)| !cid.is_empty());
+    let navigated = if reused {
+        let current_href = eval_within(ws, "location.href", Duration::from_secs(3))
+            .await
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        if !current_href.starts_with("https://chatgpt.com") {
+            return Err(Error::BadResponse("chatgpt_web: warm browser unavailable"));
+        }
+        if dr_poll_cid.is_some() || img_poll.as_ref().is_some_and(|(cid, ..)| cid.is_empty()) {
+            tracing::debug!(path = "poll", "warm chatgpt browser transition");
+            false
+        } else if wants_conv {
+            let cid = url.rsplit('/').next().unwrap_or_default();
+            if same_conversation_url(&current_href, cid) {
+                tracing::debug!(path = "same-conv", "warm chatgpt browser transition");
+                false
+            } else {
+                tracing::debug!(path = "navigate-conv", "warm chatgpt browser transition");
+                navigate_to(ws, &url, true).await?;
+                true
+            }
+        } else {
+            let ready = if matches!(cap, Capability::Search) {
+                prepare_fresh_chat_in_spa(ws).await?
+            } else {
+                eval_within(ws, &fresh_chat_ready_js(), Duration::from_secs(2))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+            };
+            if ready {
+                tracing::debug!(path = "spa-new-chat", "warm chatgpt browser transition");
+                false
+            } else {
+                tracing::debug!(path = "navigate-home", "warm chatgpt browser transition");
+                navigate_to(ws, &url, false).await?;
+                true
+            }
+        }
+    } else {
+        navigate_to(ws, &url, wants_conv).await?;
+        true
+    };
 
     // Wait for the composer to render; Cloudflare's interstitial clears first. The composer alone is
     // NOT proof of a live session: the logged-out homepage renders the same #prompt-textarea, so the
@@ -410,36 +1241,40 @@ async fn drive(
     // editor; the textarea can remain as a hidden compatibility node on current builds.
     // `/api/auth/session` is a cookie-backed fetch and can hang independently of CDP.
     // Keep this check bounded so an expired/broken browser session returns a useful login error.
-    let logged_in = is_logged_in(&mut ws).await?;
-    if !logged_in {
-        return Err(login_err());
+    if navigated {
+        let logged_in = is_logged_in(ws).await?;
+        if !logged_in {
+            return Err(login_err());
+        }
+        // Google OAuth sessions can show ChatGPT's remembered-account modal even though the
+        // `/api/auth/session` check is already authenticated. Select the remembered account so the
+        // composer is usable instead of silently waiting on the modal.
+        if !reused {
+            dismiss_account_picker(ws).await?;
+        }
+        // The auth endpoint can be ahead of the SPA shell (especially with Google OAuth cookies).
+        // A visible login button means the composer is a logged-out shell; reload once so tool
+        // requests do not get silently accepted and then hang forever waiting for a response.
+        if !app_shell_authenticated(ws).await? {
+            cmd(
+                ws,
+                "Page.navigate",
+                json!({ "url": "https://chatgpt.com/" }),
+            )
+            .await?;
+            wait_until(ws, "document.readyState === 'complete'", 15).await?;
+            // The next send performs the bounded composer lookup.
+            dismiss_account_picker(ws).await?;
+        }
     }
-    // Google OAuth sessions can show ChatGPT's remembered-account modal even though the
-    // `/api/auth/session` check is already authenticated. Select the remembered account so the
-    // composer is usable instead of silently waiting on the modal.
-    dismiss_account_picker(&mut ws).await?;
-    // The auth endpoint can be ahead of the SPA shell (especially with Google OAuth cookies).
-    // A visible login button means the composer is a logged-out shell; reload once so tool
-    // requests do not get silently accepted and then hang forever waiting for a response.
-    if !app_shell_authenticated(&mut ws).await? {
-        cmd(
-            &mut ws,
-            "Page.navigate",
-            json!({ "url": "https://chatgpt.com/" }),
-        )
-        .await?;
-        wait_until(&mut ws, "document.readyState === 'complete'", 15).await?;
-        // The next send performs the bounded composer lookup.
-        dismiss_account_picker(&mut ws).await?;
-    }
-    if !app_shell_authenticated(&mut ws).await? {
+    if !app_shell_authenticated(ws).await? {
         return Err(login_err());
     }
     // `dr|poll` belongs to whichever account ran the kickoff. The HTTP path in chatgpt_web.rs
     // mints a fresh bearer on every poll and chokes on the rolling-NextAuth rotation that the
     // browser session tolerates; stay in the browser for the whole deep-research lifecycle.
     if let Some(cid) = dr_poll_cid.as_deref() {
-        let conv = get_conversation(&mut ws, cid).await?;
+        let conv = get_conversation(ws, cid).await?;
         if let Some((report, sources)) = chatgpt_web::dr_report(&conv) {
             return Ok(Outcome::new(
                 format!("{report}\n\nSources:\n{}", sources.join("\n")),
@@ -457,8 +1292,8 @@ async fn drive(
     // result, never re-submit the prompt. The image source list lives in the already-connected
     // main page; no second page is opened (headful Chrome's page socket can lack the Runtime
     // domain on a freshly attached about:blank target, which wedged the hosted image polls).
-    if let Some((cid, poll_query)) = img_poll {
-        return fetch_polled_image(&mut ws, cid, &poll_query, 0, IMAGE_KICKOFF_WAIT).await;
+    if let Some((cid, poll_query, after)) = img_poll {
+        return fetch_polled_image(ws, cid, &poll_query, after, 0, IMAGE_KICKOFF_WAIT).await;
     }
     if resume.is_some() {
         // The first target navigation can still be redirected while ChatGPT establishes the
@@ -471,25 +1306,25 @@ async fn drive(
             .trim_start_matches("WEB:");
         let expected = serde_json::to_string(cid).unwrap_or_else(|_| "\"\"".into());
         let on_target = eval(
-            &mut ws,
+            ws,
             &format!("location.href.includes('/c/') && location.href.includes({expected})"),
         )
         .await?
         .as_bool()
         .unwrap_or(false);
         if !on_target {
-            cmd(&mut ws, "Page.navigate", json!({ "url": url })).await?;
+            cmd(ws, "Page.navigate", json!({ "url": url })).await?;
             let web_url = format!("https://chatgpt.com/c/WEB:{cid}");
             if !wait_until(
-                &mut ws,
+                ws,
                 &format!("location.href.includes('/c/') && location.href.includes({expected})"),
                 45,
             )
             .await?
             {
-                cmd(&mut ws, "Page.navigate", json!({ "url": web_url })).await?;
+                cmd(ws, "Page.navigate", json!({ "url": web_url })).await?;
                 if !wait_until(
-                    &mut ws,
+                    ws,
                     &format!("location.href.includes('/c/') && location.href.includes({expected})"),
                     45,
                 )
@@ -502,91 +1337,110 @@ async fn drive(
             }
         }
     }
-    install_cid_probe(&mut ws).await?;
-    sleep(Duration::from_millis(800)).await;
-
     // Approve a parked deep-research plan: click its Start button, then hand back a poll session.
     if let Some(cid) = approve.then_some(dr_plan_cid.as_deref()).flatten() {
-        return start_dr_plan(&mut ws, cid).await;
+        return start_dr_plan(ws, cid, prompt_sent).await;
     }
 
-    // Continuing a conversation: note the newest existing answer and image sources so we wait
-    // for the *new* reply/image instead of returning an older generated asset.
-    let (baseline, baseline_image_sources) = match resume.as_deref() {
-        Some(c) => {
-            let conv = get_conversation(&mut ws, c).await?;
-            (
-                chatgpt_web::last_assistant_time(&conv),
-                conversation_image_sources(&conv),
-            )
-        }
-        None => (f64::NEG_INFINITY, Vec::new()),
-    };
+    let composer_ready = format!(
+        "(()=>[...document.querySelectorAll({})].some(e=>{{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled}}))()",
+        serde_json::to_string(&COMPOSER_SELECTORS.join(","))?
+    );
+    wait_until_within(ws, &composer_ready, 3000).await;
 
-    // Snapshot every CID source used after submission. Using only sidebar links here lets an old
-    // probe/performance CID appear "new" later and match a repeated prompt.
-    let known_cids = if resume.is_none() {
-        if matches!(cap, Capability::Image) {
-            recent_conversation_cids(&mut ws, &[]).await?
-        } else {
-            candidate_cids(&mut ws, &[]).await?
+    // Continuing a conversation: everything already in it is not the new answer.
+    let before = match resume.as_deref() {
+        Some(c) => Some(settled_conversation(ws, c, Duration::from_secs(15)).await?),
+        None => None,
+    };
+    let known: HashSet<String> = before
+        .iter()
+        .filter_map(|conv| conv["mapping"].as_object())
+        .flat_map(|mapping| mapping.keys().cloned())
+        .collect();
+    let image_sources = before
+        .as_ref()
+        .map(conversation_image_sources)
+        .unwrap_or_default();
+
+    // Sent before the history is there, the turn would not carry it.
+    if resume.is_some() {
+        let turns = "!!document.querySelector('[data-message-id],[data-turn-key]')";
+        wait_until_within(ws, turns, 5000).await;
+    }
+
+    // A cold search has just passed the login check and finds its chat by the page URL.
+    let known_cids = if resume.is_none() && !(navigated && matches!(cap, Capability::Search)) {
+        match recent_conversation_cids(ws, &[]).await {
+            Ok(cids) => cids,
+            Err(err @ Error::Provider { status: 401, .. }) => return Err(err),
+            Err(err) if matches!(cap, Capability::Image) => return Err(err),
+            Err(_) => Vec::new(),
         }
     } else {
         Vec::new()
     };
 
-    // Image generation uses its own model regardless of the picker, so only chat/research honor it.
-    if !matches!(cap, Capability::Image) {
-        if let Some(m) = model {
-            select_model(&mut ws, m).await?;
-        }
-    }
     if matches!(cap, Capability::Image) {
         if resume.is_some() {
-            edit_existing_image(&mut ws).await?;
+            edit_existing_image(ws).await?;
             tracing::debug!("chatgpt image edit target enabled");
         }
-    } else if matches!(cap, Capability::DeepResearch) {
-        enable_tool(&mut ws, "deep research").await?;
-    } else if search {
-        enable_tool(&mut ws, "web search").await?;
+    } else {
+        let model = match model.map(str::trim).filter(|want| !want.is_empty()) {
+            Some(want) => match resolve_model(ws, want).await {
+                // Retired since it was set, so the site's own choice answers.
+                Err(e) if default_model && chatgpt_web::unknown_model(&e) => {
+                    tracing::warn!("default model ignored: {e}");
+                    None
+                }
+                picked => Some(picked?),
+            },
+            None => None,
+        };
+        if matches!(cap, Capability::DeepResearch) {
+            enable_deep_research(ws).await?;
+        }
+        if model.is_some() || search {
+            let patterns = json!([
+                { "urlPattern": "*/backend-api/f/conversation*" },
+                { "urlPattern": "*/backend-api/conversation" },
+            ]);
+            cmd(ws, "Fetch.enable", json!({ "patterns": patterns })).await?;
+            ws.turn = Some(Turn { model, search });
+        }
     }
 
     // The Edit image modal already carries the selected generated asset and its transformation
     // metadata. Re-uploading the same file targets the background composer and stalls submission.
     if !(files.is_empty() || matches!(cap, Capability::Image) && resume.is_some()) {
-        attach_file(&mut ws, files).await?;
+        attach_file(ws, files).await?;
     }
     if matches!(cap, Capability::Image) {
-        clear_cdp_image_responses();
+        ws.images.clear();
     }
-    // Keep the pre-send assistant count so a follow-up cannot be satisfied by the previous
-    // turn's rendered node while the new response is still streaming.
-    let assistant_count = if matches!(cap, Capability::Image) {
-        0
-    } else {
-        eval(
-            &mut ws,
-            "document.querySelectorAll('[data-message-author-role=\"assistant\"]').length",
-        )
-        .await
-        .ok()
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0)
-    };
-    let image_sources = baseline_image_sources;
+    // Late-rendered history must not pass for the new answer, so mark old turns by id, not by count.
+    if !matches!(cap, Capability::Image) {
+        let mark = format!(
+            "window.__fxStop={STOP_SHOWN_JS};window.__fxKnown=new Set([...{},...[...document.querySelectorAll('[data-message-id]')].map(e=>e.dataset.messageId)]);1",
+            serde_json::to_string(&known)?
+        );
+        eval(ws, &mark).await?;
+    }
     let fresh_image_prompt = (matches!(cap, Capability::Image) && resume.is_none())
         .then(|| format!("Generate an image from this request:\n{query}"));
     let submitted_query = fresh_image_prompt.as_deref().unwrap_or(query);
-    let sent = send_prompt(&mut ws, submitted_query, matches!(cap, Capability::Image)).await?;
-    tracing::debug!(sent = %sent, "chatgpt browser prompt submitted");
-    if sent != "sent" {
-        return Err(Error::BadResponse("chatgpt_web: composer drive failed"));
+    ws.sent = None;
+    let image = matches!(cap, Capability::Image);
+    send_prompt(ws, submitted_query, image, prompt_sent).await?;
+    tracing::debug!("chatgpt browser prompt submitted");
+    if ws.turn.take().is_some() {
+        cmd(ws, "Fetch.disable", json!({})).await?;
     }
     // Image submission can navigate immediately and then wedge its renderer. Its fresh verifier
     // below is the acceptance signal; do not put a diagnostic Runtime call back on the hot path.
     if !matches!(cap, Capability::Image) {
-        if let Some(message) = browser_rate_limit(&mut ws).await? {
+        if let Some(message) = browser_rate_limit(ws).await? {
             return Err(Error::rate_limit(message));
         }
     }
@@ -596,7 +1450,7 @@ async fn drive(
     let cid = match resume.as_deref() {
         Some(c) => c.to_string(),
         None if matches!(cap, Capability::DeepResearch) => {
-            wait_for_cid(&mut ws, 60, &known_cids).await?
+            wait_for_cid(ws, 60, &known_cids, query).await?
         }
         None => String::new(),
     };
@@ -605,7 +1459,7 @@ async fn drive(
     // focused tab). Read the plan and hand it back parked so the agent can approve or revise it —
     // the render, and the whole run, happen over the HTTP poll the router resumes on `dr|poll|`.
     if matches!(cap, Capability::DeepResearch) {
-        if let Some(plan) = await_dr_plan(&mut ws).await? {
+        if let Some(plan) = await_dr_plan(ws).await? {
             let mut out = Outcome::new(
                 format!(
                     "ChatGPT drafted a deep-research plan:\n\n{}\n\nReply with this session + query \
@@ -632,126 +1486,129 @@ async fn drive(
     // inline flow already rides `ws`, and using a single socket dodges the fresh-target Runtime
     // gap headful Chrome hits when a second about:blank page is created mid-stream.
     if matches!(cap, Capability::Image) {
-        tracing::debug!("chatgpt waiting for generated image");
-        let (image_cid, src) = wait_for_image(
-            &mut ws,
+        return kickoff_image(
+            ws,
             IMAGE_KICKOFF_WAIT,
-            (!cid.is_empty()).then_some(cid.as_str()),
+            &cid,
             &known_cids,
             submitted_query,
             &image_sources,
         )
-        .await?;
-        tracing::debug!("chatgpt generated image found");
-        if src.is_empty() {
-            // Submitted and accepted, but the render outlived this request: park the fetch on an
-            // `img|poll|` session instead of erroring so the router never re-submits the prompt
-            // (failover to a second account duplicated generations before this contract).
-            return fetch_polled_image(&mut ws, image_cid, submitted_query, 1, 0).await;
-        }
-        let mut out = Outcome::new(String::new(), 1);
-        out.image = Some(fetch_image(&mut ws, &src).await?);
-        out.session = Some(image_cid);
-        return Ok(out);
+        .await;
     }
 
-    // Chat / web search: the turn finishes in seconds — wait, then read the clean message back.
-    // The response can be read from the rendered assistant node even when the conversation GET is
-    // briefly unavailable while ChatGPT is still persisting the turn.
-    // Current ChatGPT renders each turn as a `[data-message-author-role]` node. Keep the
-    // count baseline so a follow-up cannot return an older assistant node.
-    let rendered = format!(
-        r#"(()=>{{const a=[...document.querySelectorAll('[data-message-author-role="assistant"]')].slice({assistant_count}).pop();return a&&a.innerText?a.innerText:null;}})()"#
-    );
+    // Chat / web search: the conversation read is the authority. The rendered text carries page
+    // chrome and no sources, so it only stands in when the reads keep failing.
+    let page = r#"(()=>{const vis=e=>{const r=e.getBoundingClientRect(),s=getComputedStyle(e);return r.width>0&&r.height>0&&!e.disabled&&s.visibility!=='hidden'&&s.display!=='none'};const stop=[...document.querySelectorAll('[data-testid*=stop],button[aria-label*=Stop]')].some(vis);const a=[...document.querySelectorAll('[data-message-author-role="assistant"]')].filter(e=>e.dataset.messageId&&window.__fxKnown&&!window.__fxKnown.has(e.dataset.messageId)).pop();return [stop,(a?.innerText||'').trim()]})()"#;
     let deadline = Instant::now() + Duration::from_secs(CHAT_WAIT);
-    let mut last_rendered = String::new();
-    let mut rendered_stable = 0_u8;
+    let mut rendered = String::new();
+    let mut changed = Instant::now();
+    let mut failed_reads = 0_u8;
+    let mut last_err = None;
+    let mut last_read: Option<Instant> = None;
     let mut polls = 0_u8;
     loop {
         if polls == 0 {
-            if let Some(message) = browser_rate_limit(&mut ws).await? {
+            if let Some(message) = browser_rate_limit(ws).await? {
                 return Err(Error::rate_limit(message));
             }
         }
-        polls = (polls + 1) % 5;
-        // The rendered UI can finish before the persistence endpoint does. Read it first; this
-        // also avoids waiting behind a stalled service-worker fetch.
-        // ChatGPT can keep a visible stop control mounted while no assistant node exists yet.
-        // Once a fresh assistant node has text, it is the authoritative completion signal.
-        let streaming = eval(
-            &mut ws,
-            r#"(()=>[...document.querySelectorAll('[data-testid*=stop],button[aria-label*=Stop]')].some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled&&getComputedStyle(e).visibility!=='hidden'&&getComputedStyle(e).display!=='none'}))()"#,
-        )
-        .await
-        .ok()
-        .and_then(|value| value.as_bool())
-        .unwrap_or(true);
+        polls = (polls + 1) % 40;
         // The renderer can ignore Runtime.evaluate briefly while the submitted turn starts.
         // A missed poll is not a failed turn; the bounded outer deadline remains authoritative.
-        if let Some(text) = eval(&mut ws, &rendered)
-            .await
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-        {
-            let text = text.trim();
-            if !text.is_empty() {
-                if text == last_rendered {
-                    rendered_stable = rendered_stable.saturating_add(1);
-                } else {
-                    last_rendered.clear();
-                    last_rendered.push_str(text);
-                    rendered_stable = 0;
-                }
+        let state = eval(ws, page).await.unwrap_or(Value::Null);
+        let streaming = state[0].as_bool().unwrap_or(true);
+        if let Some(text) = state[1].as_str().filter(|text| *text != rendered) {
+            rendered = text.to_string();
+            changed = Instant::now();
+        }
+        // Conversation reads are rate limited (429s at about one a second for all tabs): read every
+        // 3s while the Stop control shows (it can stick after a stream handoff), right away once it
+        // goes.
+        let busy = (tab_limit() - TABS.available_permits()) as u64;
+        if last_read.is_none_or(|t| {
+            t.elapsed() >= Duration::from_secs(if streaming { 3 * busy } else { 1 })
+        }) {
+            let read = if cid.is_empty() {
+                page_cid(ws).await
+            } else {
+                Some(cid.clone())
+            };
+            if read.is_some() || !streaming {
+                last_read = Some(Instant::now());
             }
-            // New ChatGPT streams can hand off to an SSE/WebSocket while leaving a stale
-            // Stop button mounted. A fresh assistant node with stable text is authoritative;
-            // requiring two identical polls avoids returning a partial token stream.
-            if !text.is_empty() && (rendered_stable >= 2 || (!streaming && assistant_count > 0)) {
-                let mut out = Outcome::new(text.to_string(), 1);
-                let session = if cid.is_empty() {
-                    wait_for_cid(&mut ws, 5, &known_cids).await.ok()
-                } else {
-                    Some(answer_session(&mut ws, &cid).await)
-                };
-                if let Some(session) = session {
-                    out.session = Some(session);
+            let answer = match &read {
+                Some(cid) => get_conversation(ws, cid)
+                    .await
+                    .map(|conv| chatgpt_web::finished_answer(conv, &known)),
+                None => Err(Error::Timeout("chatgpt_web: no answer")),
+            };
+            match answer {
+                Ok(Some(mut out)) => {
+                    out.session = read;
+                    return Ok(out);
                 }
+                Ok(None) => failed_reads = 0,
+                Err(err @ Error::Provider { status: 401, .. }) => return Err(err),
+                Err(err) if !streaming => {
+                    failed_reads = failed_reads.saturating_add(1);
+                    last_err = Some(err);
+                }
+                Err(_) => {}
+            }
+            if failed_reads >= 2
+                && !rendered.is_empty()
+                && changed.elapsed() >= Duration::from_secs(2)
+            {
+                let mut out = Outcome::new(rendered, 1);
+                out.session = match read {
+                    Some(cid) => Some(cid),
+                    None => wait_for_cid(ws, 5, &known_cids, query).await.ok(),
+                };
                 return Ok(out);
             }
         }
-        let page_cid = if cid.is_empty() {
-            eval(
-                &mut ws,
-                r#"location.href.match(/\/c\/(?:WEB:)?([0-9a-f-]{36})/i)?.[1] || null"#,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-        } else {
-            Some(cid.clone())
-        };
-        if let Some(page_cid) = page_cid {
-            if let Ok(conv) = get_conversation(&mut ws, &page_cid).await {
-                if let Ok(mut out) = chatgpt_web::extract_answer_after(&conv, baseline) {
-                    out.session = Some(chatgpt_web::session_token(&conv, &page_cid));
-                    return Ok(out);
-                }
-            }
-        }
         if Instant::now() >= deadline {
-            let diag = eval(
-                &mut ws,
-                r#"JSON.stringify({url:location.href,title:document.title,body:(document.body?.innerText||'').slice(-1200),assistantCount:document.querySelectorAll('[data-message-author-role="assistant"]').length,composerCount:document.querySelectorAll('#prompt-textarea,[contenteditable="true"][role="textbox"]').length})"#,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_else(|| "{}".into());
-            tracing::warn!(diagnostics = %diag, "chatgpt browser response did not render before timeout");
-            return Err(Error::Timeout("chatgpt_web: no answer"));
+            tracing::warn!(
+                streaming,
+                failed_reads,
+                "chatgpt answer did not finish in time"
+            );
+            return Err(last_err.unwrap_or(Error::Timeout("chatgpt_web: no answer")));
         }
-        sleep(Duration::from_secs(2)).await;
+        sleep(Duration::from_millis(250)).await;
     }
+}
+
+/// The conversation this page is on. Current builds show a `/c/local-…` placeholder first.
+async fn page_cid(ws: &mut Ws) -> Option<String> {
+    eval(
+        ws,
+        r#"location.href.match(/\/c\/(?:WEB:)?([0-9a-f-]{36})/i)?.[1]||null"#,
+    )
+    .await
+    .ok()?
+    .as_str()
+    .map(str::to_string)
+}
+
+async fn navigate_to(ws: &mut Ws, url: &str, wants_conv: bool) -> Result<()> {
+    cmd(ws, "Page.navigate", json!({ "url": url })).await?;
+    if wants_conv {
+        let cid = url.rsplit('/').next().unwrap_or_default();
+        let escaped = serde_json::to_string(cid).unwrap_or_else(|_| "\"\"".into());
+        wait_until(
+            ws,
+            &format!(
+                "location.origin === 'https://chatgpt.com' && location.href.includes('/c/') && location.href.includes({escaped})"
+            ),
+            45,
+        )
+        .await?;
+    } else {
+        wait_until(ws, "location.origin === 'https://chatgpt.com'", 45).await?;
+    }
+    Ok(())
 }
 
 async fn edit_existing_image(ws: &mut Ws) -> Result<()> {
@@ -828,22 +1685,6 @@ async fn generated_image_point(ws: &mut Ws) -> Result<Option<(f64, f64)>> {
     .await
 }
 
-async fn answer_session(ws: &mut Ws, cid: &str) -> String {
-    // The rendered turn can finish before ChatGPT persists its message node. Keep polling long
-    // enough to obtain the real parent id; returning `client-created-root` makes the next turn
-    // lose conversation context.
-    for _ in 0..30 {
-        if let Ok(conv) = get_conversation(ws, cid).await {
-            let token = chatgpt_web::session_token(&conv, cid);
-            if !token.ends_with("|client-created-root") {
-                return token;
-            }
-        }
-        sleep(Duration::from_secs(1)).await;
-    }
-    cid.to_string()
-}
-
 fn cdp_cookies(cookies: &[Cookie]) -> Vec<Value> {
     cookies
         .iter()
@@ -877,7 +1718,7 @@ async fn attach_file(ws: &mut Ws, files: &[PathBuf]) -> Result<()> {
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
     cmd(ws, "DOM.enable", json!({})).await?;
-    let doc = cmd(ws, "DOM.getDocument", json!({"depth": -1, "pierce": true})).await?;
+    let doc = cmd(ws, "DOM.getDocument", json!({"depth": 0})).await?;
     let root = doc
         .pointer("/root/nodeId")
         .and_then(|x| x.as_i64())
@@ -900,27 +1741,120 @@ async fn attach_file(ws: &mut Ws, files: &[PathBuf]) -> Result<()> {
     .await?;
     // The send button stays disabled until the attachment finishes uploading; since the prompt text
     // is typed afterwards, an enabled send button is a clean "upload done" signal.
-    let ready = r#"(()=>{const b=document.querySelector('[data-testid="send-button"]');return !!b&&!b.disabled;})()"#;
-    if wait_until(ws, ready, 40).await? {
+    let ready = format!(
+        "(()=>{{{SEND_BUTTON_JS}return !!b&&!b.disabled&&b.getAttribute('aria-disabled')!=='true';}})()"
+    );
+    if wait_until(ws, &ready, 40).await? {
         Ok(())
     } else {
         Err(Error::Timeout("chatgpt_web: file upload did not complete"))
     }
 }
 
-async fn send_prompt(ws: &mut Ws, query: &str, image: bool) -> Result<String> {
-    if !focus_editor(ws).await? {
-        return Ok("no-editor".into());
+const COMPOSER_SELECTORS: &[&str] = &[
+    "[role='dialog'] [contenteditable='true'][role='textbox']",
+    "#prompt-textarea",
+    "textarea[placeholder*='Chat with ChatGPT']",
+    "[contenteditable='true'][role='textbox']",
+];
+
+const STOP_SHOWN_JS: &str = r#"[...document.querySelectorAll('[data-testid*=stop],button[aria-label*=Stop]')].some(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0})"#;
+
+const SEND_BUTTON_JS: &str = r#"const vis=e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0};const pick=root=>[...root.querySelectorAll('[data-testid="send-button"],button[aria-label="Send"]')].find(vis);const b=[...document.querySelectorAll('[role="dialog"]')].filter(vis).reverse().map(pick).find(Boolean)||pick(document);"#;
+
+fn prompt_text_needle(query: &str) -> String {
+    let token = query
+        .split_whitespace()
+        .rev()
+        .find(|w| w.chars().any(char::is_alphanumeric))
+        .or_else(|| query.split_whitespace().last())
+        .unwrap_or("");
+    token
+        .chars()
+        .rev()
+        .take(32)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect()
+}
+
+async fn send_prompt(ws: &mut Ws, query: &str, image: bool, prompt_sent: &mut bool) -> Result<()> {
+    // The auth checks pass before the SPA mounts the composer on a cold load.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !focus_editor(ws).await? {
+        if Instant::now() >= deadline {
+            return Err(Error::BadResponse("chatgpt_web: composer not found"));
+        }
+        sleep(Duration::from_millis(200)).await;
     }
     cmd(ws, "Input.insertText", json!({"text": query})).await?;
-    sleep(Duration::from_millis(if image { 800 } else { 500 })).await;
-    for (kind, key) in [("rawKeyDown", "Enter"), ("keyUp", "Enter")] {
+    let mut typed = Instant::now();
+    // Enter is dropped until Send enables, which lags the text and a just-picked tool. Without
+    // a Send button to read (renamed or localized), keep the old fixed delay.
+    let needle = serde_json::to_string(&prompt_text_needle(query))?;
+    let ed_sel = serde_json::to_string(&COMPOSER_SELECTORS.join(","))?;
+    let send = format!(
+        r#"(()=>{{{SEND_BUTTON_JS}const all=[...document.querySelectorAll({ed_sel})].filter(vis);if(all.length&&!all.some(e=>('value' in e?e.value:e.innerText||'').trim()))return 'lost';if(!b)return 'none';if(b.disabled||b.getAttribute('aria-disabled')==='true')return 'wait';const needle={needle};if(!needle)return 'ready';const dlgs=[...document.querySelectorAll('[role="dialog"]')].filter(vis).reverse();const act=document.activeElement;const ed=dlgs.map(d=>[...d.querySelectorAll({ed_sel})].find(vis)).find(Boolean)||(act&&act.matches&&act.matches('textarea,[contenteditable="true"],[role="textbox"]')&&vis(act)?act:null)||[...document.querySelectorAll({ed_sel})].find(vis);if(!ed)return 'ready';const txt='value' in ed?(ed.value||''):(ed.innerText||ed.textContent||'');return txt.includes(needle)?'ready':'wait';}})()"#
+    );
+    let delay = Duration::from_millis(if image { 800 } else { 500 });
+    let mut cap = Duration::from_secs(3);
+    let mut started = Instant::now();
+    let mut saw_disabled = false;
+    let mut retypes = 0;
+    while let Some(rem) = cap.checked_sub(started.elapsed()) {
+        if rem < MIN_EVAL_WAIT {
+            break;
+        }
+        let state = match eval_within(ws, &send, rem).await {
+            Ok(v) => v.as_str().map(str::to_owned),
+            Err(Error::Timeout(_) | Error::BadResponse("cdp context lost")) => None,
+            Err(e) => return Err(e),
+        };
+        match state.as_deref() {
+            Some("ready") => {
+                // Send enabled before typing (an upload) says nothing about the typed text.
+                if !saw_disabled {
+                    sleep(Duration::from_millis(150)).await;
+                }
+                break;
+            }
+            Some("wait") => saw_disabled = true,
+            Some("none") => cap = delay,
+            // A hydrating page replaces the composer, and the typed text goes with it.
+            Some("lost") if retypes < 3 && typed.elapsed() >= Duration::from_millis(200) => {
+                retypes += 1;
+                if focus_editor(ws).await? {
+                    cmd(ws, "Input.insertText", json!({"text": query})).await?;
+                }
+                typed = Instant::now();
+                started = typed;
+            }
+            _ => {}
+        }
+        let Some(rem) = cap.checked_sub(started.elapsed()) else {
+            break;
+        };
+        sleep(rem.min(Duration::from_millis(50))).await;
+    }
+    *prompt_sent = true;
+    press_enter(ws).await?;
+    // An image submission can wedge the renderer, so nothing may be asked of the page here.
+    if image || confirm_send(ws, query, &ed_sel).await? {
+        return Ok(());
+    }
+    *prompt_sent = false;
+    Err(Error::BadResponse("chatgpt_web: prompt was not sent"))
+}
+
+async fn press_enter(ws: &mut Ws) -> Result<()> {
+    for kind in ["rawKeyDown", "keyUp"] {
         cmd(
             ws,
             "Input.dispatchKeyEvent",
             json!({
                 "type": kind,
-                "key": key,
+                "key": "Enter",
                 "code": "Enter",
                 "windowsVirtualKeyCode": 13,
                 "nativeVirtualKeyCode": 13,
@@ -928,7 +1862,66 @@ async fn send_prompt(ws: &mut Ws, query: &str, image: bool) -> Result<String> {
         )
         .await?;
     }
-    Ok("sent".into())
+    Ok(())
+}
+
+/// The page drops Enter while it is busy, and loses the text when it replaces the composer.
+async fn confirm_send(ws: &mut Ws, query: &str, ed_sel: &str) -> Result<bool> {
+    let tail = query.lines().rfind(|l| !l.trim().is_empty()).unwrap_or("");
+    let skip = tail.trim().chars().count().saturating_sub(60);
+    let tail: String = tail.trim().chars().skip(skip).collect();
+    let tail = serde_json::to_string(&tail)?;
+    // [the page shows the turn, the composer still holds text]
+    let page = format!(
+        r#"(()=>{{const vis=e=>{{const r=e.getBoundingClientRect();return r.width>0&&r.height>0}};const ed=[...document.querySelectorAll({ed_sel})].filter(vis);const held=ed.some(e=>('value' in e?e.value:e.innerText||'').trim());const shown={STOP_SHOWN_JS};window.__fxStop&&=shown;return [shown&&!window.__fxStop||location.pathname.startsWith('/c/local-')||!held&&(document.querySelector('main')||document.body).innerText.includes({tail}),held]}})()"#
+    );
+    let mut presses = 1;
+    let mut retyped = false;
+    let mut since = Instant::now();
+    loop {
+        let state = eval_within(ws, &page, Duration::from_secs(2)).await;
+        let state = state.unwrap_or(Value::Null);
+        match ws.sent {
+            Some(true) => return Ok(true),
+            Some(false) => {
+                return Err(Error::BadResponse(
+                    "chatgpt_web: could not change the request",
+                ))
+            }
+            None => {}
+        }
+        let waited = since.elapsed();
+        if state[0] == true {
+            if ws.turn.is_none() {
+                return Ok(true);
+            }
+            // The request to change can still follow. Without it the turn ran on other settings.
+            if waited >= Duration::from_secs(20) {
+                tracing::warn!("chatgpt turn left the page unseen");
+                return match ws.turn.as_ref().and_then(|turn| turn.model.as_ref()) {
+                    Some(_) => Err(Error::BadResponse("chatgpt_web: could not set the model")),
+                    None => Ok(true),
+                };
+            }
+        } else if state[1] == true && waited >= Duration::from_secs(2) {
+            if presses == 4 {
+                return Ok(false);
+            }
+            presses += 1;
+            press_enter(ws).await?;
+            since = Instant::now();
+        } else if state[1] == false && waited >= Duration::from_secs(5) {
+            if retyped || !focus_editor(ws).await? {
+                return Ok(false);
+            }
+            retyped = true;
+            cmd(ws, "Input.insertText", json!({ "text": query })).await?;
+            since = Instant::now();
+        } else if waited >= Duration::from_secs(20) {
+            return Ok(false);
+        }
+        sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn composer_backend_node(tree: &Value) -> Option<i64> {
@@ -944,69 +1937,63 @@ fn composer_backend_node(tree: &Value) -> Option<i64> {
             .and_then(Value::as_str)
             .unwrap_or_default();
         (role.eq_ignore_ascii_case("textbox")
-            && name.to_ascii_lowercase().contains("chat with chatgpt"))
+            && ["chat with chatgpt", "ask chatgpt"]
+                .iter()
+                .any(|label| name.to_ascii_lowercase().contains(label)))
         .then(|| node.get("backendDOMNodeId").and_then(Value::as_i64))
         .flatten()
     })
 }
 
 async fn focus_editor(ws: &mut Ws) -> Result<bool> {
-    let selectors = [
-        "[role='dialog'] [contenteditable='true'][role='textbox']",
-        "#prompt-textarea",
-        "textarea[placeholder*='Chat with ChatGPT']",
-        "[contenteditable='true'][role='textbox']",
-    ];
-    for selector in selectors {
+    for selector in COMPOSER_SELECTORS {
         let selector =
             serde_json::to_string(selector).unwrap_or_else(|_| "\"#prompt-textarea\"".into());
         let expr = format!("(()=>{{const e=[...document.querySelectorAll({selector})].find(e=>{{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&!e.disabled}});if(!e)return false;e.focus();return true;}})()");
-        match tokio::time::timeout(Duration::from_secs(3), eval(ws, &expr)).await {
-            Ok(Ok(value)) if value.as_bool() == Some(true) => return Ok(true),
-            Ok(Err(Error::Timeout(_))) | Err(_) | Ok(Ok(_)) => {}
-            Ok(Err(error)) => return Err(error),
+        match eval_within(ws, &expr, Duration::from_secs(3)).await {
+            Ok(value) if value.as_bool() == Some(true) => return Ok(true),
+            Ok(_) | Err(Error::Timeout(_) | Error::BadResponse("cdp context lost")) => {}
+            Err(error) => return Err(error),
         }
     }
 
     // Hosted Chromium can expose the composer in its accessibility tree while page-side DOM
     // queries miss the React/shadow-root node. Focus the same backend node Chrome exposes to AX.
-    let tree = match tokio::time::timeout(
+    let tree = match cmd_on_within(
+        ws,
+        None,
+        "Accessibility.getFullAXTree",
+        json!({"interestingOnly": false}),
         Duration::from_secs(3),
-        cmd(
-            ws,
-            "Accessibility.getFullAXTree",
-            json!({"interestingOnly": false}),
-        ),
     )
     .await
     {
-        Ok(Ok(tree)) => tree,
-        Ok(Err(Error::Timeout(_))) | Err(_) => return Ok(false),
-        Ok(Err(error)) => return Err(error),
+        Ok(tree) => tree,
+        Err(Error::Timeout(_)) => return Ok(false),
+        Err(error) => return Err(error),
     };
     let Some(backend) = composer_backend_node(&tree) else {
         return Ok(false);
     };
-    match tokio::time::timeout(
+    match cmd_on_within(
+        ws,
+        None,
+        "DOM.focus",
+        json!({"backendNodeId": backend}),
         Duration::from_secs(3),
-        cmd(ws, "DOM.focus", json!({"backendNodeId": backend})),
     )
     .await
     {
-        Ok(Ok(_)) => Ok(true),
-        Ok(Err(Error::Timeout(_))) | Err(_) => Ok(false),
-        Ok(Err(error)) => Err(error),
+        Ok(_) => Ok(true),
+        Err(Error::Timeout(_)) => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
-/// Open the composer "+" menu and click the tool whose label matches (e.g. "deep research"). React
-/// portals ignore synthetic `.click()`, so we dispatch real CDP mouse events at element centers.
-async fn enable_tool(ws: &mut Ws, tool: &str) -> Result<()> {
-    let names: &[&str] = match tool {
-        "web search" => &["Web search", "Search the web"],
-        "deep research" => &["Deep research"],
-        _ => return Err(Error::BadResponse("chatgpt_web: requested tool not found")),
-    };
+/// Open the composer "+" menu and click "Deep research". React portals ignore synthetic
+/// `.click()`, so we dispatch real CDP mouse events at element centers.
+async fn enable_deep_research(ws: &mut Ws) -> Result<()> {
+    let on = r#"!!document.querySelector('button[aria-label="Remove Deep research"]')"#;
     let mut menu_found = false;
     for _ in 0..3 {
         let Some((x, y)) =
@@ -1016,10 +2003,11 @@ async fn enable_tool(ws: &mut Ws, tool: &str) -> Result<()> {
         };
         menu_found = true;
         click_at(ws, x, y).await?;
+        // A just-opened menu can drop an item click without any DOM sign, so keep this settle.
         sleep(Duration::from_millis(700)).await;
-        if let Some((x, y)) = ax_exact_point_retry(ws, names, 2).await? {
+        if let Some((x, y)) = ax_exact_point_retry(ws, &["Deep research"], 2).await? {
             click_at(ws, x, y).await?;
-            sleep(Duration::from_millis(900)).await;
+            wait_until_within(ws, on, 900).await;
             return Ok(());
         }
     }
@@ -1132,7 +2120,11 @@ async fn ax_exact_point_retry(
     for _ in 0..attempts {
         match ax_exact_point(ws, names).await {
             Ok(Some(point)) => return Ok(Some(point)),
-            Ok(None) | Err(Error::Timeout(_)) => sleep(Duration::from_millis(250)).await,
+            // A node found before layout has no box model yet ("cdp error"): retry it too.
+            Ok(None)
+            | Err(Error::Timeout(_) | Error::BadResponse("cdp error" | "cdp context lost")) => {
+                sleep(Duration::from_millis(250)).await
+            }
             Err(error) => return Err(error),
         }
     }
@@ -1149,7 +2141,7 @@ async fn center_of(ws: &mut Ws, find: &str) -> Result<Option<(f64, f64)>> {
         Ok(value) => value,
         // ChatGPT replaces the document while hydrating. A stale DOM context is a miss, not a
         // request failure; the caller will retry against the fresh page.
-        Err(Error::BadResponse("cdp error")) => return Ok(None),
+        Err(Error::BadResponse("cdp error" | "cdp context lost")) => return Ok(None),
         Err(error) => return Err(error),
     };
     Ok(value
@@ -1168,7 +2160,6 @@ async fn click_at(ws: &mut Ws, x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
-// Submenus (the model-version list) open on hover, so a real pointer move is needed to reveal them.
 async fn hover_at(ws: &mut Ws, x: f64, y: f64) -> Result<()> {
     cmd(
         ws,
@@ -1179,198 +2170,143 @@ async fn hover_at(ws: &mut Ws, x: f64, y: f64) -> Result<()> {
     Ok(())
 }
 
-/// Match key for a model/level name: lowercase, alphanumerics only ("GPT-5.4" -> "gpt54").
-fn norm(s: &str) -> String {
-    s.to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect()
-}
-
-struct PickItem {
-    label: String,
-    x: f64,
-    y: f64,
-    radio: bool,
-}
-
-/// Read the open model picker: the intelligence radios plus the model-version submenu trigger
-/// (and, once that submenu is open, the version radios). Nothing is hardcoded — the menu is the
-/// source of truth, so renamed/added models work without a code change.
-async fn scan_picker(ws: &mut Ws) -> Result<Vec<PickItem>> {
-    let js = r#"(()=>{const out=[];const seen=new Set();
-        for(const e of document.querySelectorAll('[role="menuitemradio"],[role="menuitem"][aria-haspopup="menu"]')){
-            const r=e.getBoundingClientRect();if(r.width<=0||r.height<=0)continue;
-            const t=e.querySelector('.truncate');const label=((t?t.textContent:e.textContent)||'').trim();if(!label)continue;
-            const radio=e.getAttribute('role')==='menuitemradio';
-            const key=label+radio;if(seen.has(key))continue;seen.add(key);
-            out.push({label,x:r.left+r.width/2,y:r.top+r.height/2,radio});
-        }return out;})()"#;
-    Ok(eval(ws, js)
-        .await?
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|i| {
-                    Some(PickItem {
-                        label: i.get("label")?.as_str()?.to_string(),
-                        x: i.get("x")?.as_f64()?,
-                        y: i.get("y")?.as_f64()?,
-                        radio: i.get("radio")?.as_bool()?,
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default())
-}
-
-async fn open_picker(ws: &mut Ws) -> Result<()> {
-    let pill = r#"document.querySelector('button.__composer-pill[aria-haspopup="menu"]')"#;
-    if let Some((x, y)) = center_of(ws, pill).await? {
-        click_at(ws, x, y).await?;
-        sleep(Duration::from_millis(700)).await;
-    }
-    Ok(())
-}
-
-/// Apply a model/level selection. The picker has two axes: a model (GPT-5.5/o3/...) and that
-/// model's own thinking levels — which vary per model (GPT-5.5 has Instant/Medium/High, o3 only
-/// Medium). `want` may name a model, a level, or both ("gpt-5.4 high"). The model is selected first
-/// because it determines which levels exist; names are read live, so an unknown one errors with the
-/// options actually offered.
-async fn select_model(ws: &mut Ws, want: &str) -> Result<()> {
-    let tokens: Vec<String> = want
-        .split([' ', ',', '/'])
-        .map(norm)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if tokens.is_empty() {
-        return Ok(());
-    }
-
-    open_picker(ws).await?;
-    let main = scan_picker(ws).await?;
-    let cur_model = main
-        .iter()
-        .find(|i| !i.radio)
-        .map(|i| i.label.clone())
-        .unwrap_or_default();
-    let level_labels: Vec<String> = main
-        .iter()
-        .filter(|i| i.radio)
-        .map(|i| i.label.clone())
-        .collect();
-
-    // The model list lives in the submenu; open it and take the radios that aren't already levels.
-    let models: Vec<PickItem> = match main.iter().find(|i| !i.radio) {
-        Some(sub) => {
-            hover_at(ws, sub.x, sub.y).await?;
-            sleep(Duration::from_millis(500)).await;
-            scan_picker(ws)
-                .await?
-                .into_iter()
-                .filter(|i| i.radio && !level_labels.iter().any(|l| norm(l) == norm(&i.label)))
-                .collect()
-        }
-        None => Vec::new(),
+/// The model and thinking level `want` names, checked before anything is typed.
+async fn resolve_model(ws: &mut Ws, want: &str) -> Result<(String, Option<String>)> {
+    let models = match ws.models.take() {
+        Some(models) => models,
+        None => page_get(ws, chatgpt_web::MODELS_PATH).await?,
     };
-
-    let model_tok = tokens
-        .iter()
-        .find(|t| models.iter().any(|m| norm(&m.label) == **t))
-        .cloned();
-    let level_tok = tokens
-        .iter()
-        .find(|t| Some(t.as_str()) != model_tok.as_deref())
-        .cloned();
-
-    // Select the model first — it closes the picker and changes which levels are offered.
-    let mut model_name = cur_model.clone();
-    if let Some(mt) = &model_tok {
-        if let Some(m) = models.iter().find(|m| norm(&m.label) == *mt) {
-            model_name = m.label.clone();
-            click_at(ws, m.x, m.y).await?;
-            sleep(Duration::from_millis(500)).await;
-        }
-        if level_tok.is_some() {
-            open_picker(ws).await?;
-        }
-    }
-
-    let Some(lt) = &level_tok else {
-        return Ok(()); // model-only (or nothing) selection is done
-    };
-
-    // Select the level for the now-current model.
-    let cur = scan_picker(ws).await?;
-    let lvls: Vec<&PickItem> = cur
-        .iter()
-        .filter(|i| i.radio && !models.iter().any(|m| norm(&m.label) == norm(&i.label)))
-        .collect();
-    if let Some(it) = lvls.iter().find(|i| norm(&i.label) == *lt) {
-        click_at(ws, it.x, it.y).await?;
-        sleep(Duration::from_millis(400)).await;
-        return Ok(());
-    }
-    let offered: Vec<&str> = lvls.iter().map(|i| i.label.as_str()).collect();
-    let models: Vec<&str> = models.iter().map(|m| m.label.as_str()).collect();
-    if model_tok.is_some() {
-        // A real level token that this model doesn't offer.
-        Err(Error::Provider {
-            provider: "chatgpt_web",
-            status: 400,
-            body: format!(
-                "{model_name} has no level {lt:?}; it offers: {}",
-                offered.join(", ")
-            ),
-        })
+    let presets = chatgpt_web::presets(&models);
+    ws.models = Some(models);
+    let named = chatgpt_web::named_presets(&presets, want)?;
+    let account = if named.len() > 1 {
+        page_get(ws, "/backend-api/settings/user")
+            .await
+            .unwrap_or(Value::Null)
     } else {
-        // The lone token matched neither a model nor the current model's levels.
-        Err(Error::Provider {
+        Value::Null
+    };
+    let preset = chatgpt_web::closest_preset(&presets, &named, &account);
+    Ok((preset.slug.clone(), preset.effort.clone()))
+}
+
+/// Why a page read failed. An unmapped error body would parse as an empty conversation.
+fn read_error(status: u64, challenged: bool, retry_after: Option<&str>) -> Error {
+    match status {
+        401 => login_err(),
+        429 => Error::rate_limit_after(
+            "chatgpt_web: too many requests",
+            crate::error::parse_retry_after(retry_after),
+        ),
+        _ if challenged || status == 0 => Error::BadResponse("chatgpt_web: page read blocked"),
+        404 => Error::Provider {
             provider: "chatgpt_web",
-            status: 400,
-            body: format!(
-                "{want:?} not recognized. models: [{}]; levels for {model_name}: [{}] \
-                 (levels vary per model — pass e.g. \"gpt-5.4 high\" or \"o3\")",
-                models.join(", "),
-                offered.join(", ")
-            ),
-        })
+            status: 404,
+            body: "not found on this account, it may have been deleted".into(),
+        },
+        _ => Error::Provider {
+            provider: "chatgpt_web",
+            status: status as u16,
+            body: "page read rejected".into(),
+        },
     }
+}
+
+/// Authenticated GET from inside the page. Cookie-only reads 404 or come back empty, so it carries
+/// the page's bearer; Google OAuth sessions can omit one and then fall back to the cookies.
+async fn page_get(ws: &mut Ws, path: &str) -> Result<Value> {
+    let url = serde_json::to_string(path)?;
+    let js = format!(
+        r#"(async()=>{{
+            const signal=AbortSignal.timeout(8000);
+            const mint=async()=>{{
+                const r=await fetch('/api/auth/session',{{credentials:'include',signal}});
+                if(!r.ok)return true;
+                const v=await r.json();
+                if(v.accessToken)window.__fxBearer=v.accessToken;
+                return !!v.user;
+            }};
+            const get=()=>{{const t=window.__fxBearer;return fetch({url},{{credentials:'include',cache:'no-store',signal,headers:t?{{Authorization:'Bearer '+t}}:{{}}}});}};
+            let live=!!window.__fxBearer||await mint(),r=live&&await get();
+            if(r&&(r.status===401||r.status===403)&&(live=await mint()))r=await get();
+            if(!live)return JSON.stringify({{status:401}});
+            const challenged=r.headers.has('cf-mitigated')||!(r.headers.get('content-type')||'').includes('json');
+            return JSON.stringify({{status:r.status,challenged,retry:r.headers.get('retry-after'),body:r.ok?await r.text():''}});
+        }})()"#
+    );
+    let bad = || Error::BadResponse("chatgpt_web: page read failed");
+    let text = eval(ws, &js).await?;
+    let reply: Value = serde_json::from_str(text.as_str().unwrap_or("")).map_err(|_| bad())?;
+    let status = reply["status"].as_u64().unwrap_or(0);
+    if !(200..300).contains(&status) {
+        return Err(read_error(
+            status,
+            reply["challenged"] == true,
+            reply["retry"].as_str(),
+        ));
+    }
+    serde_json::from_str(reply["body"].as_str().unwrap_or("")).map_err(|_| bad())
 }
 
 async fn get_conversation(ws: &mut Ws, cid: &str) -> Result<Value> {
     // ChatGPT now prefixes web conversation URLs with `WEB:` (/c/WEB:<uuid>); the backend-api
     // conversation endpoint wants the bare id and rejects the prefixed form ("Invalid conversation").
     let cid = normalize_conversation_cid(cid)?;
-    let url = serde_json::to_string(&format!(
-        "/backend-api/conversation/{cid}?include_visually_hidden_messages=true"
-    ))?;
-    let js = format!(
-        r#"(async()=>{{
-            const u={url};
-            const signal=AbortSignal.timeout(8000);
-            // The browser UI is cookie-authenticated. `/api/auth/session` may rotate or omit
-            // accessToken on Google OAuth sessions, so prefer the same cookie request the UI uses.
-            let r=await fetch(u,{{credentials:'include',signal}});
-            if(!r.ok){{
-                const v=await fetch('/api/auth/session',{{credentials:'include',signal}}).then(x=>x.json()).catch(()=>({{}}));
-                if(v.accessToken) r=await fetch(u,{{credentials:'include',signal,headers:{{Authorization:'Bearer '+v.accessToken}}}});
-            }}
-            return await r.text();
-        }})()"#
-    );
-    let text = eval(ws, &js).await?;
-    let s = text.as_str().unwrap_or("");
-    serde_json::from_str(s).map_err(|_| Error::BadResponse("chatgpt_web"))
+    let path = format!("/backend-api/conversation/{cid}?include_visually_hidden_messages=true");
+    let conv = page_get(ws, &path).await?;
+    if !conv["mapping"].is_object() {
+        return Err(Error::BadResponse("chatgpt_web: conversation"));
+    }
+    Ok(conv)
+}
+
+/// The conversation before a send. Sending without it could pass an old answer off as the new one,
+/// so a rate-limited read is retried and a reply still being written is waited for.
+async fn settled_conversation(ws: &mut Ws, cid: &str, wait: Duration) -> Result<Value> {
+    let deadline = Instant::now() + wait;
+    loop {
+        let read = get_conversation(ws, cid).await;
+        let settled = match &read {
+            // 3 is a running turn; finished research and images keep a 4.
+            Ok(conv) => {
+                conv["async_status"].as_u64().is_none_or(|s| s >= 4)
+                    && !chatgpt_web::in_progress(conv)
+            }
+            Err(e) => matches!(e, Error::Provider { .. }),
+        };
+        if settled {
+            return read;
+        }
+        if Instant::now() >= deadline {
+            // Not a rate limit: that would pause the account's other chats too.
+            return read.and(Err(Error::Provider {
+                provider: "chatgpt_web",
+                status: 400,
+                body: "the previous reply is still running; try again in 15 seconds".into(),
+            }));
+        }
+        sleep(Duration::from_millis(1500)).await;
+    }
 }
 
 async fn is_logged_in(ws: &mut Ws) -> Result<bool> {
     // A broken/stalled auth service must become a provider error, not hold the CDP socket
     // forever. Runtime.evaluate has its own transport timeout, but an explicit browser-side
     // abort gives ChatGPT's page a chance to unwind the promise cleanly.
-    let js = r#"(async()=>{try{const r=await fetch('/api/auth/session',{credentials:'include',signal:AbortSignal.timeout(8000)});const v=await r.json();return !!(v&&v.user);}catch(_){return false;}})()"#;
-    Ok(eval(ws, js).await?.as_bool().unwrap_or(false))
+    let js = r#"(async()=>{try{const r=await fetch('/api/auth/session',{credentials:'include',signal:AbortSignal.timeout(8000)});if(r.headers.has('cf-mitigated')||!(r.headers.get('content-type')||'').includes('json'))return null;if(r.status===401||r.status===403)return false;if(!r.ok)return null;const v=await r.json();if(v&&v.accessToken)window.__fxBearer=v.accessToken;return !!(v&&v.user);}catch(_){return null;}})()"#;
+    // Cloudflare's challenge clears by itself within seconds.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        match eval(ws, js).await {
+            // Only a definite answer is a logout; a failed check would bench a live session.
+            Ok(v) if v.is_boolean() => return Ok(v.as_bool() == Some(true)),
+            Ok(_) | Err(Error::BadResponse("cdp context lost")) => {
+                sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(Error::BadResponse("chatgpt_web: session check failed"))
 }
 
 async fn app_shell_authenticated(ws: &mut Ws) -> Result<bool> {
@@ -1379,7 +2315,8 @@ async fn app_shell_authenticated(ws: &mut Ws) -> Result<bool> {
 }
 
 async fn browser_rate_limit(ws: &mut Ws) -> Result<Option<String>> {
-    let js = r#"(()=>{const t=(document.body?.innerText||'').toLowerCase();for(const p of ['making requests too quickly','temporarily limited access to your conversations','you\'ve made too many requests','too many requests','please wait a few minutes before trying again','unusual activity'])if(t.includes(p))return p;return null})()"#;
+    // Prompts, answers and chat titles can hold these words too, so only notices count.
+    let js = r#"(()=>{const t=[...document.querySelectorAll('[role=alert],[role=alertdialog],[role=dialog],[data-sonner-toast],[class*=toast],[class*=text-error]')].filter(e=>{const r=e.getBoundingClientRect();return r.width>8&&r.height>8}).map(e=>e.innerText||'').join('\n').toLowerCase();for(const p of ['making requests too quickly','temporarily limited access to your conversations','you\'ve made too many requests','too many requests','please wait a few minutes before trying again','unusual activity'])if(t.includes(p))return p;return null})()"#;
     match eval(ws, js).await {
         Ok(value) => Ok(value
             .as_str()
@@ -1400,31 +2337,10 @@ async fn dismiss_account_picker(ws: &mut Ws) -> Result<()> {
     Ok(())
 }
 
-/// Keep the conversation id from the streaming create request. New ChatGPT builds can leave the
-/// address bar at `/` while the response is still open, so URL/DOM polling alone races the stream.
-async fn install_cid_probe(ws: &mut Ws) -> Result<()> {
-    let js = r#"(()=>{
-        if(window.__fxCidProbe)return true;
-        window.__fxCidProbe=true; window.__fxConversationIds=[];
-        const path=/\/c\/(?:WEB:)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
-        const uuid=/(?:conversation[_-]?id|conversationId)[^0-9a-f]{0,24}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
-        const save=s=>{const m=String(s||'').match(path)||String(s||'').match(uuid);if(m&&!window.__fxConversationIds.includes(m[1]))window.__fxConversationIds.push(m[1]);};
-        const orig=window.fetch.bind(window);
-        window.fetch=async(...a)=>{const r=await orig(...a);try{const u=typeof a[0]==='string'?a[0]:(a[0]&&a[0].url)||'';if(/\/conversation(?:\/|\?|$)/i.test(u)){save(u);const rd=r.clone().body?.getReader(),dec=new TextDecoder();(async()=>{if(!rd)return;for(;;){const x=await rd.read();if(x.done)break;save(dec.decode(x.value,{stream:true}));}})().catch(()=>{});}}catch(_){}return r;};
-        const XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;
-        XMLHttpRequest.prototype.open=function(m,u,...r){this.__fxUrl=String(u);return XO.call(this,m,u,...r);};
-        XMLHttpRequest.prototype.send=function(...a){this.addEventListener('readystatechange',()=>{if(this.readyState===4&&/\/conversation(?:\/|\?|$)/i.test(this.__fxUrl))save(this.__fxUrl+this.responseText);});return XS.apply(this,a);};
-        save(location.href);
-        return true;
-    })()"#;
-    eval(ws, js).await?;
-    Ok(())
-}
-
 fn without_known_cids(candidates: Vec<String>, known: &[String]) -> Vec<String> {
     candidates
         .into_iter()
-        .filter(|cid| !known.iter().any(|old| old == cid))
+        .filter(|cid| !known.iter().any(|old| old.eq_ignore_ascii_case(cid)))
         .collect()
 }
 
@@ -1440,56 +2356,33 @@ fn conversation_list_cids(list: &Value) -> Vec<String> {
 
 /// Read the authoritative recent-conversation list without touching the submitted page's DOM.
 async fn recent_conversation_cids(ws: &mut Ws, known: &[String]) -> Result<Vec<String>> {
-    let js = r#"(async()=>{
-        const u='/backend-api/conversations?offset=0&limit=28&order=updated&is_archived=false';
-        const signal=AbortSignal.timeout(8000);
-        let r=await fetch(u,{credentials:'include',cache:'no-store',signal});
-        if(!r.ok){
-            const v=await fetch('/api/auth/session',{credentials:'include',signal}).then(x=>x.json()).catch(()=>({}));
-            if(v.accessToken)r=await fetch(u,{credentials:'include',cache:'no-store',signal,headers:{Authorization:'Bearer '+v.accessToken}});
-        }
-        return await r.text();
-    })()"#;
-    let text = eval(ws, js).await?;
-    let list: Value = serde_json::from_str(text.as_str().unwrap_or(""))
-        .map_err(|_| Error::BadResponse("chatgpt_web: conversation list"))?;
+    let list = page_get(
+        ws,
+        "/backend-api/conversations?offset=0&limit=28&order=updated&is_archived=false",
+    )
+    .await?;
     Ok(without_known_cids(conversation_list_cids(&list), known))
 }
 
-async fn candidate_cids(ws: &mut Ws, known: &[String]) -> Result<Vec<String>> {
-    let js = r#"(()=>{
-        const uuid=/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
-        const path=/\/c\/(?:WEB:)?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
-        const out=[];
-        const direct=[location.href,
-            // The new thread is inserted into the sidebar as soon as the first turn is
-            // accepted. This is the most reliable signal on builds that stream through a
-            // service worker (which hides the response body from page-level fetch hooks).
-            ...[...document.querySelectorAll('a[href*="/c/"]')].map(e=>e.getAttribute('href')||''),
-            ...[...document.querySelectorAll('a[href]')].map(e=>e.getAttribute('href')||'').filter(u=>path.test(u)),
-            ...[...document.querySelectorAll('[data-conversation-id]')].map(e=>e.getAttribute('data-conversation-id')||''),
-            ...(window.__fxConversationIds||[]),
-            ...performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/\/(?:f\/)?conversation(?:\/|\?|$)/i.test(u)),
-            ...performance.getEntriesByType('resource').map(e=>e.name).filter(u=>/\/backend-api\/conversation\//i.test(u))];
-        for(const u of direct){const m=String(u||'').match(path)||String(u||'').match(uuid);if(m&&!out.includes(m[1]))out.push(m[1]);}
-        return out;
-    })()"#;
-    let candidates = eval(ws, js)
-        .await?
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
-        .unwrap_or_default();
-    Ok(without_known_cids(candidates, known))
-}
-
-async fn wait_for_cid(ws: &mut Ws, secs: u64, known: &[String]) -> Result<String> {
-    for _ in 0..secs {
-        if let Some(c) = candidate_cids(ws, known).await?.into_iter().next() {
-            return Ok(c);
+/// Id of the chat just started. Another tab can start one at the same moment, so a chat from the
+/// recent list counts only when it holds this prompt.
+async fn wait_for_cid(ws: &mut Ws, secs: u64, known: &[String], query: &str) -> Result<String> {
+    for i in 0..secs {
+        if let Some(cid) = page_cid(ws).await {
+            return Ok(cid);
+        }
+        if i % 5 == 4 {
+            for cid in recent_conversation_cids(ws, known)
+                .await
+                .unwrap_or_default()
+            {
+                if get_conversation(ws, &cid)
+                    .await
+                    .is_ok_and(|conv| conversation_query_time(&conv, query).is_some())
+                {
+                    return Ok(cid);
+                }
+            }
         }
         sleep(Duration::from_secs(1)).await;
     }
@@ -1504,6 +2397,7 @@ async fn wait_for_image(
     fixed_cid: Option<&str>,
     known_cids: &[String],
     query: &str,
+    after: f64,
     baseline_sources: &[String],
 ) -> Result<(String, String)> {
     let fixed_cid = fixed_cid.map(str::to_owned);
@@ -1523,28 +2417,29 @@ async fn wait_for_image(
             },
         };
         if fixed_cid.is_none() {
-            if let Ok(Ok(extra)) =
-                timeout(Duration::from_secs(5), candidate_cids(ws, known_cids)).await
-            {
-                for cid in extra {
-                    if !candidates.iter().any(|old| old == &cid) {
-                        candidates.push(cid);
-                    }
+            if let Some(cid) = page_cid(ws).await {
+                if !candidates.contains(&cid) {
+                    candidates.insert(0, cid);
                 }
             }
         }
         for cid in candidates {
             let conv = match timeout(Duration::from_secs(10), get_conversation(ws, &cid)).await {
                 Ok(Ok(conv)) => conv,
-                _ => continue,
+                Ok(Err(Error::Provider { status: 404, .. })) => continue,
+                _ => break,
             };
-            if conversation_query_time(&conv, query).is_some() {
-                query_cid = Some(cid.clone());
+            // An older chat with the same prompt holds an older image.
+            if conversation_query_time(&conv, query)
+                .is_none_or(|at| fixed_cid.is_none() && at < after)
+            {
+                continue;
             }
+            query_cid = Some(cid.clone());
             let Some(source) =
                 conversation_image_source_after_query(&conv, query, baseline_sources)
             else {
-                continue;
+                break;
             };
             if let Ok(Ok(Some(source))) = timeout(
                 Duration::from_secs(10),
@@ -1554,6 +2449,7 @@ async fn wait_for_image(
             {
                 return Ok((cid, source));
             }
+            break;
         }
         // Image generation is asynchronous; poll often enough to catch the estuary PNG
         // before the kickoff budget ends (15s gaps missed a live asset at t≈77s).
@@ -1569,12 +2465,55 @@ async fn wait_for_image(
     Ok((String::new(), String::new()))
 }
 
+async fn kickoff_image(
+    ws: &mut Ws,
+    secs: u64,
+    cid: &str,
+    known_cids: &[String],
+    query: &str,
+    baseline_sources: &[String],
+) -> Result<Outcome> {
+    tracing::debug!("chatgpt waiting for generated image");
+    // An equal prompt from before is another call's. The margin covers a clock that runs fast.
+    let after = (chrono::Utc::now().timestamp() - 300) as f64;
+    let (image_cid, src) = wait_for_image(
+        ws,
+        secs,
+        (!cid.is_empty()).then_some(cid),
+        known_cids,
+        query,
+        after,
+        baseline_sources,
+    )
+    .await?;
+    if src.is_empty() {
+        // No request and no new chat: the page dropped the prompt. The router retries a 503.
+        if ws.sent.is_none() && image_cid == cid {
+            return Err(Error::Provider {
+                provider: "chatgpt_web",
+                status: 503,
+                body: "prompt was not sent".into(),
+            });
+        }
+        // Submitted and accepted, but the render outlived this request: park the fetch on an
+        // `img|poll|` session instead of erroring so the router never re-submits the prompt
+        // (failover to a second account duplicated generations before this contract).
+        return fetch_polled_image(ws, image_cid, query, after, 1, 0).await;
+    }
+    tracing::debug!("chatgpt generated image found");
+    let mut out = Outcome::new(String::new(), 1);
+    out.image = Some(fetch_image(ws, &src).await?);
+    out.session = Some(image_cid);
+    Ok(out)
+}
+
 /// Fetch the result of an image generation that outlived its kickoff request. Matches the stored
 /// submitted prompt, so a same-conversation edit cannot bind the response to an older turn.
 async fn fetch_polled_image(
     ws: &mut Ws,
     cid: String,
     query: &str,
+    after: f64,
     cost: i64,
     secs: u64,
 ) -> Result<Outcome> {
@@ -1584,6 +2523,7 @@ async fn fetch_polled_image(
         (!cid.is_empty()).then_some(cid.as_str()),
         &[],
         query,
+        after,
         &[],
     )
     .await?;
@@ -1594,7 +2534,7 @@ async fn fetch_polled_image(
             cost,
         );
         let park = if image_cid.is_empty() { cid } else { image_cid };
-        out.session = Some(format!("img|poll|{park}|{}", percent_encode(query)));
+        out.session = Some(format!("img|poll|{park}|{}|{after}", percent_encode(query)));
         return Ok(out);
     }
     tracing::debug!("chatgpt generated image found");
@@ -1684,7 +2624,14 @@ fn conversation_image_sources_after(conv: &Value, after: f64) -> Vec<String> {
                             .get("notification_channel_id")
                             .and_then(Value::as_str)
                             == Some("image_gen")
-                    });
+                    })
+                // Current image tool turns dropped the channel id; the part keeps its generation metadata.
+                || message
+                    .pointer("/content/parts")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .any(|part| part.pointer("/metadata/dalle").is_some_and(|d| !d.is_null()));
             walk(message, image_gen, create_time, &mut found);
         }
     }
@@ -1810,7 +2757,7 @@ async fn fetch_image(ws: &mut Ws, src: &str) -> Result<OutImage> {
     // Network.getResponseBody reads the exact authenticated response already received by
     // Chromium. This avoids a second fetch, which can hang or be rejected after the signed URL
     // has been consumed by the page.
-    if let Some(item) = cdp_image_response(src) {
+    if let Some(item) = cdp_image_response(ws, src) {
         if let Ok(body) = cmd(
             ws,
             "Network.getResponseBody",
@@ -1906,25 +2853,55 @@ async fn fetch_image(ws: &mut Ws, src: &str) -> Result<OutImage> {
 }
 
 async fn wait_until(ws: &mut Ws, cond: &str, secs: u64) -> Result<bool> {
-    for _ in 0..secs {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
         match eval(ws, cond).await {
             Ok(value) if value.as_bool() == Some(true) => return Ok(true),
             Ok(_) => {}
-            Err(Error::Timeout(_)) => {
-                tracing::warn!("chatgpt browser wait condition timed out; retrying");
+            Err(Error::Timeout(_) | Error::BadResponse("cdp context lost")) => {
+                tracing::debug!("chatgpt browser wait condition transient error; retrying");
             }
             Err(e) => return Err(e),
         }
-        sleep(Duration::from_secs(1)).await;
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        sleep(left.min(Duration::from_millis(250))).await;
     }
-    Ok(false)
+}
+
+const MIN_EVAL_WAIT: Duration = Duration::from_millis(25);
+
+/// Best-effort wait in place of a fixed sleep: returns once `cond` holds or `ms` has passed.
+async fn wait_until_within(ws: &mut Ws, cond: &str, ms: u64) {
+    let deadline = Instant::now() + Duration::from_millis(ms);
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if left < MIN_EVAL_WAIT {
+            return;
+        }
+        match eval_within(ws, cond, left).await {
+            Ok(value) if value.as_bool() == Some(true) => return,
+            Ok(_) | Err(Error::Timeout(_) | Error::BadResponse("cdp context lost")) => {}
+            Err(_) => return,
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            return;
+        };
+        sleep(rem.min(Duration::from_millis(50))).await;
+    }
 }
 
 async fn eval(ws: &mut Ws, expr: &str) -> Result<Value> {
-    let r = cmd(
+    eval_within(ws, expr, CDP_COMMAND_WAIT).await
+}
+
+async fn eval_within(ws: &mut Ws, expr: &str, wait: Duration) -> Result<Value> {
+    let r = cmd_on_within(
         ws,
+        None,
         "Runtime.evaluate",
         json!({ "expression": expr, "awaitPromise": true, "returnByValue": true }),
+        wait,
     )
     .await?;
     Ok(r.pointer("/result/value").cloned().unwrap_or(Value::Null))
@@ -1958,19 +2935,104 @@ fn image_url_kind(url: &str) -> &'static str {
     }
 }
 
-static CDP_IMAGE_RESPONSES: OnceLock<Mutex<Vec<CdpImageResponse>>> = OnceLock::new();
-
-fn cdp_image_responses() -> &'static Mutex<Vec<CdpImageResponse>> {
-    CDP_IMAGE_RESPONSES.get_or_init(|| Mutex::new(Vec::new()))
+/// A turn being sent. Nothing else posts to these paths.
+fn is_turn(request: &Value) -> bool {
+    request["method"] == "POST"
+        && request["url"].as_str().is_some_and(|url| {
+            let path = url.split('?').next().unwrap_or_default();
+            path.contains("/backend-api/") && path.ends_with("/conversation")
+        })
 }
 
-fn clear_cdp_image_responses() {
-    if let Ok(mut responses) = cdp_image_responses().lock() {
-        responses.clear();
+fn rewrite_turn(body: &[u8], turn: &Turn) -> Option<Vec<u8>> {
+    let mut req: Value = serde_json::from_slice(body).ok()?;
+    let fields = req.as_object_mut()?;
+    if let Some((slug, effort)) = &turn.model {
+        fields.insert("model".into(), json!(slug));
+        match effort {
+            Some(effort) => fields.insert("thinking_effort".into(), json!(effort)),
+            None => fields.remove("thinking_effort"),
+        };
+        if let Some(picked) = fields
+            .get_mut("model_selection")
+            .and_then(Value::as_object_mut)
+        {
+            picked.insert("model".into(), json!(slug));
+            picked.insert("thinking_effort".into(), json!(effort));
+        }
+    }
+    if turn.search {
+        fields.insert("system_hints".into(), json!(["search"]));
+        let messages = fields.get_mut("messages").and_then(Value::as_array_mut);
+        for message in messages.into_iter().flatten() {
+            message["metadata"]["system_hints"] = json!(["search"]);
+        }
+    }
+    serde_json::to_vec(&req).ok()
+}
+
+/// Long bodies come only as base64 entries.
+fn post_body(request: &Value) -> Vec<u8> {
+    let entries = request["postDataEntries"].as_array();
+    let chunks: Option<Vec<Vec<u8>>> = entries.and_then(|entries| {
+        let bytes = entries.iter().map(|entry| entry["bytes"].as_str());
+        bytes.map(|b| BASE64.decode(b?).ok()).collect()
+    });
+    match chunks {
+        Some(chunks) if !chunks.is_empty() => chunks.concat(),
+        _ => request["postData"]
+            .as_str()
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec(),
     }
 }
 
-fn record_cdp_event(msg: &Value) {
+/// A paused request goes on only when it is answered here.
+async fn on_cdp_event(ws: &mut Ws, msg: &Value) -> Result<()> {
+    let params = &msg["params"];
+    let request = &params["request"];
+    match msg["method"].as_str() {
+        Some("Network.requestWillBeSent") if is_turn(request) && ws.turn.is_none() => {
+            ws.sent = Some(true);
+        }
+        Some("Fetch.requestPaused") => {
+            let mut answer = json!({ "requestId": params["requestId"] });
+            let mut method = "Fetch.continueRequest";
+            if let Some(turn) = ws.turn.as_ref().filter(|_| request["method"] == "POST") {
+                let body = rewrite_turn(&post_body(request), turn);
+                if is_turn(request) {
+                    ws.sent = Some(body.is_some());
+                }
+                match body {
+                    Some(body) => answer["postData"] = json!(BASE64.encode(body)),
+                    None if is_turn(request) => {
+                        method = "Fetch.failRequest";
+                        answer["errorReason"] = json!("Aborted");
+                    }
+                    None => {}
+                }
+            }
+            send_cdp(ws, None, method, &answer).await?;
+        }
+        Some("Fetch.authRequired") => {
+            // Asked again, the proxy has refused the login.
+            let login = ws.proxy_login.take();
+            let answer = json!({
+                "requestId": params["requestId"],
+                "authChallengeResponse": login.unwrap_or(json!({ "response": "CancelAuth" })),
+            });
+            send_cdp(ws, None, "Fetch.continueWithAuth", &answer).await?;
+        }
+        Some("Network.responseReceived" | "Network.loadingFinished") => {
+            record_cdp_event(&mut ws.images, msg);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn record_cdp_event(images: &mut Vec<CdpImageResponse>, msg: &Value) {
     match msg.get("method").and_then(Value::as_str) {
         Some("Network.responseReceived") => {
             let Some(response) = msg.pointer("/params/response") else {
@@ -1999,65 +3061,94 @@ fn record_cdp_event(msg: &Value) {
             let Some(request_id) = msg.pointer("/params/requestId").and_then(Value::as_str) else {
                 return;
             };
-            if let Ok(mut responses) = cdp_image_responses().lock() {
-                if !responses.iter().any(|item| item.request_id == request_id) {
-                    tracing::debug!(
-                        kind = image_url_kind(url),
-                        mime,
-                        "chatgpt browser image network response"
-                    );
-                    responses.push(CdpImageResponse {
-                        request_id: request_id.to_string(),
-                        url: url.to_string(),
-                        mime: mime.to_string(),
-                        finished: false,
-                    });
-                }
+            if !images.iter().any(|item| item.request_id == request_id) {
+                tracing::debug!(
+                    kind = image_url_kind(url),
+                    mime,
+                    "chatgpt browser image network response"
+                );
+                images.push(CdpImageResponse {
+                    request_id: request_id.to_string(),
+                    url: url.to_string(),
+                    mime: mime.to_string(),
+                    finished: false,
+                });
             }
         }
         Some("Network.loadingFinished") => {
             let Some(request_id) = msg.pointer("/params/requestId").and_then(Value::as_str) else {
                 return;
             };
-            if let Ok(mut responses) = cdp_image_responses().lock() {
-                if let Some(item) = responses
-                    .iter_mut()
-                    .find(|item| item.request_id == request_id)
-                {
-                    item.finished = true;
-                }
+            if let Some(item) = images.iter_mut().find(|item| item.request_id == request_id) {
+                item.finished = true;
             }
         }
         _ => {}
     }
 }
 
-fn cdp_image_response(src: &str) -> Option<CdpImageResponse> {
-    cdp_image_responses()
-        .lock()
-        .ok()?
+fn cdp_image_response(ws: &Ws, src: &str) -> Option<CdpImageResponse> {
+    ws.images
         .iter()
         .rev()
         .find(|item| item.finished && item.url == src)
         .cloned()
 }
 
+fn is_transient_cdp_context_error(msg: &Value) -> bool {
+    let text = msg
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let lower = text.to_ascii_lowercase();
+    lower.contains("context was destroyed")
+        || lower.contains("cannot find context")
+        || lower.contains("inspected target navigated")
+}
+
 /// Like `cmd` but optionally targets an attached (OOPIF) session by id. Responses carry the same
 /// globally-unique `id`, so matching by id works regardless of which session answered.
 async fn cmd_on(ws: &mut Ws, sess: Option<&str>, method: &str, params: Value) -> Result<Value> {
+    cmd_on_within(ws, sess, method, params, CDP_COMMAND_WAIT).await
+}
+
+async fn send_cdp(ws: &mut Ws, sess: Option<&str>, method: &str, params: &Value) -> Result<u64> {
     let id = CDP_ID.fetch_add(1, Ordering::Relaxed);
     let mut frame = json!({ "id": id, "method": method, "params": params });
     if let Some(s) = sess {
         frame["sessionId"] = json!(s);
     }
-    ws.send(Message::Text(frame.to_string().into())).await?;
-    let result = timeout(CDP_COMMAND_WAIT, async {
-        while let Some(f) = ws.next().await {
+    // Never abort `ws.send` on a short poll deadline; a partial frame would desync the socket.
+    timeout(
+        CDP_COMMAND_WAIT,
+        ws.sock.send(Message::Text(frame.to_string().into())),
+    )
+    .await
+    .map_err(|_| Error::Timeout("chatgpt_web: cdp command"))??;
+    Ok(id)
+}
+
+async fn cmd_on_within(
+    ws: &mut Ws,
+    sess: Option<&str>,
+    method: &str,
+    params: Value,
+    wait: Duration,
+) -> Result<Value> {
+    let deadline = Instant::now() + wait;
+    let id = send_cdp(ws, sess, method, &params).await?;
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let result = timeout(rem, async {
+        while let Some(f) = ws.sock.next().await {
             if let Message::Text(txt) = f? {
                 let msg: Value = serde_json::from_str(txt.as_str())?;
-                record_cdp_event(&msg);
+                on_cdp_event(ws, &msg).await?;
                 if msg["id"].as_u64() == Some(id) {
                     if msg.get("error").is_some() {
+                        if is_transient_cdp_context_error(&msg) {
+                            tracing::debug!(method, response = %msg, "chatgpt browser CDP context lost during navigation");
+                            return Err(Error::BadResponse("cdp context lost"));
+                        }
                         tracing::warn!(method, response = %msg, "chatgpt browser CDP returned an error");
                         return Err(Error::BadResponse("cdp error"));
                     }
@@ -2071,11 +3162,13 @@ async fn cmd_on(ws: &mut Ws, sess: Option<&str>, method: &str, params: Value) ->
     match result {
         Ok(result) => result,
         Err(_) => {
-            let detail = params
-                .get("expression")
-                .and_then(Value::as_str)
-                .map(|s| s.chars().take(180).collect::<String>());
-            tracing::warn!(method, ?detail, "chatgpt browser CDP command timed out");
+            if wait >= CDP_COMMAND_WAIT {
+                let detail = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .map(|s| s.chars().take(180).collect::<String>());
+                tracing::warn!(method, ?detail, "chatgpt browser CDP command timed out");
+            }
             Err(Error::Timeout("chatgpt_web: cdp command"))
         }
     }
@@ -2214,8 +3307,14 @@ async fn await_dr_plan(ws: &mut Ws) -> Result<Option<DrPlan>> {
             sess = dr_sandbox(ws).await.unwrap_or(None);
         }
         if let Some((sid, ox, oy)) = &sess {
-            if let Some(plan) = read_dr_plan(ws, sid, *ox, *oy).await? {
-                return Ok(Some(plan));
+            match read_dr_plan(ws, sid, *ox, *oy).await {
+                Ok(Some(plan)) => return Ok(Some(plan)),
+                Ok(None) => {}
+                // The widget reloads its frames while it starts.
+                Err(Error::Timeout(_) | Error::BadResponse("cdp error" | "cdp context lost")) => {
+                    sess = None;
+                }
+                Err(err) => return Err(err),
             }
         }
         sleep(Duration::from_secs(3)).await;
@@ -2225,8 +3324,9 @@ async fn await_dr_plan(ws: &mut Ws) -> Result<Option<DrPlan>> {
 
 /// Approve a parked plan: click its Start button, then hand back the poll session. Best-effort — if
 /// the plan card is gone (already started/expired), the poll still fetches the eventual report.
-async fn start_dr_plan(ws: &mut Ws, cid: &str) -> Result<Outcome> {
+async fn start_dr_plan(ws: &mut Ws, cid: &str, prompt_sent: &mut bool) -> Result<Outcome> {
     if let Some(plan) = await_dr_plan(ws).await? {
+        *prompt_sent = true;
         click_at(ws, plan.start_x, plan.start_y).await?;
         sleep(Duration::from_secs(3)).await;
     }
@@ -2238,38 +3338,6 @@ async fn start_dr_plan(ws: &mut Ws, cid: &str) -> Result<Outcome> {
     );
     out.session = Some(format!("dr|poll|{cid}"));
     Ok(out)
-}
-
-async fn wait_for_page(port: u16) -> Result<String> {
-    let http = reqwest::Client::new();
-    // Hosted Chromium can cold-start under CPU contention while loading the ChatGPT shell.
-    // Ten seconds made a healthy browser look unavailable and caused an unnecessary failover.
-    for _ in 0..120 {
-        if let Ok(resp) = http
-            .get(format!("http://127.0.0.1:{port}/json"))
-            .send()
-            .await
-        {
-            if let Ok(targets) = resp.json::<Vec<Value>>().await {
-                if let Some(ws) = targets.iter().find_map(|t| {
-                    (t["type"] == "page")
-                        .then(|| t["webSocketDebuggerUrl"].as_str())
-                        .flatten()
-                }) {
-                    return Ok(ws.to_string());
-                }
-            }
-        }
-        sleep(Duration::from_millis(500)).await;
-    }
-    Err(Error::Timeout("chrome devtools"))
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|l| l.local_addr())
-        .map(|a| a.port())
-        .unwrap_or(9222)
 }
 
 fn login_err() -> Error {
@@ -2286,12 +3354,464 @@ fn login_err() -> Error {
 #[cfg(test)]
 mod tests {
     use super::{
-        ax_exact_backend, composer_backend_node, conversation_image_source_after_query,
-        conversation_image_sources, conversation_list_cids, conversation_query_time,
-        foreign_img_poll, norm, normalize_conversation_cid, parse_img_poll, percent_decode,
-        percent_encode, sediment_download_url, stored_query_matches, trusted_estuary_source,
-        without_known_cids, Capability,
+        await_dr_plan, ax_exact_backend, browser_rate_limit, chrome_proxy, close_warm, cmd,
+        composer_backend_node, confirm_send, conversation_image_source_after_query,
+        conversation_image_sources, conversation_list_cids, conversation_lock,
+        conversation_query_time, enable_warm_reuse, eval, foreign_img_poll, get_conversation,
+        hash_account, is_logged_in, is_transient_cdp_context_error, kickoff_image, launch, limits,
+        lock, normalize_conversation_cid, open_tab, page_get, park, parse_img_poll, percent_decode,
+        percent_encode, post_body, prompt_text_needle, read_error, reap_orphans, rewrite_turn,
+        same_conversation_url, sediment_download_url, settled_conversation, should_retry_fresh,
+        stored_query_matches, tab_limit, take_reusable, trim_for_park, trim_parked,
+        trusted_estuary_source, wait_for_image, wake_warm, without_known_cids, Browser, Call,
+        Capability, Cookie, Error, Proc, Tab, Turn, BASE64, BROWSERS, CHROMES, LAUNCH, LIMITS_WAIT,
+        PARKED, PROFILE_PREFIX, STOP_SHOWN_JS,
     };
+    use crate::proxy::tests::socks_handshake;
+    use base64::Engine;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    #[test]
+    fn a_rewritten_turn_changes_only_the_model_and_tools() {
+        let text = "Τι κάνεις; ".repeat(20_000);
+        let body = json!({"model": "own", "thinking_effort": "extended", "x": 1,
+            "model_selection": {"model": "own", "thinking_effort": "extended"},
+            "messages": [{"content": {"parts": [text]}, "metadata": {"a": 1}}]});
+        let bytes = body.to_string().into_bytes();
+        let entries: Vec<Value> = bytes
+            .chunks(65_537)
+            .map(|part| json!({"bytes": BASE64.encode(part)}))
+            .collect();
+        let sent = |turn: &Turn| -> Value {
+            let raw = post_body(&json!({"postDataEntries": entries}));
+            assert_eq!(raw, bytes);
+            serde_json::from_slice(&rewrite_turn(&raw, turn).unwrap()).unwrap()
+        };
+
+        let mut want = body.clone();
+        want["model"] = json!("fast");
+        want.as_object_mut().unwrap().remove("thinking_effort");
+        want["model_selection"] = json!({"model": "fast", "thinking_effort": null});
+        let model = Some(("fast".into(), None));
+        assert_eq!(
+            sent(&Turn {
+                model,
+                search: false
+            }),
+            want
+        );
+
+        let mut want = body.clone();
+        want["system_hints"] = json!(["search"]);
+        want["messages"][0]["metadata"] = json!({"a": 1, "system_hints": ["search"]});
+        assert_eq!(
+            sent(&Turn {
+                model: None,
+                search: true
+            }),
+            want
+        );
+
+        assert!(rewrite_turn(b"", &Turn::default()).is_none());
+        assert_eq!(post_body(&json!({"postData": "plain"})), b"plain");
+    }
+
+    async fn confirm(state: impl Fn(u32) -> Value + Send + 'static) -> (bool, u32, u32) {
+        let presses = Arc::new(AtomicU32::new(0));
+        let typed = Arc::new(AtomicU32::new(0));
+        let (seen, texts) = (presses.clone(), typed.clone());
+        let (mut ws, _) = mock_page(move |req| {
+            let value = match req["method"].as_str().unwrap() {
+                "Input.dispatchKeyEvent" if req["params"]["type"] == "keyUp" => {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    Value::Null
+                }
+                "Input.insertText" => {
+                    texts.fetch_add(1, Ordering::SeqCst);
+                    Value::Null
+                }
+                "Runtime.evaluate" => {
+                    if req["params"]["expression"]
+                        .as_str()
+                        .unwrap()
+                        .contains("e.focus()")
+                    {
+                        json!(true)
+                    } else {
+                        state(seen.load(Ordering::SeqCst) + 10 * texts.load(Ordering::SeqCst))
+                    }
+                }
+                _ => Value::Null,
+            };
+            json!({"result": {"result": {"value": value}}})
+        })
+        .await;
+        let sent = confirm_send(&mut ws, "hi there", "\"textarea\"").await;
+        (
+            sent.unwrap(),
+            presses.load(Ordering::SeqCst),
+            typed.load(Ordering::SeqCst),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_dropped_enter_is_pressed_again_and_lost_text_is_typed_again() {
+        let (accepted, dropped, replaced) = tokio::join!(
+            confirm(|_| json!([true, false])),
+            confirm(|presses| json!([presses == 2, presses < 2])),
+            confirm(|state| match state {
+                0 => json!([false, false]),
+                10 => json!([false, true]),
+                _ => json!([true, false]),
+            }),
+        );
+        assert_eq!(accepted, (true, 0, 0));
+        assert_eq!(dropped, (true, 2, 0));
+        assert_eq!(replaced, (true, 1, 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn only_a_new_stop_button_proves_the_send() {
+        let _pool = POOL.lock().await;
+        let bin = crate::web::detect_chromium().unwrap();
+        let mut tab = launch(&bin, &[], None, [8; 32]).await.unwrap();
+        let ws = &mut tab.ws;
+        let html = "<textarea>hi there</textarea><button aria-label=Stop>x</button>";
+        let show = format!("document.body.innerHTML={};1", json!(html));
+        eval(ws, &show).await.unwrap();
+        assert!(confirm_send(ws, "hi there", "\"textarea\"").await.unwrap());
+        let mark = format!("window.__fxStop={STOP_SHOWN_JS}");
+        assert_eq!(eval(ws, &mark).await.unwrap(), true);
+        assert!(!confirm_send(ws, "hi there", "\"textarea\"").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_running_reply_holds_back_the_next_question() {
+        let cid = "6a7ac323-f374-83eb-b93d-9bd32f32923d";
+        for (state, holds) in [(3, true), (4, false)] {
+            let body = json!({"async_status": state, "mapping": {}}).to_string();
+            let page = json!({"status": 200, "body": body}).to_string();
+            let (mut ws, _) =
+                mock_page(move |_| json!({"result": {"result": {"value": page}}})).await;
+            let read = settled_conversation(&mut ws, cid, Duration::ZERO).await;
+            let held = matches!(read, Err(Error::Provider { status: 400, .. }));
+            assert_eq!(held, holds);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plan_survives_a_reload_of_its_frame() {
+        let mut worlds = 0;
+        let (mut ws, _) = mock_page(move |req| {
+            let widget = "https://connector_openai_deep_research.example/";
+            let result = match req["method"].as_str().unwrap() {
+                "Target.getTargets" => json!({"targetInfos": [{"targetId": "t", "url": widget}]}),
+                "Target.attachToTarget" => json!({"sessionId": "s"}),
+                "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "f"}}}),
+                "Page.createIsolatedWorld" => {
+                    worlds += 1;
+                    if worlds == 1 {
+                        let message = "No frame for given id found";
+                        return json!({"error": {"code": -32000, "message": message}});
+                    }
+                    json!({"executionContextId": 1})
+                }
+                "Runtime.evaluate" if req["params"]["contextId"].is_number() => {
+                    json!({"result": {"value": r#"{"txt":"Plan","btn":[1,2]}"#}})
+                }
+                _ => json!({}),
+            };
+            json!({"result": result})
+        })
+        .await;
+        let plan = await_dr_plan(&mut ws).await.unwrap().unwrap();
+        assert_eq!(plan.text, "Plan");
+    }
+
+    #[tokio::test]
+    async fn an_image_poll_stops_at_the_newest_chat_with_its_prompt() {
+        let (new, old) = (
+            "00000000-0000-4000-8000-00000000000b",
+            "00000000-0000-4000-8000-00000000000a",
+        );
+        let prompt = json!({"author": {"role": "user"}, "create_time": 1.0,
+            "content": {"parts": ["a red cat"]}});
+        let image = json!({"author": {"role": "tool"}, "create_time": 2.0,
+            "content": {"parts": [{"asset_pointer": "sediment://file_00000000old"}]}});
+        let (mut ws, _) = mock_page(move |req| {
+            let js = req["params"]["expression"].as_str().unwrap_or_default();
+            let body = if js.contains("/backend-api/conversations?") {
+                json!({"items": [{"id": new}, {"id": old}]})
+            } else if js.contains(new) {
+                json!({"mapping": {"u": {"message": prompt}}})
+            } else if js.contains(old) {
+                json!({"mapping": {"u": {"message": prompt}, "i": {"message": image}}})
+            } else {
+                return json!({"result": {}});
+            };
+            let reply = json!({"status": 200, "body": body.to_string()}).to_string();
+            json!({"result": {"result": {"value": reply}}})
+        })
+        .await;
+        let found = wait_for_image(&mut ws, 1, None, &[], "a red cat", 0.0, &[]).await;
+        assert_eq!(found.unwrap(), (new.to_string(), String::new()));
+        let found = wait_for_image(&mut ws, 1, None, &[], "a red cat", 1.5, &[]).await;
+        assert_eq!(found.unwrap(), (String::new(), String::new()));
+    }
+
+    #[tokio::test]
+    async fn an_unsent_image_prompt_gets_no_poll_session() {
+        let (mut ws, _) = mock_page(|_| json!({"result": {}})).await;
+        let unsent = kickoff_image(&mut ws, 0, "", &[], "a red cat", &[]).await;
+        assert!(matches!(unsent, Err(Error::Provider { status: 503, .. })));
+        ws.sent = Some(true);
+        let sent = kickoff_image(&mut ws, 0, "", &[], "a red cat", &[]).await;
+        let (cid, query, after) = parse_img_poll(sent.unwrap().session.as_deref())
+            .unwrap()
+            .unwrap();
+        assert_eq!((cid.as_str(), query.as_str()), ("", "a red cat"));
+        assert!(after > 1e9);
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn page_checks_tell_notices_and_challenges_apart() {
+        let _pool = POOL.lock().await;
+        let bin = crate::web::detect_chromium().unwrap();
+        let mut tab = launch(&bin, &[], None, [6; 32]).await.unwrap();
+        let ws = &mut tab.ws;
+        let show = |html: &str| format!("document.body.innerHTML={};1", json!(html));
+        let title = "<nav><a>429 Too Many Requests</a></nav><main>unusual activity</main>";
+        eval(ws, &show(title)).await.unwrap();
+        assert_eq!(browser_rate_limit(ws).await.unwrap(), None);
+        let notice = "<div role=alert>You've made too many requests</div>";
+        eval(ws, &show(notice)).await.unwrap();
+        assert!(browser_rate_limit(ws).await.unwrap().is_some());
+
+        let answers = |first: &str, then: &str| {
+            format!("window.n=0;window.fetch=async()=>n++<3?{first}:{then};1",)
+        };
+        let challenge = "new Response('<html>',{status:403,headers:{'cf-mitigated':'challenge'}})";
+        let user = "Response.json({user:{},accessToken:'t'})";
+        eval(ws, &answers(challenge, user)).await.unwrap();
+        assert!(is_logged_in(ws).await.unwrap());
+        let refused = "Response.json({},{status:403})";
+        eval(ws, &answers(refused, user)).await.unwrap();
+        assert!(!is_logged_in(ws).await.unwrap());
+        eval(
+            ws,
+            &format!("window.__fxBearer='t';{}", answers(challenge, challenge)),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            page_get(ws, "/x").await,
+            Err(Error::BadResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn chrome_gets_only_proxies_it_can_use() {
+        let login = |user: &str, pass: &str| Some((user.to_string(), pass.to_string()));
+        for (proxy, server, wanted) in [
+            ("socks5h://h:1", "socks5://h:1", None),
+            ("http://token@h:1", "http://h:1", login("token", "")),
+            ("http://u:p@h:1", "http://h:1", login("u", "p")),
+        ] {
+            let (url, asked, relay) = chrome_proxy(proxy).await.unwrap();
+            assert_eq!((url.as_str(), asked), (server, wanted));
+            assert!(relay.is_none());
+        }
+        let (url, asked, relay) = chrome_proxy("socks5://u:p@h:1").await.unwrap();
+        assert!(url.starts_with("http://127.0.0.1:") && relay.is_some());
+        assert_ne!(asked, login("u", "p"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_socks_login_ends_the_call_before_chrome() {
+        let _pool = POOL.lock().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("socks5://user:guess@{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                assert!(socks_handshake(&mut sock).await.is_none());
+            }
+        });
+        for proxy in [&proxy, "socks5://user:guess@127.0.0.1:9"] {
+            let started = Instant::now();
+            let err = limits(&[], Some(proxy)).await.err().unwrap().to_string();
+            assert!(err.contains("SOCKS proxy failed"), "{err}");
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn the_browser_goes_through_a_socks_proxy_with_a_login() {
+        let _pool = POOL.lock().await;
+        let bin = crate::web::detect_chromium().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("socks5://user:p%40%2541@{}", listener.local_addr().unwrap());
+        let hosts = Arc::new(Mutex::new(Vec::new()));
+        let seen = hosts.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let host = socks_handshake(&mut sock).await.unwrap();
+                lock(&seen).push(host);
+            }
+        });
+        let first = launch(&bin, &[], Some(&proxy), [8; 32]).await.unwrap();
+        assert!(lock(&hosts).iter().any(|host| host == "chatgpt.com"));
+        let mut second = open_tab(&[], Some(&proxy), [8; 32], &mut true)
+            .await
+            .unwrap();
+        let page = json!({"url": "https://example.invalid/"});
+        cmd(&mut second.ws, "Page.navigate", page).await.unwrap();
+        assert!(lock(&hosts).iter().any(|host| host == "example.invalid"));
+        let relay = {
+            let proc = lock(&first.browser.proc);
+            let url = proc.as_ref().unwrap()._relay.as_ref().unwrap().url.clone();
+            url.replace("http://", "")
+        };
+        assert!(tokio::net::TcpStream::connect(&relay).await.is_ok());
+        drop((first, second));
+        let _ = CHROMES.acquire_many(tab_limit() as u32).await.unwrap();
+        assert!(tokio::net::TcpStream::connect(&relay).await.is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn the_browser_logs_in_to_the_accounts_proxy() {
+        let _pool = POOL.lock().await;
+        let bin = crate::web::detect_chromium().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://user:pa55@{}", listener.local_addr().unwrap());
+        let logins = Arc::new(AtomicU32::new(0));
+        let seen = logins.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = vec![0; 4096];
+                let n = stream.read(&mut request).await.unwrap_or(0);
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                let login = format!("Proxy-Authorization: Basic {}", BASE64.encode("user:pa55"));
+                let reply = if request.contains(&login) {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"p\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        });
+        let first = launch(&bin, &[], Some(&proxy), [7; 32]).await.unwrap();
+        let after_launch = logins.load(Ordering::SeqCst);
+        assert!(after_launch > 0);
+        let mut second = open_tab(&[], Some(&proxy), [7; 32], &mut true)
+            .await
+            .unwrap();
+        let page = json!({"url": "https://example.com/"});
+        cmd(&mut second.ws, "Page.navigate", page).await.unwrap();
+        assert!(logins.load(Ordering::SeqCst) > after_launch);
+        drop(first);
+    }
+
+    #[test]
+    fn prompt_text_needle_picks_last_alnum_token() {
+        assert_eq!(
+            prompt_text_needle("Generate an image from this request:\na red apple"),
+            "apple"
+        );
+        assert_eq!(prompt_text_needle("- list item\n---"), "item");
+        assert_eq!(prompt_text_needle("   "), "");
+        assert_eq!(prompt_text_needle("?"), "?");
+        let long = "a".repeat(50);
+        assert_eq!(prompt_text_needle(&long).len(), 32);
+    }
+
+    #[test]
+    fn transient_cdp_context_errors_are_detected() {
+        for message in [
+            "Execution context was destroyed.",
+            "Cannot find context with specified id",
+            "Inspected target navigated or closed",
+        ] {
+            assert!(is_transient_cdp_context_error(
+                &serde_json::json!({"error": {"code": -32000, "message": message}})
+            ));
+        }
+        assert!(!is_transient_cdp_context_error(
+            &serde_json::json!({"error": {"code": -32602, "message": "Invalid parameters"}})
+        ));
+    }
+
+    #[test]
+    fn failed_page_reads_keep_their_meaning() {
+        assert!(matches!(
+            read_error(401, false, None),
+            Error::Provider { status: 401, .. }
+        ));
+        assert!(matches!(
+            read_error(404, false, None),
+            Error::Provider { status: 404, .. }
+        ));
+        assert!(matches!(
+            read_error(429, false, Some("7")),
+            Error::RateLimit { retry_after: Some(d), .. } if d == Duration::from_secs(7)
+        ));
+        assert!(matches!(read_error(403, true, None), Error::BadResponse(_)));
+        assert!(matches!(
+            read_error(403, false, None),
+            Error::Provider { status: 403, .. }
+        ));
+    }
+
+    async fn mock_page(
+        mut reply: impl FnMut(&Value) -> Value + Send + 'static,
+    ) -> (super::Ws, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(txt.as_str()).unwrap();
+                let mut out = reply(&req);
+                out["id"] = req["id"].clone();
+                let _ = ws.send(Message::Text(out.to_string().into())).await;
+            }
+        });
+        let ws = super::Ws::connect(&format!("ws://{addr}")).await.unwrap();
+        (ws, server)
+    }
+
+    #[tokio::test]
+    async fn an_error_body_is_not_an_empty_conversation() {
+        let cid = "6a7ac323-f374-83eb-b93d-9bd32f32923d";
+        for (page, ok) in [
+            (
+                json!({"status": 429, "body": "{\"detail\":\"Too many requests\"}"}),
+                false,
+            ),
+            (
+                json!({"status": 200, "body": "{\"detail\":\"Too many requests\"}"}),
+                false,
+            ),
+            (json!({"status": 200, "body": "{\"mapping\":{}}"}), true),
+        ] {
+            let (mut ws, _) =
+                mock_page(move |_| json!({"result": {"result": {"value": page.to_string()}}}))
+                    .await;
+            assert_eq!(get_conversation(&mut ws, cid).await.is_ok(), ok);
+        }
+    }
 
     #[test]
     fn img_poll_query_round_trips_separators_and_unicode() {
@@ -2309,7 +3829,7 @@ mod tests {
     fn img_poll_allows_empty_cid_before_conversation_lists() {
         let query = "Generate an image from this request:\nHOSTED";
         let token = format!("img|poll||{}", percent_encode(query));
-        let (cid, got) = parse_img_poll(Some(&token)).unwrap().unwrap();
+        let (cid, got, _) = parse_img_poll(Some(&token)).unwrap().unwrap();
         assert!(cid.is_empty());
         assert_eq!(got, query);
         let cid = "6a7ad1b3-9208-83eb-a59c-a79ff60054d4";
@@ -2353,16 +3873,6 @@ mod tests {
             }]
         });
         assert_eq!(composer_backend_node(&tree), Some(42));
-    }
-
-    #[test]
-    fn norm_matches_picker_labels() {
-        assert_eq!(norm("High"), "high");
-        assert_eq!(norm("GPT-5.4"), "gpt54");
-        assert_eq!(norm("gpt-5.5"), "gpt55");
-        assert_eq!(norm("o3"), "o3");
-        // user input variants land on the same key as the live label
-        assert_eq!(norm("GPT 5.4"), norm("GPT-5.4"));
     }
 
     #[test]
@@ -2423,7 +3933,7 @@ mod tests {
         let known = vec!["sidebar-old".into(), "probe-old".into()];
         assert_eq!(
             without_known_cids(
-                vec!["sidebar-old".into(), "probe-old".into(), "fresh".into()],
+                vec!["SIDEBAR-OLD".into(), "probe-old".into(), "fresh".into()],
                 &known,
             ),
             vec!["fresh"]
@@ -2514,6 +4024,15 @@ mod tests {
                     "metadata": {"permissions": [{"notification_channel_id": "image_gen"}]},
                     "content": {"parts": [{"asset_pointer": source}]}
                 }},
+                "current-image": {"message": {
+                    "create_time": 3.5,
+                    "author": {"role": "tool"},
+                    "metadata": {"image_gen_title": "Apple"},
+                    "content": {"parts": [{
+                        "asset_pointer": "sediment://file_current",
+                        "metadata": {"dalle": {"prompt": "apple"}}
+                    }]}
+                }},
                 "legacy": {"message": {
                     "create_time": 4.0,
                     "author": {"role": "assistant"},
@@ -2528,6 +4047,7 @@ mod tests {
             vec![
                 "sediment://file_old",
                 source,
+                "sediment://file_current",
                 "/backend-api/estuary/content/legacy"
             ]
         );
@@ -2543,5 +4063,340 @@ mod tests {
             sediment_download_url("sediment://file_safe?redirect=evil", cid),
             None
         );
+    }
+
+    fn cookie(name: &str, value: &str) -> Cookie {
+        Cookie {
+            name: name.into(),
+            value: value.into(),
+            domain: "chatgpt.com".into(),
+            path: "/".into(),
+            expires: 0.0,
+            http_only: true,
+            secure: true,
+            session: false,
+        }
+    }
+
+    #[test]
+    fn account_hash_ignores_cookie_order() {
+        let hash = |cookies: &[Cookie]| hash_account(cookies, None);
+        let a = hash(&[cookie("a", "1"), cookie("b", "2")]);
+        assert_eq!(a, hash(&[cookie("b", "2"), cookie("a", "1")]));
+        assert_ne!(a, hash(&[cookie("a", "1"), cookie("b", "3")]));
+    }
+
+    #[tokio::test]
+    async fn only_an_unsent_prompt_moves_to_a_new_browser() {
+        let _pool = POOL.lock().await;
+        let provider = |status| Error::Provider {
+            provider: "chatgpt_web",
+            status,
+            body: String::new(),
+        };
+        let stale = Error::BadResponse("chatgpt_web: warm browser unavailable");
+        assert!(!should_retry_fresh(false, &stale));
+        let _warm = enable_warm_reuse();
+        assert!(should_retry_fresh(false, &stale));
+        assert!(should_retry_fresh(false, &provider(401)));
+        assert!(!should_retry_fresh(true, &stale));
+        assert!(!should_retry_fresh(false, &provider(400)));
+        assert!(!should_retry_fresh(false, &Error::rate_limit("429")));
+    }
+
+    #[tokio::test]
+    async fn a_call_retries_once_and_only_in_time() {
+        let _pool = POOL.lock().await;
+        let _warm = enable_warm_reuse();
+        let stale = || Err::<(Tab, ()), _>(Error::BadResponse("chatgpt_web: warm browser"));
+        let start = |wait| Call::start(&[], None, None, wait);
+        let mut call = start(Duration::from_secs(9)).await.unwrap();
+        assert!(call.settle(stale(), false, true).unwrap().is_none());
+        assert!(call.settle(stale(), false, true).is_err());
+        drop(call);
+
+        let mut launched = start(Duration::from_secs(9)).await.unwrap();
+        launched.may_retry = false;
+        assert!(launched.settle(stale(), false, true).is_err());
+        drop(launched);
+
+        let mut late = start(Duration::from_millis(50)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(late.settle(stale(), false, true).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn a_silent_proxy_ends_a_call_within_its_budget() {
+        let _pool = POOL.lock().await;
+        let _warm = enable_warm_reuse();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://user:pa55@{}", listener.local_addr().unwrap());
+        let started = Instant::now();
+        assert!(limits(&[], Some(&proxy)).await.is_err());
+        assert!(started.elapsed() < LIMITS_WAIT + Duration::from_secs(1));
+    }
+
+    #[test]
+    fn same_conversation_url_matches_uuid_and_web_prefix() {
+        let cid = "6a7ac323-f374-83eb-b93d-9bd32f32923d";
+        assert!(same_conversation_url(
+            "https://chatgpt.com/c/6a7ac323-f374-83eb-b93d-9bd32f32923d",
+            cid
+        ));
+        assert!(same_conversation_url(
+            "https://chatgpt.com/c/WEB:6A7AC323-F374-83EB-B93D-9BD32F32923D",
+            cid
+        ));
+        assert!(!same_conversation_url("https://chatgpt.com/", cid));
+        assert!(!same_conversation_url(
+            "https://chatgpt.com/c/00000000-0000-0000-0000-000000000000",
+            cid
+        ));
+    }
+
+    static POOL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[cfg(unix)]
+    async fn fake_browser(account: [u8; 32]) -> (Arc<Browser>, PathBuf) {
+        let profile =
+            std::env::temp_dir().join(format!("{}{:08x}", *PROFILE_PREFIX, rand::random::<u32>()));
+        std::fs::create_dir_all(&profile).unwrap();
+        let child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let browser = Arc::new(Browser {
+            proc: Mutex::new(Some(Proc {
+                child,
+                profile: profile.clone(),
+                _relay: None,
+                _permit: CHROMES.clone().acquire_owned().await.unwrap(),
+            })),
+            account,
+            endpoint: OnceLock::new(),
+            broken: AtomicBool::new(false),
+        });
+        lock(&BROWSERS).push(Arc::downgrade(&browser));
+        (browser, profile)
+    }
+
+    #[cfg(unix)]
+    async fn fake_tab(browser: &Arc<Browser>, session: &str) -> Tab {
+        Tab {
+            ws: mock_page(|_| json!({"result": {}})).await.0,
+            id: session.into(),
+            session: Some(session.into()),
+            loaded: true,
+            asleep: None,
+            parked_at: Instant::now(),
+            browser: browser.clone(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn parked_tabs_serve_their_account_until_they_expire() {
+        let _pool = POOL.lock().await;
+        let _warm = enable_warm_reuse();
+        let idle = Duration::from_millis(400);
+        let (account, other) = ([1; 32], [2; 32]);
+        let (browser, profile) = fake_browser(account).await;
+        park(fake_tab(&browser, "a").await, idle);
+        park(fake_tab(&browser, "b").await, idle);
+        drop(browser);
+
+        assert!(take_reusable(&other, Some("a")).is_none());
+        let tab = take_reusable(&account, Some("b")).unwrap();
+        assert_eq!(tab.session.as_deref(), Some("b"));
+        drop(tab);
+        let tab = take_reusable(&account, Some("unknown")).unwrap();
+        assert_eq!(tab.session.as_deref(), Some("a"));
+        assert!(take_reusable(&account, None).is_none());
+        park(tab, idle);
+        assert!(profile.exists());
+
+        let all = CHROMES.available_permits() as u32 + 1;
+        let reaped = tokio::time::timeout(Duration::from_secs(5), CHROMES.acquire_many(all));
+        drop(reaped.await.unwrap());
+        assert!(lock(&PARKED).is_empty());
+        assert!(!profile.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_trimmed_tab_makes_way_for_a_launch() {
+        let _pool = POOL.lock().await;
+        let _warm = enable_warm_reuse();
+        let (browser, _) = fake_browser([9; 32]).await;
+        let tab = fake_tab(&browser, "a").await;
+        let at = tab.parked_at;
+        lock(&PARKED).push(tab);
+        trim_parked(at).await;
+        assert_eq!(lock(&PARKED).len(), 1);
+        let _launching = LAUNCH.lock().await;
+        drop(browser);
+        trim_parked(at).await;
+        let freed = CHROMES.acquire_many(tab_limit() as u32);
+        let freed = tokio::time::timeout(Duration::from_secs(5), freed).await;
+        assert!(freed.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_closes_a_browser_in_use() {
+        let _pool = POOL.lock().await;
+        let _warm = enable_warm_reuse();
+        let (browser, profile) = fake_browser([3; 32]).await;
+        let tab = fake_tab(&browser, "busy").await;
+        close_warm().await;
+        assert!(!profile.exists());
+        assert!(!browser.usable(&[3; 32]));
+        drop(tab);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_profiles_without_an_owner_are_reaped() {
+        let dir = std::env::temp_dir().join(format!("fx-reap-{:08x}", rand::random::<u32>()));
+        let mut dead = std::process::Command::new("true").spawn().unwrap();
+        dead.wait().unwrap();
+        let profile = |name: String| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let mine = profile(format!("{}aaaaaaaa", *PROFILE_PREFIX));
+        let running = profile(format!(
+            "fetchira-chatgpt-p{}-1",
+            std::os::unix::process::parent_id()
+        ));
+        let killed = profile(format!("fetchira-chatgpt-p{}-1", dead.id()));
+        let reused_pid = profile(format!("fetchira-chatgpt-p{}-1", std::process::id()));
+        let old = profile("fetchira-cgpt-01234567".into());
+        let old_in_use = profile("fetchira-cgpt-89abcdef".into());
+        let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
+        for path in [&mine, &running, &old, &old_in_use] {
+            let handle = std::fs::File::open(path).unwrap();
+            handle.set_modified(two_hours_ago).unwrap();
+        }
+        let browser_on = |profile: &Path| {
+            std::process::Command::new("sh")
+                .args(["-c", "sleep 30; :"])
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .spawn()
+                .unwrap()
+        };
+        let mut orphan = browser_on(&killed);
+        let mut warm = browser_on(&old_in_use);
+
+        reap_orphans(&dir);
+
+        assert!(!orphan.wait().unwrap().success());
+        assert!(warm.try_wait().unwrap().is_none());
+        warm.kill().unwrap();
+        warm.wait().unwrap();
+        for (path, kept) in [
+            (&mine, true),
+            (&running, true),
+            (&old_in_use, true),
+            (&killed, false),
+            (&reused_pid, false),
+            (&old, false),
+        ] {
+            assert_eq!(path.exists(), kept, "{}", path.display());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_browser_that_cannot_start_fails_over_quickly() {
+        let _pool = POOL.lock().await;
+        let started = Instant::now();
+        for bin in ["/usr/bin/false", "/nonexistent/chrome"] {
+            let res = launch(Path::new(bin), &[], None, [4; 32]).await;
+            assert!(matches!(
+                res.map(|_| ()),
+                Err(Error::Provider { status: 503, .. })
+            ));
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn turns_in_one_conversation_share_a_lock() {
+        let first = conversation_lock("a");
+        assert!(Arc::ptr_eq(&first, &conversation_lock("a")));
+        assert!(!Arc::ptr_eq(&first, &conversation_lock("b")));
+    }
+
+    #[tokio::test]
+    #[ignore = "launches Chrome"]
+    async fn tabs_of_one_browser_all_keep_drawing() {
+        let _pool = POOL.lock().await;
+        let bin = crate::web::detect_chromium().unwrap();
+        let first = launch(&bin, &[cookie("sid", "abc")], None, [5; 32])
+            .await
+            .unwrap();
+        let mut tabs = vec![first];
+        for _ in 0..2 {
+            let mut reused = true;
+            let tab = open_tab(&[], None, [5; 32], &mut reused).await.unwrap();
+            assert!(reused);
+            tabs.push(tab);
+        }
+        let draws = "new Promise(r=>requestAnimationFrame(()=>r(document.visibilityState)))";
+        for tab in &mut tabs {
+            assert_eq!(eval(&mut tab.ws, draws).await.unwrap(), "visible");
+        }
+        let window_id = trim_for_park(&mut tabs[0].ws, false).await;
+        assert_eq!(
+            eval(&mut tabs[0].ws, "document.visibilityState")
+                .await
+                .unwrap(),
+            "hidden"
+        );
+        wake_warm(&mut tabs[0].ws, window_id).await.unwrap();
+        assert_eq!(eval(&mut tabs[0].ws, draws).await.unwrap(), "visible");
+    }
+
+    #[tokio::test]
+    async fn trimming_minimizes_and_waking_restores() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let (mut ws, _) = mock_page(move |req| {
+            let method = req["method"].as_str().unwrap().to_string();
+            let window = method == "Browser.getWindowForTarget";
+            lock(&log).push((method, req["params"].clone()));
+            json!({"result": if window { json!({"windowId": 42}) } else { json!({}) }})
+        })
+        .await;
+        assert_eq!(trim_for_park(&mut ws, false).await, Some(42));
+        let pressure = "Memory.simulatePressureNotification";
+        assert!(lock(&seen).iter().all(|(method, _)| method != pressure));
+        assert_eq!(trim_for_park(&mut ws, true).await, Some(42));
+        assert_eq!(lock(&seen).last().unwrap().0, pressure);
+
+        lock(&seen).clear();
+        wake_warm(&mut ws, Some(42)).await.unwrap();
+        let seen = lock(&seen);
+        assert_eq!(seen[0].1["windowId"], 42);
+        assert_eq!(seen[0].1["bounds"]["windowState"], "normal");
+        assert_eq!(seen.last().unwrap().1["enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn wake_warm_fails_when_the_window_stays_minimized() {
+        let (mut ws, _) = mock_page(|req| {
+            if req["method"] == "Browser.setWindowBounds" {
+                json!({"error": {"code": -32000, "message": "no window"}})
+            } else {
+                json!({"result": {}})
+            }
+        })
+        .await;
+        assert!(wake_warm(&mut ws, Some(42)).await.is_err());
     }
 }

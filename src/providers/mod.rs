@@ -5,12 +5,14 @@ use crate::error::{Error, Result};
 
 mod browserless;
 pub(crate) mod chatgpt_browser;
-mod chatgpt_sentinel;
+pub use chatgpt_browser::{
+    close_warm as close_warm_browser, enable_warm_reuse as enable_warm_browser, WarmBrowserGuard,
+};
 mod chatgpt_web;
 mod exa;
 mod firecrawl;
 mod gdelt;
-mod gemini_web;
+pub(crate) mod gemini_web;
 mod grok_web;
 mod hyperbrowser;
 mod jina;
@@ -101,6 +103,8 @@ pub struct Input {
     pub session: Option<String>,
     /// Provider-specific model selector (e.g. a Gemini model id).
     pub model: Option<String>,
+    /// `model` is the account's default, not the caller's choice.
+    pub default_model: bool,
     /// Provider-specific mode (e.g. grok "expert").
     pub mode: Option<String>,
     /// Local files to attach to the chat turn (the `upload` tool). The provider uploads each, then
@@ -882,6 +886,7 @@ pub fn extras(kind: ProviderKind) -> ProviderExtras {
             modes: &[("chat", "answer from the model alone, web search off")],
             examples: &[
                 "search(query=\"explain HNSW indexing\", provider=\"chatgpt_web\")",
+                "search(query=\"compare Raft and Paxos\", provider=\"chatgpt_web\", model=\"high\")",
                 "deep_research(query=\"humanoid-robot startups landscape\", provider=\"chatgpt_web\")",
             ],
         },
@@ -1068,13 +1073,11 @@ impl Provider {
         client: &wreq::Client,
         cap: Capability,
         input: &Input,
-        acct: &str,
     ) -> Result<Outcome> {
         let b = &self.base;
         match self.kind {
             ProviderKind::GeminiWeb => gemini_web::call(b, client, cap, input).await,
             ProviderKind::GrokWeb => grok_web::call(b, client, cap, input).await,
-            ProviderKind::ChatgptWeb => chatgpt_web::call(b, client, cap, input, acct).await,
             _ => Err(Error::Unsupported(self.kind.as_str())),
         }
     }
@@ -1106,6 +1109,19 @@ impl Provider {
         cookies: &[crate::web::Cookie],
         browser_fallback: bool,
     ) -> Option<LiveLimits> {
+        self.live_limits_via(client, acct, cookies, None, browser_fallback)
+            .await
+    }
+
+    /// `live_limits` whose browser fallback goes out through the account's proxy.
+    pub async fn live_limits_via(
+        &self,
+        client: &wreq::Client,
+        acct: &str,
+        cookies: &[crate::web::Cookie],
+        proxy: Option<&str>,
+        browser_fallback: bool,
+    ) -> Option<LiveLimits> {
         match self.kind {
             // chatgpt keys its bearer cache (and the rotated-cookie capture) by account label.
             ProviderKind::ChatgptWeb => {
@@ -1118,7 +1134,7 @@ impl Provider {
                     .as_ref()
                     .is_none_or(|v| v.features.is_empty() && v.models.is_empty());
                 if thin && browser_fallback {
-                    match chatgpt_browser::limits(cookies).await {
+                    match chatgpt_browser::limits(cookies, proxy).await {
                         Ok(mut b) => {
                             if let Some(h) = http {
                                 if b.tier.is_none() && h.tier.as_deref() != Some("free") {

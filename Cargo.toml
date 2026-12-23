@@ -26,6 +26,7 @@ hyper-util = { version = "0.1", features = ["tokio", "service"] }
 wreq = { version = "5", features = ["cookies", "gzip", "brotli", "zstd", "deflate", "socks"] }
 wreq-util = "2"
 tokio-tungstenite = "0.27"
+tokio-socks = "0.5"
 futures-util = "0.3"
 base64 = "0.22"
 regex = "1"
@@ -63,6 +64,7 @@ zeroize = { version = "=1.9.0", features = ["serde"] }
 libc = "0.2"
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tower = { version = "0.5", features = ["util"] }
 webauthn-authenticator-rs = { version = "0.6.2", features = ["softpasskey"] }
 wiremock = "0.6"

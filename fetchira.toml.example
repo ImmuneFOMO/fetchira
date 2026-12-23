@@ -139,6 +139,7 @@ api_key = "env:BROWSERLESS_API_KEY"
 [[account]]
 provider = "gemini_web"
 label = "gemini-1"
+# model = "pro"
 
 [[account]]
 provider = "grok_web"
@@ -147,6 +148,7 @@ label = "grok-1"
 [[account]]
 provider = "chatgpt_web"
 label = "chatgpt-1"
+# model = "gpt-6.2 high"
 
 # Optional: route MCP and one-shot CLI commands through your private hosted server.
 # [remote]

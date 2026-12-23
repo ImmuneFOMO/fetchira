@@ -183,6 +183,8 @@ pub struct Account {
     pub dr_quota: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dr_reset: Option<Reset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl std::fmt::Debug for Account {
@@ -196,6 +198,7 @@ impl std::fmt::Debug for Account {
             .field("reset", &self.reset)
             .field("dr_quota", &self.dr_quota)
             .field("dr_reset", &self.dr_reset)
+            .field("model", &self.model)
             .finish()
     }
 }
@@ -237,6 +240,7 @@ fn builtin_with(env: impl Fn(&str) -> Option<String>) -> Config {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         });
     }
     cfg
@@ -646,6 +650,7 @@ mod tests {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         };
         assert!(!format!("{remote:?}").contains("fk_live_secret"));
         assert!(!format!("{account:?}").contains("tvly-secret"));
@@ -674,6 +679,7 @@ mod tests {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         };
         let mut cfg = Config {
             accounts: vec![
@@ -792,5 +798,27 @@ mod tests {
         std::fs::write(&path, "A=1\nB='open\nC=3\n").unwrap();
         assert_eq!(parse_env(&path), (vars(&[("A", "1")]), false));
         std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn account_model_parses_and_omits_when_unset() {
+        let cfg: Config = toml::from_str(
+            r#"
+[[account]]
+provider = "chatgpt_web"
+label = "chatgpt-1"
+model = "gpt-5.4 high"
+
+[[account]]
+provider = "gemini_web"
+label = "gemini-1"
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.accounts[0].model.as_deref(), Some("gpt-5.4 high"));
+        assert_eq!(cfg.accounts[1].model, None);
+        let serialized = toml::to_string(&cfg).unwrap();
+        assert!(serialized.contains("model = \"gpt-5.4 high\""));
+        assert_eq!(serialized.matches("model =").count(), 1);
     }
 }

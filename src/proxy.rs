@@ -1,5 +1,16 @@
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use tokio::io::{
+    split, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinSet;
+use tokio::time::{sleep, timeout, Instant};
+use tokio_socks::tcp::Socks5Stream;
 
 use crate::config::ProxyPool;
 use crate::error::{Error, Result};
@@ -149,11 +160,151 @@ pub(crate) fn keep_login(p: &str) -> Option<String> {
     (login != sent && split_auth(&raw) == (server, sent)).then_some(raw)
 }
 
+const SOCKS_WAIT: Duration = Duration::from_secs(15);
+
+/// A SOCKS proxy that asks for a login.
+pub(crate) struct SocksLogin {
+    addr: String,
+    user: String,
+    pass: String,
+}
+
+impl SocksLogin {
+    pub(crate) fn new(proxy: &str) -> Option<Self> {
+        let (url, login) = split_auth(proxy);
+        let (user, pass) = login?;
+        let addr = url.strip_prefix("socks5h://")?.to_string();
+        Some(Self { addr, user, pass })
+    }
+
+    /// The proxy looks `host` up, never this machine.
+    pub(crate) async fn connect(&self, host: &str, port: u16) -> tokio_socks::Result<TcpStream> {
+        let dial = async {
+            let sock = TcpStream::connect(&self.addr).await?;
+            sock.set_nodelay(true)?;
+            let (user, pass) = (&self.user, &self.pass);
+            Socks5Stream::connect_with_password_and_socket(sock, (host, port), user, pass).await
+        };
+        timeout(SOCKS_WAIT, dial)
+            .await
+            .unwrap_or(Err(tokio_socks::Error::ProxyServerUnreachable))
+            .map(Socks5Stream::into_inner)
+    }
+
+    pub(crate) async fn relay(self) -> std::io::Result<Relay> {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let pass = format!("{:032x}", rand::random::<u128>());
+        let auth = format!("Basic {}", BASE64.encode(format!("fetchira:{pass}")));
+        let shared = Arc::new((self, auth));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(async move {
+            let mut tunnels = JoinSet::new();
+            loop {
+                match listener.accept().await {
+                    Ok((client, _)) => {
+                        let shared = shared.clone();
+                        tunnels.spawn(async move { tunnel(client, &shared.0, &shared.1).await });
+                    }
+                    Err(_) => sleep(Duration::from_millis(100)).await,
+                }
+                while tunnels.try_join_next().is_some() {}
+            }
+        });
+        Ok(Relay {
+            url,
+            login: ("fetchira".into(), pass),
+            _tasks: tasks,
+        })
+    }
+}
+
+/// An HTTP proxy on loopback for Chrome, which can't log in to a SOCKS one. Dropping it closes the
+/// port and every tunnel.
+pub(crate) struct Relay {
+    pub(crate) url: String,
+    pub(crate) login: (String, String),
+    _tasks: JoinSet<()>,
+}
+
+async fn request_head(client: &mut BufReader<TcpStream>) -> std::io::Result<String> {
+    let mut head = String::new();
+    let mut lines = client.take(16 * 1024);
+    while !head.ends_with("\r\n\r\n") {
+        if lines.read_line(&mut head).await? == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+    Ok(head)
+}
+
+/// `copy_bidirectional` would wait for ever on a proxy that ignores the browser's close.
+async fn pump(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl AsyncWrite + Unpin,
+    closed: &OnceLock<Instant>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0; 16 * 1024];
+    loop {
+        match timeout(SOCKS_WAIT, from.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(n) => to.write_all(&buf[..n?]).await?,
+            Err(e) if closed.get().is_some_and(|at| at.elapsed() >= SOCKS_WAIT) => {
+                return Err(e.into())
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = closed.set(Instant::now());
+    to.shutdown().await
+}
+
+async fn tunnel(client: TcpStream, socks: &SocksLogin, auth: &str) -> std::io::Result<()> {
+    client.set_nodelay(true)?;
+    let mut client = BufReader::new(client);
+    let head = timeout(Duration::from_secs(3), request_head(&mut client)).await??;
+    // Any local process can reach the port.
+    let known = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .any(|(name, value)| {
+            name.eq_ignore_ascii_case("proxy-authorization")
+                && crate::auth::constant_time_eq(value.trim(), auth)
+        });
+    let target = head
+        .strip_prefix("CONNECT ")
+        .and_then(|rest| rest.split(' ').next()?.rsplit_once(':'))
+        .and_then(|(host, port)| Some((host.trim_matches(['[', ']']), port.parse().ok()?)));
+    let refusal = match target {
+        _ if !known => {
+            "407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"proxy\""
+        }
+        None => "405 Method Not Allowed",
+        Some((host, port)) => match socks.connect(host, port).await {
+            Ok(site) => {
+                client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+                let (from_client, to_client) = split(client);
+                let (from_site, to_site) = split(site);
+                let closed = OnceLock::new();
+                return tokio::try_join!(
+                    pump(from_client, to_site, &closed),
+                    pump(from_site, to_client, &closed),
+                )
+                .map(drop);
+            }
+            Err(e) => {
+                tracing::debug!("SOCKS proxy failed: {e}");
+                "502 Bad Gateway"
+            }
+        },
+    };
+    let reply = format!("HTTP/1.1 {refusal}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    client.write_all(reply.as_bytes()).await
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn validate_accepts_and_rejects() {
@@ -221,7 +372,7 @@ mod tests {
         assert_eq!(split_auth("http://u:%+1@h:80").1.unwrap().1, "%+1");
     }
 
-    async fn socks_handshake(sock: &mut TcpStream) -> Option<String> {
+    pub(crate) async fn socks_handshake(sock: &mut TcpStream) -> Option<String> {
         let mut buf = [0; 512];
         let _ = sock.read(&mut buf).await;
         sock.write_all(&[5, 2]).await.ok()?;
@@ -260,6 +411,84 @@ mod tests {
         assert_eq!(text, "ok");
         let text = web.get(url).send().await.unwrap().text().await.unwrap();
         assert_eq!(text, "ok");
+    }
+
+    /// Echoes a whole upload once the sender has closed its side.
+    async fn echo_proxy() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    if socks_handshake(&mut sock).await? == "silent.invalid" {
+                        std::future::pending::<()>().await;
+                    }
+                    let mut body = Vec::new();
+                    sock.read_to_end(&mut body).await.ok()?;
+                    sock.write_all(&body).await.ok()
+                });
+            }
+        });
+        addr
+    }
+
+    async fn ask(relay: &Relay, request: &str, pass: &str) -> (TcpStream, String) {
+        let addr = relay.url.strip_prefix("http://").unwrap();
+        let mut sock = TcpStream::connect(addr).await.unwrap();
+        let login = BASE64.encode(format!("{}:{pass}", relay.login.0));
+        let head = format!("{request} HTTP/1.1\r\nproxy-authorization: Basic {login}\r\n\r\n");
+        sock.write_all(head.as_bytes()).await.unwrap();
+        let mut reply = [0; 512];
+        let n = sock.read(&mut reply).await.unwrap();
+        let reply = String::from_utf8_lossy(&reply[9..12]).into_owned();
+        assert!(n > 12);
+        (sock, reply)
+    }
+
+    #[tokio::test]
+    async fn a_relay_tunnels_only_for_its_browser() {
+        let addr = echo_proxy().await;
+        let start = |login: &str, addr: &str| {
+            SocksLogin::new(&format!("socks5://{login}@{addr}"))
+                .unwrap()
+                .relay()
+        };
+        let relay = start("user:p%40%2541", &addr).await.unwrap();
+        let (site, pass) = ("CONNECT example.invalid:443", relay.login.1.clone());
+        assert_eq!(ask(&relay, site, "guess").await.1, "407");
+        assert_eq!(ask(&relay, "GET http://a.invalid/", &pass).await.1, "405");
+
+        let (sock, reply) = ask(&relay, site, &pass).await;
+        assert_eq!(reply, "200");
+        let (mut deaf, _) = ask(&relay, "CONNECT silent.invalid:443", &pass).await;
+        deaf.shutdown().await.unwrap();
+        tokio::time::pause();
+        sleep(SOCKS_WAIT * 3).await;
+        tokio::time::resume();
+        let ended = timeout(Duration::from_secs(1), deaf.read(&mut [0; 1])).await;
+        assert_eq!(ended.unwrap().unwrap_or(0), 0);
+
+        let upload = vec![7; 3 << 20];
+        let (mut from, mut to) = sock.into_split();
+        let sent = upload.clone();
+        tokio::spawn(async move {
+            to.write_all(&sent).await.unwrap();
+            to.shutdown().await.unwrap();
+        });
+        let mut back = Vec::new();
+        from.read_to_end(&mut back).await.unwrap();
+        assert!(back == upload);
+
+        let (mut open, _) = ask(&relay, site, &pass).await;
+        let port = relay.url.strip_prefix("http://").unwrap().to_string();
+        drop(relay);
+        assert_eq!(open.read(&mut [0; 1]).await.unwrap_or(0), 0);
+        assert!(TcpStream::connect(port).await.is_err());
+
+        let wrong = start("user:guess", &addr).await.unwrap();
+        assert_eq!(ask(&wrong, site, &wrong.login.1).await.1, "502");
+        let dead = start("user:p", "127.0.0.1:9").await.unwrap();
+        assert_eq!(ask(&dead, site, &dead.login.1).await.1, "502");
     }
 
     #[test]

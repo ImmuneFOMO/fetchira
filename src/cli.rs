@@ -557,6 +557,7 @@ pub fn add_account(
         reset: None,
         dr_quota: None,
         dr_reset: None,
+        model: None,
     });
     config::save(&cfg, &cfg_path(home))?;
     Ok(label)
@@ -3654,6 +3655,7 @@ mod tests {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         };
         assert!(account_ready(&store, &a).await);
         a.api_key = Some("env:FETCHIRA_TEST_UNSET_JINA_KEY".into());
@@ -3675,6 +3677,7 @@ mod tests {
             reset: None,
             dr_quota: None,
             dr_reset: None,
+            model: None,
         };
         let bal = crate::providers::LiveBalance {
             remaining: 10,

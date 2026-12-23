@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -83,6 +84,8 @@ pub struct Router {
     store: Store,
     // User's per-capability provider order (fetchira priority); empty = built-in order.
     priority: Priority,
+    // Account label -> default web model from config, applied when a call passes no `model`.
+    default_models: HashMap<String, String>,
     // Short-lived provider quota keyed by "{label}|{deep}", so polling doesn't hammer grok.
     live: Mutex<HashMap<String, (Instant, LiveQuota)>>,
     // Per-tier limits by label; HTTP-only misses stay out so a browser snapshot can retry.
@@ -95,8 +98,8 @@ pub struct Router {
     legacy_recovery_gate: tokio::sync::Mutex<()>,
 }
 
-// Overlapping browser processes reset CDP on small VPSes; process-wide so a rebuilt router shares it.
-static BROWSER_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+// One browser read of the limits serves every caller that waits for it.
+static LIMITS_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 const LIVE_LIMITS_CACHE: Duration = Duration::from_secs(30);
 const DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 const REJECTED_KEY_COOLDOWN: Duration = Duration::from_secs(300);
@@ -146,6 +149,7 @@ impl Router {
             buckets,
             store,
             priority: Priority::default(),
+            default_models: HashMap::new(),
             live: Mutex::new(HashMap::new()),
             live_limits: Mutex::new(HashMap::new()),
             balance: Mutex::new(HashMap::new()),
@@ -219,6 +223,7 @@ impl Router {
             });
         let mut assigned = store.assignment_count().await? as usize;
         let mut buckets = Vec::with_capacity(cfg.accounts.len());
+        let mut default_models = HashMap::new();
 
         for acc in cfg.accounts {
             let proxy_url = match acc.proxy.as_deref() {
@@ -257,6 +262,26 @@ impl Router {
                 };
                 (Conn::Api(client), key)
             };
+            if matches!(
+                acc.provider,
+                ProviderKind::ChatgptWeb | ProviderKind::GeminiWeb
+            ) {
+                if let Some(model) = acc
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    // Gemini drops a name it doesn't know, so the default would only cost failover.
+                    if acc.provider == ProviderKind::GeminiWeb
+                        && providers::gemini_web::model_id(Some(model)).is_none()
+                    {
+                        tracing::warn!(label = %acc.label, "unknown gemini_web model {model}; ignored");
+                    } else {
+                        default_models.insert(acc.label.clone(), model.to_string());
+                    }
+                }
+            }
             buckets.push(Bucket {
                 quota: acc
                     .quota
@@ -277,6 +302,7 @@ impl Router {
             buckets,
             store,
             priority,
+            default_models,
             live: Mutex::new(HashMap::new()),
             live_limits: Mutex::new(HashMap::new()),
             balance: Mutex::new(HashMap::new()),
@@ -335,6 +361,24 @@ impl Router {
         forced: Option<ProviderKind>,
     ) -> Result<Reply> {
         self.call_with_account(cap, input, forced, None, true).await
+    }
+
+    fn effective_input<'a>(&self, b: &Bucket, input: &'a Input) -> Cow<'a, Input> {
+        if input.model.as_deref().is_some_and(|m| !m.trim().is_empty()) {
+            return Cow::Borrowed(input);
+        }
+        let Some(model) = matches!(
+            b.provider.kind,
+            ProviderKind::ChatgptWeb | ProviderKind::GeminiWeb
+        )
+        .then(|| self.default_models.get(&b.label).map(String::as_str))
+        .flatten() else {
+            return Cow::Borrowed(input);
+        };
+        let mut out = input.clone();
+        out.model = Some(model.to_string());
+        out.default_model = true;
+        Cow::Owned(out)
     }
 
     async fn call_with_account(
@@ -484,34 +528,30 @@ impl Router {
                 else {
                     continue;
                 };
+                let effective = self.effective_input(b, input);
                 let t0 = Instant::now();
                 let mut http_trace = None;
                 let res = match &b.conn {
                     Conn::Api(c) => {
                         let (res, traces) =
-                            httptrace::capture(b.provider.call(&b.key, c, cap, input)).await;
+                            httptrace::capture(b.provider.call(&b.key, c, cap, &effective)).await;
                         if !traces.is_empty() {
                             http_trace = serde_json::to_string(&traces).ok();
                         }
                         res
                     }
-                    Conn::Web(_, cookies)
-                        if b.provider.kind == ProviderKind::ChatgptWeb
-                            && input.session.as_deref().is_some_and(|s| {
-                                let s = s.strip_prefix("chatgpt_web:").unwrap_or(s);
-                                s.starts_with("dr|poll|") || s.starts_with("img|poll|")
-                            }) =>
-                    {
-                        // The HTTP path's per-call bearer breaks on NextAuth rotation mid-poll.
-                        let _browser_gate = BROWSER_GATE.lock().await;
-                        providers::chatgpt_browser::run(cookies, cap, input).await
-                    }
-                    // OpenAI's anti-bot gate blocks the HTTP turn, so turns drive a real browser.
+                    // OpenAI's anti-bot gate blocks the HTTP turn, and its per-call bearer breaks on
+                    // NextAuth rotation mid-poll, so both drive a real browser.
                     Conn::Web(_, cookies) if b.provider.kind == ProviderKind::ChatgptWeb => {
-                        let _browser_gate = BROWSER_GATE.lock().await;
-                        providers::chatgpt_browser::run(cookies, cap, input).await
+                        providers::chatgpt_browser::run(
+                            cookies,
+                            b.proxy.as_deref(),
+                            cap,
+                            &effective,
+                        )
+                        .await
                     }
-                    Conn::Web(c, _) => b.provider.call_web(c, cap, input, &b.label).await,
+                    Conn::Web(c, _) => b.provider.call_web(c, cap, &effective).await,
                 };
                 let cost = match &res {
                     Ok(out)
@@ -563,7 +603,7 @@ impl Router {
                     .filter(|_| cap != Capability::DeepResearch || hosted_request.is_none())
                 {
                     let err = res.as_ref().err().map(|e| e.to_string());
-                    let req = describe_input(cap, input);
+                    let req = describe_input(cap, &effective);
                     debug_id = self
                         .store
                         .log_debug(
@@ -1366,8 +1406,8 @@ impl Router {
             None if !fetch => return None,          // nothing cached and we mustn't block
             _ => {}
         }
-        let _browser_gate = if browser_fallback {
-            Some(BROWSER_GATE.lock().await)
+        let _limits_gate = if browser_fallback && b.provider.kind == ProviderKind::ChatgptWeb {
+            bounded_browser(async { Some(LIMITS_GATE.lock().await) }).await
         } else {
             None
         };
@@ -1382,12 +1422,14 @@ impl Router {
                 return value;
             }
         }
-        let mut fetched =
-            bounded_browser(
-                b.provider
-                    .live_limits(c, &b.label, cookies, browser_fallback),
-            )
-            .await;
+        let mut fetched = bounded_browser(b.provider.live_limits_via(
+            c,
+            &b.label,
+            cookies,
+            b.proxy.as_deref(),
+            browser_fallback,
+        ))
+        .await;
         // Keep rotated cookies so the next process starts from the freshest token.
         if let Some(ll) = &mut fetched {
             if !ll.cookie_updates.is_empty() {
@@ -1795,11 +1837,12 @@ pub fn effective_quota(quota: i64, pinned: bool, live: Option<&LiveRow>, period:
 }
 
 fn image_error_can_failover(err: &Error) -> bool {
-    matches!(
-        err,
+    match err {
         Error::Provider { status: 401, .. }
-            | Error::BadResponse("chatgpt_web: composer drive failed")
-    )
+        | Error::BadResponse("chatgpt_web: composer not found") => true,
+        Error::RateLimit { message, .. } => message.starts_with(providers::chatgpt_browser::BUSY),
+        _ => false,
+    }
 }
 
 pub(crate) fn decode_session_affinity(session: &str) -> Option<(String, String)> {
@@ -1986,7 +2029,10 @@ mod tests {
             body: "not logged in".into(),
         }));
         assert!(image_error_can_failover(&Error::BadResponse(
-            "chatgpt_web: composer drive failed"
+            "chatgpt_web: composer not found"
+        )));
+        assert!(image_error_can_failover(&Error::rate_limit(
+            providers::chatgpt_browser::BUSY
         )));
         assert!(!image_error_can_failover(&Error::Timeout(
             "chatgpt_web: browser drive"
@@ -2433,5 +2479,87 @@ mod tests {
             .lock()
             .expect("limits lock")
             .contains_key("limits-account"));
+    }
+
+    #[tokio::test]
+    async fn account_default_model_applies_only_when_omitted() {
+        let path = std::env::temp_dir().join(format!(
+            "fetchira_router_model_{}_{}.db",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let store = Store::open(path.to_str().expect("temp path"))
+            .await
+            .expect("open store");
+        let sess = serde_json::to_string(&web::Session {
+            cookies: Vec::new(),
+            headers: Default::default(),
+            storage: Default::default(),
+        })
+        .unwrap();
+        for (label, provider) in [
+            ("chatgpt-1", "chatgpt_web"),
+            ("chatgpt-2", "chatgpt_web"),
+            ("gemini-1", "gemini_web"),
+            ("gemini-2", "gemini_web"),
+            ("grok-1", "grok_web"),
+        ] {
+            store.save_session(label, provider, &sess).await.unwrap();
+        }
+        let account = |provider, label: &str, model: Option<&str>| crate::config::Account {
+            provider,
+            label: label.into(),
+            api_key: None,
+            proxy: None,
+            quota: None,
+            reset: None,
+            dr_quota: None,
+            dr_reset: None,
+            model: model.map(str::to_string),
+        };
+        let cfg = Config {
+            accounts: vec![
+                account(
+                    ProviderKind::ChatgptWeb,
+                    "chatgpt-1",
+                    Some(" gpt-5.4 high "),
+                ),
+                account(ProviderKind::ChatgptWeb, "chatgpt-2", Some("   ")),
+                account(ProviderKind::GeminiWeb, "gemini-1", Some("pro")),
+                account(ProviderKind::GeminiWeb, "gemini-2", Some("bogus")),
+                account(ProviderKind::GrokWeb, "grok-1", Some("ignored")),
+            ],
+            ..Config::default()
+        };
+        let router = Router::build(cfg, store).await.unwrap();
+        let bucket = |label: &str| router.buckets.iter().find(|b| b.label == label).unwrap();
+
+        let plain = Input {
+            query: Some("test".into()),
+            ..Default::default()
+        };
+        let cg1 = router.effective_input(bucket("chatgpt-1"), &plain);
+        assert_eq!(cg1.model.as_deref(), Some("gpt-5.4 high"));
+
+        let cg2 = router.effective_input(bucket("chatgpt-2"), &plain);
+        assert_eq!(cg2.model, None);
+
+        let gem = router.effective_input(bucket("gemini-1"), &plain);
+        assert_eq!(gem.model.as_deref(), Some("pro"));
+
+        let gem2 = router.effective_input(bucket("gemini-2"), &plain);
+        assert_eq!(gem2.model, None);
+
+        let grok = router.effective_input(bucket("grok-1"), &plain);
+        assert_eq!(grok.model, None);
+
+        let explicit = Input {
+            query: Some("test".into()),
+            model: Some("instant".into()),
+            ..Default::default()
+        };
+        let overridden = router.effective_input(bucket("chatgpt-1"), &explicit);
+        assert_eq!(overridden.model.as_deref(), Some("instant"));
+        let _ = std::fs::remove_file(&path);
     }
 }
