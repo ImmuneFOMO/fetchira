@@ -37,6 +37,7 @@ if not args.home.is_dir():
     parser.error("--home must be an existing directory (an empty fetchira.toml tests no providers)")
 env = dict(os.environ, FETCHIRA_HOME=str(args.home.resolve()), HOME=str(args.home.resolve()),
            USERPROFILE=str(args.home.resolve()), XDG_CONFIG_HOME=str(args.home.resolve() / "config"))
+env.setdefault("FETCHIRA_NO_DAEMON", "1")
 for name in list(env):
     if name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR") or name.startswith("XDG_"):
         env.pop(name, None)

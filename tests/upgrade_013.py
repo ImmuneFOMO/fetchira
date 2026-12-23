@@ -102,7 +102,8 @@ def wait_for_mcp(process):
 
 def isolated_env(home):
     env = dict(os.environ, HOME=str(home), USERPROFILE=str(home),
-               XDG_CONFIG_HOME=str(home / "config"), FETCHIRA_HOME=str(home), RUST_LOG="off")
+               XDG_CONFIG_HOME=str(home / "config"), FETCHIRA_HOME=str(home),
+               FETCHIRA_NO_DAEMON="1", RUST_LOG="off")
     for name in list(env):
         if name not in ("FETCHIRA_MASTER_KEY", "FETCHIRA_MASTER_KEY_FILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR") and not name.startswith("XDG_"):
             continue

@@ -111,6 +111,13 @@ settings, `db_path` and `[remote]` still need a restart. The dashboard and
 `fetchira server` read `.env` only at start; restart `fetchira server` processes after changing
 their configuration through the CLI. Dashboard changes reload its router.
 
+On macOS and Linux, agents that use the same home share one background Fetchira process. It
+starts with the first agent and exits 5 minutes after the last one disconnects. After a ChatGPT
+call it keeps the browser open for 3 minutes, so the next call is faster. Set
+`FETCHIRA_NO_DAEMON=1` in an agent's environment to give it its own server. Agents in a macOS
+sandbox always get their own. On Linux, set it for sandboxed agents, because the shared process
+has the network and file access of the agent that started it.
+
 A `--provider` argument restricts the request to that backend; it does not fall back to a
 different provider. A returned session also pins the account, so a follow-up cannot silently
 continue another conversation. Provider plans, balances and limits are authoritative. Where a
@@ -154,8 +161,9 @@ assignment. Provider availability can depend on the account's region and proxy. 
 percent-encode special characters of the login (`%25` for `%`); `ip:port:user:password` is taken as
 it is.
 
-Logs go to stderr; set `RUST_LOG=fetchira=debug` for diagnostics. The dashboard Debug tab
-uses a bounded request/response log (24-hour retention by default). Disable capture with:
+Logs go to stderr; set `RUST_LOG=fetchira=debug` for diagnostics. The shared local server writes
+its log to `run/daemon.log` in the config directory instead and keeps the level it was started
+with, so to debug one agent also set `FETCHIRA_NO_DAEMON=1` for it. The dashboard Debug tab uses a bounded request/response log (24-hour retention by default). Disable capture with:
 
 ```toml
 [debug_log]

@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use rmcp::transport::stdio;
 use rmcp::ServiceExt;
 use tracing_subscriber::{prelude::*, EnvFilter};
@@ -53,8 +55,21 @@ extern "C" fn terminate(_: libc::c_int) {
     unsafe { libc::_exit(0) };
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+    let cmd = std::env::args().nth(1);
+    let serve =
+        cmd.as_deref() == Some("serve") || (cmd.is_none() && !std::io::stdin().is_terminal());
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    // Relaying to the daemon needs no worker threads.
+    #[cfg(unix)]
+    if serve && !fetchira::mcp::daemon::disabled() {
+        runtime = tokio::runtime::Builder::new_current_thread();
+    }
+    runtime.enable_all().build()?.block_on(start())
+}
+
+async fn start() -> anyhow::Result<()> {
     if config::hosted_worker() {
         #[cfg(unix)]
         unsafe {
@@ -139,7 +154,7 @@ async fn run() -> anyhow::Result<()> {
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
     // Passive "new version available" nudge — stderr + TTY only (self-silences under MCP
     // stdio). Skip the serve path (explicit `serve`, or bare with piped stdin) and `update`.
-    let serving = matches!(cmd.as_deref(), Some("serve"))
+    let serving = matches!(cmd.as_deref(), Some("serve" | "mcp-daemon"))
         || (cmd.is_none() && !std::io::stdin().is_terminal());
     // One-shot CLI mutations participate for their whole lifetime; servers use startup and
     // per-request guards so idle processes never block the update drain.
@@ -184,6 +199,7 @@ async fn run() -> anyhow::Result<()> {
                     | "setup"
                     | "server"
                     | "serve-http"
+                    | "mcp-daemon"
                     | "update"
                     | "upgrade"
                     | "--finish-upgrade"
@@ -503,6 +519,15 @@ async fn run() -> anyhow::Result<()> {
             return Ok(());
         }
         Some("serve") => require_no_args(&mut args, "usage: fetchira serve")?,
+        #[cfg(unix)]
+        Some("mcp-daemon") => {
+            let sock = args
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("usage: fetchira mcp-daemon <socket>"))?;
+            require_no_args(&mut args, "usage: fetchira mcp-daemon <socket>")?;
+            return fetchira::mcp::daemon::run(&home, Path::new(&sock), env_stamp, startup_admission)
+                .await;
+        }
         // Bare `fetchira` from an interactive terminal opens the dashboard; piped
         // (an MCP client) it serves stdio. `FETCHIRA_NO_UI=1` forces serve either way.
         None => {
@@ -528,10 +553,32 @@ async fn run() -> anyhow::Result<()> {
         fetchira::remote::serve_stdio(&cfg).await?;
         return Ok(());
     }
+    #[cfg(unix)]
+    if !config::hosted_worker() && !fetchira::mcp::daemon::disabled() {
+        if let Some(sock) = fetchira::mcp::daemon::socket_path(&home, &cfg) {
+            match fetchira::mcp::daemon::connect_or_spawn(&home, &sock).await {
+                Ok(stream) => {
+                    let run = fetchira::instances::register(&home, "mcp");
+                    drop(startup_admission);
+                    tracing::info!(
+                        "connected to fetchira daemon (home: {}, socket: {})",
+                        home.display(),
+                        sock.display()
+                    );
+                    fetchira::mcp::daemon::proxy_stdio(&home, &sock, stream, run).await;
+                    return Ok(());
+                }
+                Err(e) => {
+                    tracing::warn!("shared daemon unavailable; serving in-process: {e:#}");
+                }
+            }
+        }
+    }
     let (router, _reload) = fetchira::mcp::start_router(&home, cfg, cfg_stamp, env_stamp).await?;
     let server = Fetchira::new_shared(router);
+    let _warm = fetchira::providers::enable_warm_browser();
     // Registry entry for the schema-aware updater ("which tools still run an old fetchira").
-    let _run = fetchira::instances::register(&home, "mcp");
+    let run = fetchira::instances::register(&home, "mcp");
     drop(startup_admission);
 
     tracing::info!(
@@ -539,10 +586,27 @@ async fn run() -> anyhow::Result<()> {
         home.display()
     );
     let (input, output) = stdio();
-    server
-        .serve(fetchira::mcp::stdio(input, output).await?)
-        .await?
-        .waiting()
-        .await?;
+    let served = async {
+        let input = fetchira::mcp::stdio(input, output).await?;
+        server.serve(input).await?.waiting().await?;
+        anyhow::Ok(())
+    };
+    #[cfg(unix)]
+    let stop = fetchira::mcp::daemon::stop_signal()?;
+    #[cfg(not(unix))]
+    let stop = std::future::pending();
+    let stopped = tokio::select! {
+        res = served => {
+            res?;
+            false
+        }
+        () = stop => true,
+    };
+    fetchira::providers::close_warm_browser().await;
+    drop(run);
+    if stopped {
+        // The pending stdin read would stall the runtime's shutdown.
+        std::process::exit(0);
+    }
     Ok(())
 }

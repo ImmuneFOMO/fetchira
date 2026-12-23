@@ -39,15 +39,15 @@ impl Drop for RunGuard {
     }
 }
 
-/// Record this process in the registry for its lifetime. `mode` is "mcp" or "ui".
+/// Record this process in the registry for its lifetime. `mode` is "mcp", "ui" or "daemon".
 pub fn register(home: &Path, mode: &str) -> RunGuard {
     let dir = home.join("run");
     let _ = std::fs::create_dir_all(&dir);
     let pid = std::process::id();
-    let host = if mode == "ui" {
-        Some("ui".to_string())
-    } else {
-        host_of_parent()
+    let host = match mode {
+        "ui" => Some("ui".to_string()),
+        "daemon" => Some("daemon".to_string()),
+        _ => host_of_parent(),
     };
     let inst = Instance {
         pid,
@@ -56,7 +56,7 @@ pub fn register(home: &Path, mode: &str) -> RunGuard {
         hint: host.as_deref().map(|h| restart_hint(h).to_string()),
         host,
         supports_remote_config: true,
-        supports_update_control: matches!(mode, "mcp" | "ui"),
+        supports_update_control: matches!(mode, "mcp" | "ui" | "daemon"),
         process_start: process_start(pid),
         binary: std::env::current_exe()
             .ok()
@@ -81,12 +81,34 @@ pub(crate) fn running_in_home(home: &Path, exclude: &[u32]) -> Vec<Instance> {
     running_with_scope(home, exclude, false)
 }
 
+/// Drop the entries of servers a signal killed, without the `ps` identity check of `running`.
+pub(crate) fn remove_dead(home: &Path) {
+    for e in std::fs::read_dir(home.join("run"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let path = e.path();
+        let pid = path
+            .file_name()
+            .and_then(|n| n.to_str()?.strip_suffix(".json")?.parse().ok());
+        if pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } == -1)
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 fn running_with_scope(home: &Path, exclude: &[u32], include_unregistered: bool) -> Vec<Instance> {
     let table = ps_table();
     let dir = home.join("run");
     let mut seen = Vec::new();
     let mut out = Vec::new();
     for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if e.path().extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
         let Some(inst) = std::fs::read_to_string(e.path())
             .ok()
             .and_then(|s| serde_json::from_str::<Instance>(&s).ok())
@@ -100,7 +122,7 @@ fn running_with_scope(home: &Path, exclude: &[u32], include_unregistered: bool) 
                 && inst
                     .process_start
                     .as_ref()
-                    .is_none_or(|start| process_start(r.pid).as_ref() == Some(start))
+                    .is_none_or(|stamp| started_at(r.pid, stamp))
         }) {
             let _ = std::fs::remove_file(e.path());
             continue;
@@ -342,7 +364,7 @@ pub async fn forced(home: &Path) {
         if update_mode(home).as_deref() == Some("force") {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
 }
 
@@ -408,12 +430,27 @@ impl Drop for UpdateGuard {
 }
 
 fn process_start(pid: u32) -> Option<String> {
+    ps_start(pid, &[("LC_ALL", "C"), ("TZ", "UTC")])
+}
+
+fn ps_start(pid: u32, env: &[(&str, &str)]) -> Option<String> {
     let out = std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .args(["-o", "stat=", "-o", "lstart=", "-p", &pid.to_string()])
+        .envs(env.iter().copied())
         .output()
         .ok()?;
-    let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!value.is_empty()).then_some(value)
+    let line = String::from_utf8_lossy(&out.stdout);
+    let (stat, start) = line.trim().split_once(char::is_whitespace)?;
+    // Without an init process an exited daemon stays a zombie.
+    (!stat.starts_with('Z')).then(|| start.trim().to_owned())
+}
+
+/// Up to 0.1.27 the stamp was in the language and time zone of the server that wrote it.
+fn started_at(pid: u32, stamp: &str) -> bool {
+    process_start(pid).as_deref() == Some(stamp)
+        || [&[][..], &[("LC_ALL", "C")]]
+            .into_iter()
+            .any(|env| ps_start(pid, env).as_deref() == Some(stamp))
 }
 
 fn process_binary(pid: u32) -> Option<PathBuf> {
@@ -451,7 +488,7 @@ pub async fn stop_for_update(home: &Path, exclude: &[u32]) -> anyhow::Result<()>
         );
         if let Some(stamp) = &peer.process_start {
             anyhow::ensure!(
-                stamp == &start && peer.binary.as_ref() == Some(&expected),
+                started_at(peer.pid, stamp) && peer.binary.as_ref() == Some(&expected),
                 "Fetchira PID {} identity changed",
                 peer.pid
             );
@@ -484,7 +521,15 @@ pub async fn stop_for_update(home: &Path, exclude: &[u32]) -> anyhow::Result<()>
                 );
             }
         }
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // A server closes its parked browser before it exits, which can take seconds.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
+        while tokio::time::Instant::now() < deadline
+            && peers
+                .iter()
+                .any(|(pid, start)| process_start(*pid).as_ref() == Some(start))
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
     }
     for (pid, start) in peers {
         anyhow::ensure!(
@@ -504,6 +549,7 @@ pub fn restart_hint(host: &str) -> &'static str {
         "codex" => "Codex CLI: restart codex",
         "vscode" => "VS Code: command palette → MCP: List Servers → fetchira → restart",
         "ui" => "close the fetchira dashboard (Ctrl-C in its terminal)",
+        "daemon" => "shared fetchira daemon exits on its own after agents disconnect",
         _ => "restart the tool — MCP servers respawn on launch",
     }
 }
@@ -577,16 +623,9 @@ fn host_of_parent() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_home() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "fetchira-update-test-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
+        std::env::temp_dir().join(format!("fetchira-update-test-{}", rand::random::<u64>()))
     }
 
     #[test]
@@ -598,6 +637,38 @@ mod tests {
         assert!(admit_request(&home).is_err());
         drop(permit);
         drop(guard);
+        let _ = std::fs::remove_dir_all(home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_stamps_ignore_the_locale_and_zombies() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        assert!(started_at(pid, &process_start(pid).unwrap()));
+        for old in [&[][..], &[("LC_ALL", "C")]] {
+            assert!(started_at(pid, &ps_start(pid, old).unwrap()));
+        }
+        assert!(!started_at(pid, "Thu Jan  1 00:00:00 1970"));
+        child.kill().unwrap();
+        while process_start(pid).is_some() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        child.wait().unwrap();
+    }
+
+    #[test]
+    fn remove_dead_keeps_live_entries() {
+        let home = temp_home();
+        let live = register(&home, "ui");
+        let dead = home.join("run").join(format!("{}.json", i32::MAX));
+        std::fs::write(&dead, "{}").unwrap();
+        remove_dead(&home);
+        assert!(!dead.exists());
+        assert!(live.path.exists());
         let _ = std::fs::remove_dir_all(home);
     }
 

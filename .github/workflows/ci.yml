@@ -46,3 +46,4 @@ jobs:
           python3 tests/upgrade_integrations.py
           python3 tests/mcp_smoke.py --binary target/debug/fetchira --home "$(mktemp -d)" --check-live-reload --check-input-validation
           python3 tests/mcp_smoke.py --binary target/debug/fetchira --home "$(mktemp -d)" --check-disable
+          FETCHIRA_NO_DAEMON=0 python3 tests/mcp_smoke.py --binary target/debug/fetchira --home "$(mktemp -d)" --check-live-reload --check-input-validation

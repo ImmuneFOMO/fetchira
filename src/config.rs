@@ -508,6 +508,15 @@ pub fn load_home_env(path: &Path) -> Option<(SystemTime, u64)> {
     stamp
 }
 
+/// Names copied into the process env from the home `.env` at startup.
+pub fn loaded_home_env_keys() -> HashSet<String> {
+    HOME_ENV
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .loaded
+        .clone()
+}
+
 /// Re-read the home `.env` for `env_secret`; a file that fails to parse keeps the previous keys.
 pub fn reload_home_env(path: &Path) {
     let parsed = parse_env(path);

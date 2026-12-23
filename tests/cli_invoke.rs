@@ -294,6 +294,7 @@ async fn missing_config_runs_on_builtin_accounts() {
             .env_remove("TAVILY_API_KEY")
             .env("FETCHIRA_DISABLE", disable)
             .env("FETCHIRA_MANAGED_BY", host)
+            .env("FETCHIRA_NO_DAEMON", "1")
             .env("RUST_LOG", "off")
             .current_dir(&home);
         if let Some(key) = tavily {

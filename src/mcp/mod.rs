@@ -6,6 +6,9 @@ use std::sync::{
 };
 use std::time::{Duration, Instant, SystemTime};
 
+#[cfg(unix)]
+pub mod daemon;
+
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::handler::server::ServerHandler;
@@ -176,6 +179,7 @@ pub struct SetupArgs {
 pub struct Fetchira {
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
     tool_router: ToolRouter<Self>,
+    cwd: Option<PathBuf>,
     news_shown: AtomicBool,
 }
 
@@ -336,10 +340,25 @@ pub fn router_swapped() {
 
 impl Fetchira {
     pub fn new_shared(router: Arc<tokio::sync::RwLock<Arc<Router>>>) -> Self {
+        Self::new_shared_in(router, None)
+    }
+
+    pub fn new_shared_in(
+        router: Arc<tokio::sync::RwLock<Arc<Router>>>,
+        cwd: Option<PathBuf>,
+    ) -> Self {
         Self {
             router,
             tool_router: Self::tools(&DISABLED),
+            cwd,
             news_shown: AtomicBool::new(false),
+        }
+    }
+
+    fn resolve_path(&self, path: &Path) -> PathBuf {
+        match &self.cwd {
+            Some(cwd) if path.is_relative() => cwd.join(path),
+            _ => path.to_path_buf(),
         }
     }
 
@@ -506,7 +525,8 @@ impl Fetchira {
     ) -> Result<CallToolResult, ErrorData> {
         let (forced, session) = route(args.provider, args.session.clone())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let input = search_input(args, session);
+        let mut input = search_input(args, session);
+        input.file = input.file.iter().map(|p| self.resolve_path(p)).collect();
         validate_input(Capability::Search, &input, forced, input.query.is_some())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         // An attachment needs a web session that can upload; grok_web is the default carrier.
@@ -625,6 +645,7 @@ impl Fetchira {
         let (forced, session) = route(args.base.provider, args.base.session.clone())
             .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let mut input = search_input(args.base, session);
+        input.file = input.file.iter().map(|p| self.resolve_path(p)).collect();
         input.depth = args.depth;
         validate_input(
             Capability::DeepResearch,
@@ -765,7 +786,7 @@ impl Fetchira {
                 .file
                 .unwrap_or_default()
                 .into_iter()
-                .map(PathBuf::from)
+                .map(|p| self.resolve_path(Path::new(&p)))
                 .collect(),
             ..Default::default()
         };
@@ -792,11 +813,15 @@ impl Fetchira {
         } else {
             cancellable(cancellation, future).await?
         };
+        let dest = args
+            .path
+            .as_deref()
+            .map(|p| self.resolve_path(Path::new(p)));
         Ok(match result {
             Ok(reply) => match reply.image {
                 Some(img) => image_result_with_write(
                     img,
-                    args.path,
+                    dest.as_deref(),
                     reply.session,
                     context.extensions.get::<http::request::Parts>().is_none(),
                 ),
@@ -825,12 +850,12 @@ fn image_result(
     path: Option<String>,
     session: Option<String>,
 ) -> CallToolResult {
-    image_result_with_write(img, path, session, true)
+    image_result_with_write(img, path.as_deref().map(Path::new), session, true)
 }
 
 fn image_result_with_write(
     img: crate::providers::OutImage,
-    path: Option<String>,
+    path: Option<&Path>,
     session: Option<String>,
     write_file: bool,
 ) -> CallToolResult {
@@ -844,7 +869,7 @@ fn image_result_with_write(
         return CallToolResult::success(content);
     }
     let explicit = path.is_some();
-    let mut note = match save_image(&img, path.as_deref().map(std::path::Path::new)) {
+    let mut note = match save_image(&img, path) {
         Ok(note) => note,
         Err(e) => return CallToolResult::error(vec![Content::text(format!("{e:#}"))]),
     };
