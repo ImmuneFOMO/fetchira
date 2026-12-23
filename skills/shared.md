@@ -30,7 +30,7 @@ Web-provider results end with `⟦session: TOKEN — hint⟧`. Pass only `TOKEN`
 without the brackets or hint. Do not decode or rewrite it. A session carries provider and
 account affinity, and takes precedence over a new provider choice.
 
-Use the returned session for follow-up questions, Gemini research runs, ChatGPT research polling,
+Use the returned session for follow-up questions, Gemini research runs, research polling,
 and image edits. If a call is pending, continue the same capability with the newest session,
 following any returned retry delay. Stop on a terminal error or cancellation; if repeated polls
 show no progress, report the pending state and retain the token. Keep its provider unchanged.
@@ -41,10 +41,10 @@ Gemini and ChatGPT research use a plan then run:
 
 1. Call `deep_research` with the request; save the returned plan and session.
 2. Refine the plan with that session if needed.
-3. Send `start` with the session. Gemini usually returns the report there; ChatGPT may need polling.
-4. Poll ChatGPT with the returned session until the report is complete.
+3. Send `start` with the session. Either may return a polling session while the research runs.
+4. Poll with the returned session until the report is complete.
 
-Use `depth: "standard"` or `"deep"`; deep can take longer and use more quota. A ChatGPT poll may
+Use `depth: "standard"` or `"deep"`; deep can take longer and use more quota. A research poll may
 accept an empty query. Follow the active interface's schema for whether text is required.
 
 ## ChatGPT web

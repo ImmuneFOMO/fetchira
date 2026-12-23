@@ -40,7 +40,7 @@ parsing. `deep_research` also accepts `dr`. `usage` is the compact quota snapsho
 sheet when given a provider; `list` and `accounts` are the human account tables. CLI calls use
 local accounts or the configured hosted server automatically.
 
-ChatGPT research/image polls may omit CLI text when a polling session is supplied. For an MCP
+Research and ChatGPT image polls may omit CLI text when a polling session is supplied. For an MCP
 image poll, use `prompt: ""` if its listed schema requires the field.
 
 For a page that needs JavaScript, use Fetchira `browser`. For actions in the user's existing logged

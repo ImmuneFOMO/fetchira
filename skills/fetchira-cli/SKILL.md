@@ -28,7 +28,7 @@ calls use local accounts or the configured hosted server automatically. For a Ja
 `browser`; use a separate listed browser-control capability for interaction with the user's
 existing browser.
 
-For a ChatGPT research/image poll, text may be omitted: `fetchira deep_research --session 'TOKEN'`
+For a research or ChatGPT image poll, text may be omitted: `fetchira deep_research --session 'TOKEN'`
 or `fetchira create_image --session 'TOKEN'`. Other calls need a query or prompt.
 
 For local setup, use `fetchira providers`, then `fetchira add PROVIDER --key KEY` for a key account or

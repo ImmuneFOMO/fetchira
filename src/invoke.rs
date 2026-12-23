@@ -260,7 +260,7 @@ pub fn command_help(command: &str) -> String {
         "usage" => "[PROVIDER]".into(),
         _ => unreachable!("only CLI tool commands"),
     };
-    format!("usage: fetchira {command} {args}\nFlags may mix with words; -- ends flags. ChatGPT research/image poll sessions may omit text.")
+    format!("usage: fetchira {command} {args}\nFlags may mix with words; -- ends flags. Research and ChatGPT image poll sessions may omit text.")
 }
 
 #[derive(Debug)]
@@ -406,7 +406,7 @@ fn allows_empty_query_parts(
         (Some(ProviderKind::ChatgptWeb), Capability::Image) => token.starts_with("img|poll|"),
         // Gemini treats an explicitly empty follow-up as "start" for its research plan.
         (Some(ProviderKind::GeminiWeb), Capability::DeepResearch) => {
-            text_supplied && token.starts_with("dr|")
+            token.starts_with("dr|poll|") || text_supplied && token.starts_with("dr|")
         }
         _ => false,
     }
@@ -757,7 +757,7 @@ mod tests {
             ("search", vec!["x", "--recency", "2999-01-01"]),
             ("usage", vec!["serper", "tavily"]),
             ("search", vec!["--session", "chatgpt_web:YWNjdA:dr|poll|id"]),
-            ("dr", vec!["--session", "gemini_web:YWNjdA:dr|poll|id"]),
+            ("dr", vec!["--session", "gemini_web:YWNjdA:dr|id"]),
         ] {
             let error = request(cmd, &args).unwrap_err();
             assert!(
@@ -769,6 +769,7 @@ mod tests {
             ("dr", "chatgpt_web:YWNjdA:dr|poll|id"),
             ("create_image", "chatgpt_web:YWNjdA:img|poll|id||prompt"),
             ("deep_research", "chatgpt_web:dr|poll|id"),
+            ("dr", "gemini_web:YWNjdA:dr|poll|id"),
         ] {
             let req = request(cmd, &["--session", token]).unwrap();
             assert!(req.input.query.is_none());

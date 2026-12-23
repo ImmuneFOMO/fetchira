@@ -2782,7 +2782,7 @@ pub fn help() {
            fetchira --version           print the installed version\n  \
            fetchira help                this message\n\n\
          Tool flags: fetchira <command> --help. Flags may mix with words; -- ends flags.\n\
-         Quote queries, file paths, and session tokens. ChatGPT research/image poll sessions may omit text.\n\
+         Quote queries, file paths, and session tokens. Research and ChatGPT image poll sessions may omit text.\n\
          CLI tools use local accounts or the configured hosted endpoint.\n\n\
          Config lives in $FETCHIRA_HOME or ~/.config/fetchira (fetchira.toml + usage.db)."
     );

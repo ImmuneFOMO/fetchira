@@ -30,12 +30,12 @@ stdout, diagnostics to stderr, and append the same `⟦session: …⟧` footer a
 also accepts `dr`; positional query and prompt words are joined, flags may be mixed with them,
 and `--` ends flag parsing. Repeat `--domain` and `--file`; prefix an excluded domain with `-`
 (for example `--domain -reddit.com`). Relative `--file` and `--path` values resolve from the
-current directory. Only a ChatGPT research/image poll session permits omitted text:
+current directory. Only a research or ChatGPT image poll session permits omitted text:
 
 ```sh
 fetchira search "follow-up question" --session 'TOKEN'
 fetchira deep_research "start" --session 'PLAN_TOKEN'
-fetchira deep_research --session 'CHATGPT_RESEARCH_POLL_TOKEN'
+fetchira deep_research --session 'RESEARCH_POLL_TOKEN'
 fetchira create_image --session 'CHATGPT_IMAGE_POLL_TOKEN'
 ```
 
@@ -75,9 +75,9 @@ It identifies the provider and account; it overrides `--provider`. Quote it beca
 can contain shell punctuation.
 
 Gemini and ChatGPT research first return a plan. Review it, send a refinement with the same
-session if needed, then send `start`. Gemini usually returns its report in that call;
-ChatGPT may return a polling session. Use the newest returned token for each poll. A pending
-response is not a completed report or image.
+session if needed, then send `start`. Both may return a polling session while the research
+runs. Use the newest returned token for each poll. A pending response is not a completed
+report or image.
 
 ## Output and errors
 

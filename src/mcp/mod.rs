@@ -467,7 +467,7 @@ impl Fetchira {
 
     #[tool(
         title = "Deep research",
-        description = "Deep research over multiple sources (parallel, exa, tavily, tinyfish, linkup, you, gemini_web, grok_web, chatgpt_web); may take minutes. Hosted HTTP returns a job `session` after 45 seconds; call deep_research with that session to poll. gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there). Knobs: `topic`, `recency`, `domains`, `depth` (\"deep\" is slower/pricier). Provider-specific extras are documented by usage(provider=…).",
+        description = "Deep research over multiple sources (parallel, exa, tavily, tinyfish, linkup, you, gemini_web, grok_web, chatgpt_web); may take minutes. Hosted HTTP returns a job `session` after 45 seconds; call deep_research with that session to poll. gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. Both run ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there). Knobs: `topic`, `recency`, `domains`, `depth` (\"deep\" is slower/pricier). Provider-specific extras are documented by usage(provider=…).",
         annotations(
             title = "Deep research",
             read_only_hint = false,
@@ -747,7 +747,7 @@ const WEB_NOTES: [&str; 5] = [
     "; gemini_web, grok_web and chatgpt_web return a synthesized answer with sources and a `session` for follow-ups",
     " chatgpt_web searches by default; `mode=\"chat\"` answers from the model alone.",
     ", gemini_web, grok_web, chatgpt_web",
-    " gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. gemini returns the finished report in the same call; chatgpt runs ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there).",
+    " gemini_web and chatgpt_web first return a research PLAN plus a `session`; that `session` with query \"start\" runs it, and a revised request replaces the plan. Both run ~5-30 min after \"start\" — the returned `session` identifies the report for later retrieval (`model` is ignored there).",
     " For logged-in web sessions (grok/gemini/chatgpt) also includes live per-tier limits and the selectable model/mode catalog with thinking levels — a locked mode (e.g. grok Expert/Heavy on a lapsed sub) reads 0/0.",
 ];
 
