@@ -12,7 +12,6 @@ claude plugin marketplace add ImmuneFOMO/fetchira
 claude plugin install fetchira@fetchira
 ```
 
-Before the next release, use the absolute checkout path instead of `ImmuneFOMO/fetchira`.
 The plugin starts its generated release pin and includes the usage skill.
 
 ## Codex
@@ -29,8 +28,6 @@ and install Fetchira from the Plugins Directory. Choose one route to avoid dupli
 ```sh
 gemini extensions install https://github.com/ImmuneFOMO/fetchira --consent
 ```
-
-Before the next release, replace the URL with `/absolute/path/to/fetchira/distribution/gemini`.
 
 ## Antigravity
 
@@ -57,6 +54,9 @@ opencode mcp add fetchira -- npx -y fetchira@latest serve
 ```
 
 ## Other clients
+
+For Raycast, follow the [manual MCP setup](integrations/raycast/README.md#manual-mcp-installation).
+The Store bundle remains unverified; manual installation uses Raycast's own MCP form.
 
 For a client supported by the native installer:
 

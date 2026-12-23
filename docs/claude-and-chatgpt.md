@@ -8,8 +8,7 @@ A directory listing is optional: add Fetchira as a custom remote connection. Ins
 
 | Installation | URL to enter | Prerequisite |
 | --- | --- | --- |
-| Hosted instance from fetchira.dev | `https://mcp.fetchira.dev/mcp` | Sign in with the passkey registered when you claimed the instance. Hosted instances are not live yet. |
-| Your own server | `https://YOUR-HOST/mcp` | Deploy with trusted HTTPS and OAuth using [hosted deployment](hosted.md#oauth-connectors). |
+| Your own server | `https://YOUR-HOST/mcp` | Deploy with trusted HTTPS and OAuth using the [self-host guide](self-host.md). |
 
 These are manual connections. Directory-specific URLs, when deployed, have additional restrictions. A URL alone grants no access. Neither client starts a local process from this screen.
 
@@ -41,7 +40,7 @@ Deep research permits read/fetch actions, not writes; company knowledge uses sea
 
 ## Fetchira OAuth sign-in
 
-On the Fetchira page, sign in to your existing account, inspect the requesting client, callback and permissions, then approve. Hosted instances sign in with a passkey at the gateway; a self-hosted installation uses its administrator password. Enter passwords only on the expected Fetchira origin. Do not paste passwords, provider keys or browser sessions into chat.
+On your Fetchira server's page, sign in with its administrator password, inspect the requesting client, callback and permissions, then approve. Enter passwords only on the expected Fetchira origin. Do not paste passwords, provider keys or browser sessions into chat.
 
 For self-hosting, `FETCHIRA_PUBLIC_URL` enables OAuth. Discovery, registration and token refresh are described in [hosted OAuth](hosted.md#oauth-connectors). The normal scope is `mcp`. Provider account management requires elevated permission; approve it only when intentionally managing credentials. OAuth sign-in does not create an upstream provider account. The server administrator configures providers separately.
 

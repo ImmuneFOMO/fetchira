@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Run isolated HTTPS OAuth + MCP checks: python3 tests/self_host_compose.py [IMAGE]."""
+import argparse
 import base64
 import hashlib
 import http.cookiejar
@@ -42,8 +43,14 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('image', nargs='?')
+    parser.add_argument('--live-search', action='store_true',
+                        help='also call the public keyless search provider')
+    args = parser.parse_args()
     source = Path(__file__).resolve().parents[1]
     project = 'fetchira-self-test-' + secrets.token_hex(6)
+    projects = [project]
     hostname = 'fetchira.test'
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))
@@ -82,8 +89,8 @@ https://fetchira.test:8443 {
         env = dict(os.environ, FETCHIRA_DOMAIN=f'{hostname}:{port}',
                    ACME_EMAIL='test@example.com', FETCHIRA_MASTER_KEY=secrets.token_urlsafe(32),
                    FETCHIRA_ADMIN_PASSWORD='')
-        if len(sys.argv) > 1:
-            env['FETCHIRA_IMAGE'] = sys.argv[1]
+        if args.image:
+            env['FETCHIRA_IMAGE'] = args.image
         command = ['docker', 'compose', '-p', project, '-f', str(temp / 'compose.yaml')]
 
         def dc(*args):
@@ -105,17 +112,13 @@ https://fetchira.test:8443 {
                 headers['Content-Type'] = ('application/x-www-form-urlencoded' if form
                                            else 'application/json')
                 body = (urlencode(body) if form else json.dumps(body)).encode()
-            return opener.open(Request(origin + path, body, headers), timeout=15)
+            return opener.open(Request(origin + path, body, headers), timeout=60)
 
         def api(path, body=None, **kwargs):
             with request(path, body, **kwargs) as response:
                 return json.load(response)
 
-        try:
-            dc('config', '--quiet')
-            if len(sys.argv) > 1:
-                dc('build', 'caddy')
-            dc('up', '-d', *(['--no-build'] if len(sys.argv) > 1 else ['--build']))
+        def ready():
             deadline = time.monotonic() + 90
             while True:
                 try:
@@ -126,6 +129,23 @@ https://fetchira.test:8443 {
                     if time.monotonic() >= deadline:
                         raise RuntimeError('HTTPS stack did not become ready within 90 seconds')
                     time.sleep(0.5)
+
+        def mcp(number, method, params):
+            with request('/mcp', dict(jsonrpc='2.0', id=number, method=method, params=params),
+                         headers=headers) as response:
+                assert not response.headers.get('Mcp-Session-Id')
+                body = response.read().decode()
+            payload = json.loads(next((line[6:] for line in body.splitlines()
+                                       if line.startswith('data: ')), body))
+            assert payload['id'] == number and 'error' not in payload, payload
+            return payload['result']
+
+        try:
+            dc('config', '--quiet')
+            if args.image:
+                dc('build', 'caddy')
+            dc('up', '-d', *(['--no-build'] if args.image else ['--build']))
+            ready()
             dc('cp', 'caddy:/data/caddy/caddy/pki/authorities/local/root.crt', str(temp / 'root.crt'))
             opener = client(ssl.create_default_context(cafile=str(temp / 'root.crt')))
             assert api('/.well-known/oauth-protected-resource')['authorization_servers'] == [origin]
@@ -145,6 +165,17 @@ https://fetchira.test:8443 {
             assert token, 'bootstrap token missing from startup logs'
             assert api('/admin/setup', {'password': password},
                        headers={'X-Fetchira-Setup-Token': token[1]})['ok']
+            cookies = next(handler.cookiejar for handler in opener.handlers
+                           if isinstance(handler, HTTPCookieProcessor))
+            admin_headers = {'Origin': origin, 'X-CSRF-Token': next(
+                cookie.value for cookie in cookies if cookie.name == 'fetchira_csrf')}
+            assert api('/admin/providers/key', {'provider': 'keenable',
+                       'label': 'compose-keenable'}, headers=admin_headers)['ok']
+            credential = 'offline-restore-fixture-' + secrets.token_urlsafe(24)
+            assert api('/admin/providers/key', {'provider': 'exa', 'label': 'compose-secret',
+                       'key': credential}, headers=admin_headers)['ok']
+            saved_config = dc('exec', '-T', 'fetchira', 'cat', '/data/fetchira.toml')
+            assert credential not in saved_config and 'enc:' in saved_config
             opener = client(ssl.create_default_context(cafile=str(temp / 'root.crt')))
             redirect = 'http://127.0.0.1:12345/callback'
             registered = api('/oauth/register', {
@@ -183,21 +214,76 @@ https://fetchira.test:8443 {
                                    'clientInfo': {'name': 'compose-test', 'version': '1'}}),
                 (2, 'tools/list', {}),
             ]:
-                with request('/mcp', dict(jsonrpc='2.0', id=number, method=method, params=params),
-                             headers=headers) as response:
-                    session = response.headers.get('Mcp-Session-Id')
-                    if session:
-                        headers['Mcp-Session-Id'] = session
-                    body = response.read().decode()
-                payload = json.loads(next((line[6:] for line in body.splitlines()
-                                           if line.startswith('data: ')), body))
-                assert payload['id'] == number and 'error' not in payload, payload
+                result = mcp(number, method, params)
                 if method == 'tools/list':
-                    assert payload['result']['tools']
+                    assert result['tools']
             print('PASS authenticated MCP initialize and tools/list through Caddy')
+
+            dc('stop', 'fetchira')
+            dc('up', '-d', '--no-build', '--force-recreate', 'fetchira')
+            ready()
+            assert dc('exec', '-T', 'fetchira', 'cat', '/data/fetchira.toml') == saved_config
+            assert mcp(4, 'tools/list', {})['tools']
+            print('PASS image replacement preserves encrypted provider settings and OAuth grant')
+
+            dc('stop')
+            image = args.image or 'fetchira-api:self-host'
+            for volume in ['data', 'caddy_data']:
+                with (temp / (volume + '.tgz')).open('wb') as archive:
+                    subprocess.run(['docker', 'run', '--rm', '--user', '10001:10001',
+                                    '-v', project + '_' + volume + ':/data:ro',
+                                    '--entrypoint', 'tar', image, 'czf', '-', '-C', '/data', '.'],
+                                   check=True, stdout=archive, stderr=subprocess.PIPE, env=env)
+            dc('down')
+            restored = project + '-restored'
+            projects.append(restored)
+            command = ['docker', 'compose', '-p', restored, '-f', str(temp / 'compose.yaml')]
+            dc('create', '--no-build')
+            for volume in ['data', 'caddy_data']:
+                with (temp / (volume + '.tgz')).open('rb') as archive:
+                    subprocess.run(['docker', 'run', '--rm', '-i', '--user', '10001:10001',
+                                    '-v', restored + '_' + volume + ':/data',
+                                    '--entrypoint', 'tar', image, 'xzf', '-', '-C', '/data'],
+                                   check=True, stdin=archive, stderr=subprocess.PIPE, env=env)
+            dc('up', '-d', '--no-build')
+            ready()
+            assert dc('exec', '-T', 'fetchira', 'cat', '/data/fetchira.toml') == saved_config
+            dc('cp', 'caddy:/data/caddy/caddy/pki/authorities/local/root.crt', str(temp / 'restored.crt'))
+            assert (temp / 'restored.crt').read_bytes() == (temp / 'root.crt').read_bytes()
+            assert mcp(5, 'tools/list', {})['tools']
+            assert api('/admin/login', {'password': password})['ok']
+            assert any(account['label'] == 'compose-secret' and account['provider'] == 'exa'
+                       for account in api('/admin/state')['accounts']), 'restored key was not decrypted'
+            print('PASS fresh-volume restore of both volumes, original master key, TLS CA and login')
+
+            if args.live_search:
+                result = mcp(3, 'tools/call', {'name': 'search', 'arguments': {
+                    'query': 'Model Context Protocol specification',
+                    'provider': 'keenable', 'max_results': 2}})
+                assert not result.get('isError'), result
+                assert any('https://' in item.get('text', '') for item in result['content']), result
+                print('PASS real keyless search after restore over authenticated HTTPS MCP (keenable)')
+
+            with request('/oauth/revoke', {'token': token['access_token'],
+                         'client_id': registered['client_id']}, form=True) as response:
+                assert response.status == 200
+            try:
+                mcp(6, 'tools/list', {})
+                raise AssertionError('revoked OAuth token accepted')
+            except HTTPError as error:
+                assert error.code == 401, error.code
+                assert 'WWW-Authenticate' in error.headers
+            print('PASS revoked OAuth token rejected with a fresh authentication challenge')
+        except subprocess.CalledProcessError as error:
+            if error.stderr:
+                print(error.stderr.decode() if isinstance(error.stderr, bytes) else error.stderr,
+                      file=sys.stderr)
+            raise
         finally:
             socket.getaddrinfo = resolve
-            dc('down', '--volumes', '--remove-orphans')
+            for name in projects:
+                command = ['docker', 'compose', '-p', name, '-f', str(temp / 'compose.yaml')]
+                dc('down', '--volumes', '--remove-orphans')
 
 
 if __name__ == '__main__':

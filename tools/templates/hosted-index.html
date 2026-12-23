@@ -86,7 +86,7 @@ function HostedGate({ title, copy, onSubmit, submitLabel, busyLabel, extra, erro
 
 const fieldStyle = { width: '100%', boxSizing: 'border-box', background: 'var(--surface-inset)', color: 'var(--text-hi)', border: '1px solid var(--border-hairline)', borderRadius: 'var(--r-sm)', padding: 11 };
 
-function PasswordField({ id, label, value, onChange, onBlur, autoFocus, error, hint, autoComplete, inputRef }) {
+function PasswordField({ id, label, value, onChange, onBlur, autoFocus, error, hint, autoComplete, inputRef, secretName = 'password' }) {
   const [show, setShow] = React.useState(false);
   const hintId = `${id}-hint`;
   const errId = `${id}-err`;
@@ -96,7 +96,7 @@ function PasswordField({ id, label, value, onChange, onBlur, autoFocus, error, h
       <label htmlFor={id} style={{ color: 'var(--text-mid)', font: '600 12px var(--font-mono)' }}>{label}</label>
       <span style={{ position: 'relative', display: 'block' }}>
         <input id={id} ref={inputRef} type={show ? 'text' : 'password'} autoFocus={autoFocus} value={value} onChange={onChange} onBlur={onBlur} autoComplete={autoComplete} spellCheck="false" aria-invalid={error ? 'true' : 'false'} aria-describedby={described} style={{ ...fieldStyle, paddingRight: 40, borderColor: error ? 'var(--red-500)' : undefined }} />
-        <button type="button" aria-label={show ? 'Hide password' : 'Show password'} onClick={() => setShow((s) => !s)} style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', width: 28, height: 28, border: 0, background: 'transparent', color: 'var(--text-lo)', padding: 0, display: 'grid', placeItems: 'center' }}>
+        <button type="button" aria-label={show ? `Hide ${secretName}` : `Show ${secretName}`} onClick={() => setShow((s) => !s)} style={{ position: 'absolute', right: 6, top: '50%', transform: 'translateY(-50%)', width: 28, height: 28, border: 0, background: 'transparent', color: 'var(--text-lo)', padding: 0, display: 'grid', placeItems: 'center' }}>
           {show ? (
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M3 3l18 18" /><path d="M10.6 10.6A3 3 0 0013.4 13.4" /><path d="M9.9 5.1A11 11 0 0121 12a11 11 0 01-3.1 4.3M6.1 6.1A11 11 0 003 12a11 11 0 0014.1 6.2" /></svg>
           ) : (
@@ -139,6 +139,7 @@ function HostedLogin({ onLogin }) {
 
 function HostedSetup({ onLogin }) {
   const [password, setPassword] = React.useState('');
+  const [setupToken, setSetupToken] = React.useState('');
   const [confirm, setConfirm] = React.useState('');
   const [touched, setTouched] = React.useState({ password: false, confirm: false });
   const [submitted, setSubmitted] = React.useState(false);
@@ -152,9 +153,10 @@ function HostedSetup({ onLogin }) {
   const confirmError = !show('confirm') ? '' : !confirm ? 'Confirm the password' : password !== confirm ? 'Passwords do not match' : '';
   const passwordHint = password.length >= 12 ? '' : password.length === 0 ? 'At least 12 characters' : `${password.length}/12`;
   return (
-    <HostedGate title="Set the admin password" copy="No password was configured at deploy time. Choose one here — it is hashed on the server and never shown again." submitLabel="Set password" busyLabel="Saving…" error={error} busy={busy} onSubmit={async (e) => { e.preventDefault(); if (busy) return; setSubmitted(true); setError(''); if (!password || password.length < 12) { passwordRef.current && passwordRef.current.focus(); return; } if (!confirm || password !== confirm) { confirmRef.current && confirmRef.current.focus(); return; } setBusy(true); try { const r = await fetch('/admin/setup', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password, remember }) }); if (!r.ok) { const msg = (await r.text()) || 'setup failed'; if (msg.includes('12')) { setTouched((t) => ({ ...t, password: true })); passwordRef.current && passwordRef.current.focus(); } else { setError(msg === 'admin password already set' ? 'Password already set. Reload the page to sign in.' : msg); } return; } onLogin(); } catch (x) { setError(x.message); } finally { setBusy(false); } }}>
+    <HostedGate title="Set the admin password" copy="No password was configured at deploy time. Choose one here — it is hashed on the server and never shown again." submitLabel="Set password" busyLabel="Saving…" error={error} busy={busy} onSubmit={async (e) => { e.preventDefault(); if (busy) return; setSubmitted(true); setError(''); if (!password || password.length < 12) { passwordRef.current && passwordRef.current.focus(); return; } if (!confirm || password !== confirm) { confirmRef.current && confirmRef.current.focus(); return; } setBusy(true); try { const r = await fetch('/admin/setup', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', ...(setupToken.trim() ? { 'X-Fetchira-Setup-Token': setupToken.trim() } : {}) }, body: JSON.stringify({ password, remember }) }); if (!r.ok) { const msg = (await r.text()) || 'setup failed'; if (msg.includes('12')) { setTouched((t) => ({ ...t, password: true })); passwordRef.current && passwordRef.current.focus(); } else { setError(msg === 'admin password already set' ? 'Password already set. Reload the page to sign in.' : msg); } return; } onLogin(); } catch (x) { setError(x.message); } finally { setBusy(false); } }}>
       <PasswordField id="setup-password" label="NEW PASSWORD" value={password} onChange={(e) => setPassword(e.target.value)} onBlur={() => setTouched((t) => ({ ...t, password: true }))} autoFocus autoComplete="new-password" error={passwordError} hint={passwordError ? '' : passwordHint} inputRef={passwordRef} />
       <PasswordField id="setup-confirm" label="CONFIRM" value={confirm} onChange={(e) => setConfirm(e.target.value)} onBlur={() => setTouched((t) => ({ ...t, confirm: true }))} autoComplete="new-password" error={confirmError} inputRef={confirmRef} />
+      <PasswordField id="setup-token" label="SETUP TOKEN" value={setupToken} onChange={(e) => setSetupToken(e.target.value)} autoComplete="one-time-code" hint="From the server startup log; leave blank only on a private server without OAuth" secretName="setup token" />
       <RememberMe checked={remember} onChange={setRemember} />
     </HostedGate>
   );

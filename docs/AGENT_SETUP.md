@@ -20,9 +20,7 @@ release at startup. Choose one route per client and preserve unrelated settings.
 | Other supported clients | `npx -y fetchira@latest install --mcp --agents detected` |
 
 Codex can also add this checkout with `codex plugin marketplace add /absolute/path/to/fetchira`
-and install through the Plugins Directory. Before the next release, Claude Code must
-add the local checkout marketplace and Gemini CLI must install `distribution/gemini`
-from that checkout. Published repository installs require the new manifests to land first.
+and install through the Plugins Directory.
 
 OpenCode: `opencode mcp add fetchira -- npx -y fetchira@latest serve`.
 
@@ -89,6 +87,10 @@ See [the verification checklist](../llms-install.md#verify) for client list comm
 Image tools appear only after a supporting web provider is logged in and enabled.
 
 ## 5. Connect a team to a host
+
+For an API-only host with HTTPS and OAuth, start with [Self-host with Caddy](self-host.md).
+Claude and ChatGPT can connect directly to that server through OAuth; other clients can
+use the native bridge below with a scoped key.
 
 The administrator configures providers on the host and follows [hosted deployment](hosted.md) for persistent state, master key, private admin setup, and HTTPS. In the host's service configuration environment:
 

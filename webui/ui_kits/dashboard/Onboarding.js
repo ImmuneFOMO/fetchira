@@ -421,15 +421,15 @@ function TrySearch() {
   }, /*#__PURE__*/React.createElement(Badge, {
     tone: "ok",
     variant: "soft"
-  }, "200"), "routed via ", /*#__PURE__*/React.createElement("b", {
+  }, "200"), res.provider && /*#__PURE__*/React.createElement(React.Fragment, null, "routed via ", /*#__PURE__*/React.createElement("b", {
     style: {
       color: 'var(--lime-500)'
     }
-  }, res.provider || 'router'), res.label && /*#__PURE__*/React.createElement("span", {
+  }, res.provider)), res.label && /*#__PURE__*/React.createElement("span", {
     style: {
       color: 'var(--text-faint)'
     }
-  }, "(", res.label, ")"), "\xB7 ", res.latencyMs, "ms"), /*#__PURE__*/React.createElement("pre", {
+  }, "(", res.label, ")"), Number.isFinite(res.latencyMs) && /*#__PURE__*/React.createElement(React.Fragment, null, "\xB7 ", res.latencyMs, "ms")), /*#__PURE__*/React.createElement("pre", {
     style: {
       margin: 0,
       maxHeight: 220,
@@ -651,6 +651,7 @@ function HostedOnboarding({
   const [connectionReady, setConnectionReady] = React.useState(false);
   const [checkingConnection, setCheckingConnection] = React.useState(false);
   const catalog = obCatalog();
+  const keys = ['keenable', ...OB_ORDER].map(id => catalog.find(p => p.id === id && !p.web)).filter(Boolean).slice(0, 4);
   const accounts = window.FX.accounts || [];
   const endpoint = `${location.origin}/mcp`;
   const createKey = async () => {
@@ -750,14 +751,27 @@ function HostedOnboarding({
       color: 'var(--text-hi)',
       marginBottom: 6
     }
-  }, "Connect this server to your local Fetchira"), /*#__PURE__*/React.createElement("div", {
+  }, "Set up this server"), /*#__PURE__*/React.createElement("div", {
     style: {
       fontFamily: 'var(--font-ui)',
       fontSize: 14,
       color: 'var(--text-mid)',
       lineHeight: 1.55
     }
-  }, "Create a scoped API key, configure your local CLI, then add provider credentials here. Browser sessions are captured on your computer and encrypted before upload."), /*#__PURE__*/React.createElement(SectionLabel, null, "1 \xB7 connect your local cli"), /*#__PURE__*/React.createElement(Card, {
+  }, "Connect Keenable without an API key, or add a provider key, then try a search here. Claude and ChatGPT can connect through OAuth. A local CLI connection is optional and lets you upload browser sessions."), /*#__PURE__*/React.createElement(SectionLabel, null, "API and keyless providers"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'grid',
+      gap: 12
+    }
+  }, keys.map(p => /*#__PURE__*/React.createElement(KeyProviderCard, {
+    key: p.id,
+    p: p,
+    onOpenModal: setModalProv
+  }))), accounts.length > 0 && /*#__PURE__*/React.createElement("div", {
+    style: {
+      marginTop: 22
+    }
+  }, /*#__PURE__*/React.createElement(TrySearch, null)), /*#__PURE__*/React.createElement(SectionLabel, null, "optional \xB7 local CLI for browser sessions"), /*#__PURE__*/React.createElement(Card, {
     pad: 16,
     style: {
       display: 'grid',
@@ -768,7 +782,7 @@ function HostedOnboarding({
       color: 'var(--text-lo)',
       fontSize: 12
     }
-  }, "The CLI checks the server protocol and schema before every MCP connection."), /*#__PURE__*/React.createElement("div", {
+  }, "Connect your local CLI before uploading browser sessions. API providers and OAuth connectors work without this step."), /*#__PURE__*/React.createElement("div", {
     className: "secret-row"
   }, /*#__PURE__*/React.createElement("code", null, endpoint), /*#__PURE__*/React.createElement(Button, {
     variant: "secondary",
@@ -797,7 +811,7 @@ function HostedOnboarding({
       color: 'var(--text-faint)',
       font: '11px var(--font-mono)'
     }
-  }, key ? 'Choose Connect to a server, then enter the endpoint and API key shown here. Setup verifies access before saving.' : 'Generate an API key below to begin setup.')), commandCopied && /*#__PURE__*/React.createElement("div", {
+  }, key ? 'Choose Connect to a server, then enter the endpoint and API key shown here. Setup verifies access before saving.' : 'Generate an API key below to connect your local CLI.')), commandCopied && /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'grid',
       gap: 8,
@@ -842,7 +856,7 @@ function HostedOnboarding({
       color: 'var(--red-500)',
       font: '12px var(--font-mono)'
     }
-  }, error)), connectionReady ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(SectionLabel, null, "2 \xB7 add providers"), /*#__PURE__*/React.createElement("div", {
+  }, error)), connectionReady ? /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(SectionLabel, null, "browser-session providers"), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'grid',
       gap: 12
@@ -851,16 +865,7 @@ function HostedOnboarding({
     key: p.id,
     p: p,
     onOpenModal: setModalProv
-  }))), catalog.filter(p => !p.web).length > 0 && /*#__PURE__*/React.createElement(React.Fragment, null, /*#__PURE__*/React.createElement(SectionLabel, null, "api-key providers"), /*#__PURE__*/React.createElement("div", {
-    style: {
-      display: 'grid',
-      gap: 12
-    }
-  }, catalog.filter(p => !p.web).slice(0, 3).map(p => /*#__PURE__*/React.createElement(KeyProviderCard, {
-    key: p.id,
-    p: p,
-    onOpenModal: setModalProv
-  }))))) : /*#__PURE__*/React.createElement(Card, {
+  })))) : /*#__PURE__*/React.createElement(Card, {
     pad: 16,
     style: {
       marginTop: 22,
@@ -871,7 +876,7 @@ function HostedOnboarding({
       color: 'var(--text-mid)',
       fontSize: 13
     }
-  }, "Finish the local setup and run ", /*#__PURE__*/React.createElement("code", null, "fetchira remote check"), ". Provider login unlocks after this server confirms the connection.")), /*#__PURE__*/React.createElement("div", {
+  }, "To add browser sessions, finish the local CLI setup and run ", /*#__PURE__*/React.createElement("code", null, "fetchira remote check"), ". Browser login unlocks after this server confirms the connection.")), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       justifyContent: 'space-between',
@@ -885,10 +890,9 @@ function HostedOnboarding({
       color: accounts.length ? 'var(--lime-500)' : 'var(--text-faint)',
       font: '12px var(--font-mono)'
     }
-  }, accounts.length ? `${accounts.length} provider${accounts.length === 1 ? '' : 's'} connected` : connectionReady ? 'ready for provider setup' : 'waiting for local connection'), /*#__PURE__*/React.createElement(Button, {
+  }, accounts.length ? `${accounts.length} provider${accounts.length === 1 ? '' : 's'} connected` : 'add providers now or from the dashboard'), /*#__PURE__*/React.createElement(Button, {
     variant: "primary",
-    onClick: onDone,
-    disabled: !connectionReady
+    onClick: onDone
   }, "Open dashboard \u2192")), modalProv && /*#__PURE__*/React.createElement(window.AddAccountModal, {
     initialProvider: modalProv,
     onClose: () => {

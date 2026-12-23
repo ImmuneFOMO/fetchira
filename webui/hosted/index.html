@@ -240,7 +240,8 @@ function PasswordField({
   error,
   hint,
   autoComplete,
-  inputRef
+  inputRef,
+  secretName = 'password'
 }) {
   const [show, setShow] = React.useState(false);
   const hintId = `${id}-hint`;
@@ -280,7 +281,7 @@ function PasswordField({
     })
   }), /*#__PURE__*/React.createElement("button", {
     type: "button",
-    "aria-label": show ? 'Hide password' : 'Show password',
+    "aria-label": show ? `Hide ${secretName}` : `Show ${secretName}`,
     onClick: () => setShow(s => !s),
     style: {
       position: 'absolute',
@@ -442,6 +443,7 @@ function HostedSetup({
   onLogin
 }) {
   const [password, setPassword] = React.useState('');
+  const [setupToken, setSetupToken] = React.useState('');
   const [confirm, setConfirm] = React.useState('');
   const [touched, setTouched] = React.useState({
     password: false,
@@ -482,9 +484,11 @@ function HostedSetup({
         const r = await fetch('/admin/setup', {
           method: 'POST',
           credentials: 'same-origin',
-          headers: {
+          headers: _objectSpread({
             'content-type': 'application/json'
-          },
+          }, setupToken.trim() ? {
+            'X-Fetchira-Setup-Token': setupToken.trim()
+          } : {}),
           body: JSON.stringify({
             password,
             remember
@@ -533,6 +537,14 @@ function HostedSetup({
     autoComplete: "new-password",
     error: confirmError,
     inputRef: confirmRef
+  }), /*#__PURE__*/React.createElement(PasswordField, {
+    id: "setup-token",
+    label: "SETUP TOKEN",
+    value: setupToken,
+    onChange: e => setSetupToken(e.target.value),
+    autoComplete: "one-time-code",
+    hint: "From the server startup log; leave blank only on a private server without OAuth",
+    secretName: "setup token"
   }), /*#__PURE__*/React.createElement(RememberMe, {
     checked: remember,
     onChange: setRemember

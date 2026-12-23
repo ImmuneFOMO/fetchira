@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Check published client installs and one keyless MCP call without user credentials."""
+"""Check pinned npm/client installs and one keyless MCP call in a temporary HOME."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -8,8 +9,17 @@ import shutil
 import subprocess
 import tempfile
 import time
+import tomllib
 
-clients = {name: shutil.which(name) for name in ("claude", "codex", "gemini", "cursor-agent", "opencode")}
+repo = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--version', default=tomllib.loads((repo / 'Cargo.toml').read_text())['package']['version'])
+parser.add_argument('--clients', nargs='+', choices=['claude', 'codex', 'gemini', 'cursor-agent', 'opencode', 'agy'])
+parser.add_argument('--local-bundles', action='store_true', help='Install checkout bundles instead of GitHub releases')
+args = parser.parse_args()
+package = f'fetchira@{args.version}'
+clients = {name: shutil.which(name) for name in
+           (args.clients or ['claude', 'codex', 'gemini', 'cursor-agent', 'opencode', 'agy'])}
 failed = False
 with tempfile.TemporaryDirectory(prefix="fetchira-install-") as tmp:
     root = Path(tmp)
@@ -27,7 +37,12 @@ with tempfile.TemporaryDirectory(prefix="fetchira-install-") as tmp:
            "FETCHIRA_DISABLE": "chatgpt_web,gemini_web,grok_web,create_image"}
     Path(env["CODEX_HOME"]).mkdir()
     assert shutil.which("fetchira", path=env["PATH"]) is None
-    server = {"command": "npx", "args": ["-y", "fetchira@latest", "serve"],
+    version = subprocess.run(['npx', '-y', package, '--version'], cwd=tmp, env=env,
+                             capture_output=True, text=True, check=True, timeout=180)
+    assert version.stdout.strip() == f'fetchira {args.version}', version.stdout + version.stderr
+    assert not (root / '.local/bin/fetchira').exists(), 'pinned npx must use its versioned cache'
+    print(f'PASS pinned npm launch: {version.stdout.strip()}', flush=True)
+    server = {"command": "npx", "args": ["-y", package, "serve"],
               "env": {"FETCHIRA_DISABLE": env["FETCHIRA_DISABLE"]}}
 
     def run(name, *args, expect=None):
@@ -46,32 +61,45 @@ with tempfile.TemporaryDirectory(prefix="fetchira-install-") as tmp:
             failed = True
             return False
 
-    if clients["claude"]:
-        run("claude", "plugin", "marketplace", "add", "ImmuneFOMO/fetchira")
+    if clients.get("claude"):
+        source = str(repo) if args.local_bundles else 'ImmuneFOMO/fetchira'
+        run("claude", "plugin", "marketplace", "add", source)
         run("claude", "plugin", "install", "fetchira@fetchira")
         run("claude", "mcp", "list", expect="connected")
-    if clients["codex"]:
-        run("codex", "mcp", "add", "fetchira", "--", "npx", "-y", "fetchira@latest", "serve")
+    if clients.get("codex"):
+        run("codex", "mcp", "add", "fetchira", "--", "npx", "-y", package, "serve")
         run("codex", "mcp", "list", expect="fetchira")
-    if clients["gemini"]:
-        run("gemini", "extensions", "install", "https://github.com/ImmuneFOMO/fetchira", "--consent")
+    if clients.get("gemini"):
+        source = str(repo / 'distribution/gemini') if args.local_bundles else 'https://github.com/ImmuneFOMO/fetchira'
+        if run("gemini", "extensions", "install", source, "--consent"):
+            installed = root / '.gemini/extensions/fetchira'
+            manifest = json.loads((installed / 'gemini-extension.json').read_text())
+            assert manifest['version'] == args.version, manifest
+            assert manifest['contextFileName'] == 'FETCHIRA.md', manifest
+            assert manifest['mcpServers']['fetchira']['args'] == server['args'], manifest
+            assert not (installed / 'skills').exists(), 'expected focused extension, not repository fallback'
+            print('PASS Gemini focused extension layout and release pin', flush=True)
         run("gemini", "mcp", "list", expect="connected")
-    if clients["cursor-agent"]:
+    if clients.get("cursor-agent"):
         config = root / ".cursor/mcp.json"
         config.parent.mkdir()
         config.write_text(json.dumps({"mcpServers": {"fetchira": server}}))
         run("cursor-agent", "mcp", "enable", "fetchira")
         run("cursor-agent", "mcp", "list", expect="ready")
         run("cursor-agent", "mcp", "list-tools", "fetchira")
-    if clients["opencode"]:
+    if clients.get("opencode"):
         run("opencode", "--version")
-        run("opencode", "mcp", "add", "fetchira", "--", "npx", "-y", "fetchira@latest", "serve")
+        run("opencode", "mcp", "add", "fetchira", "--", "npx", "-y", package, "serve")
         run("opencode", "mcp", "list", expect="connected")
+    if clients.get("agy"):
+        run("agy", "plugin", "validate", str(repo / 'integrations/antigravity'), '--strict')
+        run("agy", "plugin", "install", str(repo / 'integrations/antigravity'))
+        run("agy", "plugin", "list", expect='fetchira')
     for name, executable in clients.items():
         if not executable:
             print(f"SKIP {name}: executable not installed")
 
-    proc = subprocess.Popen(["npx", "-y", "fetchira@latest", "serve"], cwd=tmp, env=env,
+    proc = subprocess.Popen(["npx", "-y", package, "serve"], cwd=tmp, env=env,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     pending = b""
 
@@ -102,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix="fetchira-install-") as tmp:
         proc.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         proc.stdin.flush()
         tools = request(2, "tools/list", {})
-        assert {"search", "read", "usage"} <= {tool["name"] for tool in tools["tools"]}
+        assert {"search", "read", "deep_research", "browser", "usage"} == {tool["name"] for tool in tools["tools"]}
         reply = request(3, "tools/call", {"name": "search", "arguments": {
             "query": "Rust programming language", "provider": "keenable", "max_results": 1}})
         assert not reply.get("isError"), reply

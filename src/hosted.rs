@@ -3,7 +3,6 @@
 //! authentication and quota middleware are layered here as the hosted control plane grows.
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha256};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{collections::HashMap, sync::Arc};
@@ -1747,19 +1746,15 @@ fn admin_hash(home: &Path) -> Option<String> {
 
 fn write_bootstrap_hash(home: &Path, hash: &str) -> std::io::Result<()> {
     let path = home.join("admin-password");
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&path)?;
-    file.write_all(hash.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = file.metadata()?.permissions();
-        perms.set_mode(0o600);
-        file.set_permissions(perms)?;
+    // An empty file is an interrupted setup; one that can't be read may still hold a password.
+    let taken = match std::fs::read_to_string(&path) {
+        Ok(raw) => nonempty_hash(raw).is_some(),
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if taken {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
     }
-    Ok(())
+    config::write_atomic(&path, hash, true).map_err(std::io::Error::other)
 }
 
 async fn issue_admin_session(st: &HostedState, audit: &'static str, remember: bool) -> Response {
@@ -1804,9 +1799,6 @@ async fn admin_setup(
     if st.identity.is_some() {
         return (StatusCode::UNAUTHORIZED, "invalid credentials").into_response();
     }
-    if admin_hash(&st.home).is_some() {
-        return (StatusCode::CONFLICT, "admin password already set").into_response();
-    }
     if req.password.len() < 12 {
         return (
             StatusCode::BAD_REQUEST,
@@ -1814,12 +1806,15 @@ async fn admin_setup(
         )
             .into_response();
     }
+    let mut token = st.setup_token.lock().await;
+    if admin_hash(&st.home).is_some() {
+        return (StatusCode::CONFLICT, "admin password already set").into_response();
+    }
     if st.oauth.is_some() {
         let supplied = headers
             .get("x-fetchira-setup-token")
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        let mut token = st.setup_token.lock().await;
         if !token
             .as_ref()
             .is_some_and(|expected| auth::constant_time_eq(expected, &auth::hash_key(supplied)))
@@ -1830,14 +1825,20 @@ async fn admin_setup(
             )
                 .into_response();
         }
-        *token = None;
     }
-    let hash = match auth::hash_password(&req.password) {
-        Ok(h) => h,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    let hash = match tokio::task::spawn_blocking(move || auth::hash_password(&req.password)).await {
+        Ok(Ok(h)) => h,
+        Ok(Err(e)) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(_) => {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "password hashing failed").into_response()
+        }
     };
     match write_bootstrap_hash(&st.home, &hash) {
-        Ok(()) => issue_admin_session(&st, "setup", req.remember).await,
+        Ok(()) => {
+            *token = None;
+            drop(token);
+            issue_admin_session(&st, "setup", req.remember).await
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             (StatusCode::CONFLICT, "admin password already set").into_response()
         }
@@ -4435,6 +4436,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_admin_password_file_allows_one_setup() {
+        if env_admin_hash().is_some() {
+            return;
+        }
+        let home = unique_home("empty_admin_hash");
+        let path = home.join("admin-password");
+        std::fs::write(&path, "").unwrap();
+        let mut st = test_state(fresh_store("empty_admin_hash").await);
+        st.home = home.clone();
+        let setup = |password: &str| {
+            admin_setup(
+                State(st.clone()),
+                Default::default(),
+                Json(LoginRequest {
+                    password: password.into(),
+                    remember: false,
+                }),
+            )
+        };
+        let (a, b) = tokio::join!(setup("first password"), setup("second password"));
+        let mut codes = [a.status(), b.status()];
+        codes.sort();
+        assert_eq!(codes, [StatusCode::OK, StatusCode::CONFLICT]);
+        assert!(stored_admin_hash(&home).is_some());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        std::fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            write_bootstrap_hash(&home, "other").unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
     async fn first_visit_sets_admin_password() {
         if env_admin_hash().is_some() {
             return;
@@ -4720,6 +4760,17 @@ proxy = "http://127.0.0.1:9"
             assert_eq!(response.status(), StatusCode::FORBIDDEN);
             assert!(stored_admin_hash(&home).is_none());
         }
+        std::fs::remove_dir_all(&home).unwrap();
+        let response = client
+            .post(&url)
+            .header("x-fetchira-setup-token", "test-setup-token")
+            .json(&json!({"password":"bootstrap-password"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(st.setup_token.lock().await.is_some());
+        std::fs::create_dir_all(&home).unwrap();
         let response = client
             .post(&url)
             .header("x-fetchira-setup-token", "test-setup-token")

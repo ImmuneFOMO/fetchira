@@ -175,9 +175,9 @@ function TrySearch() {
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-mid)' }}>
             <Badge tone="ok" variant="soft">200</Badge>
-            routed via <b style={{ color: 'var(--lime-500)' }}>{res.provider || 'router'}</b>
+            {res.provider && <>routed via <b style={{ color: 'var(--lime-500)' }}>{res.provider}</b></>}
             {res.label && <span style={{ color: 'var(--text-faint)' }}>({res.label})</span>}
-            · {res.latencyMs}ms
+            {Number.isFinite(res.latencyMs) && <>· {res.latencyMs}ms</>}
           </div>
           <pre style={{ margin: 0, maxHeight: 220, overflowY: 'auto', whiteSpace: 'pre-wrap', wordBreak: 'break-word', fontFamily: 'var(--font-mono)', fontSize: 11.5, lineHeight: 1.5, color: 'var(--text-mid)', background: 'var(--surface-sunken, rgba(255,255,255,0.03))', border: '1px solid var(--border-hairline)', borderRadius: 'var(--r-sm)', padding: '10px 12px' }}>{res.text}</pre>
         </div>
@@ -283,6 +283,7 @@ function HostedOnboarding({ onDone }) {
   const [connectionReady, setConnectionReady] = React.useState(false);
   const [checkingConnection, setCheckingConnection] = React.useState(false);
   const catalog = obCatalog();
+  const keys = ['keenable', ...OB_ORDER].map((id) => catalog.find((p) => p.id === id && !p.web)).filter(Boolean).slice(0, 4);
   const accounts = window.FX.accounts || [];
   const endpoint = `${location.origin}/mcp`;
   const createKey = async () => {
@@ -329,20 +330,23 @@ function HostedOnboarding({ onDone }) {
       <span style={{ fontFamily: 'var(--font-display)', fontSize: 24, fontWeight: 600, color: 'var(--text-hi)' }}>fetchira</span>
       <Badge tone="accent" variant="outline">hosted setup</Badge>
     </div>
-    <div style={{ fontFamily: 'var(--font-display)', fontSize: 20, fontWeight: 600, color: 'var(--text-hi)', marginBottom: 6 }}>Connect this server to your local Fetchira</div>
-    <div style={{ fontFamily: 'var(--font-ui)', fontSize: 14, color: 'var(--text-mid)', lineHeight: 1.55 }}>Create a scoped API key, configure your local CLI, then add provider credentials here. Browser sessions are captured on your computer and encrypted before upload.</div>
-    <SectionLabel>1 · connect your local cli</SectionLabel>
+    <div style={{ fontFamily: 'var(--font-display)', fontSize: 20, fontWeight: 600, color: 'var(--text-hi)', marginBottom: 6 }}>Set up this server</div>
+    <div style={{ fontFamily: 'var(--font-ui)', fontSize: 14, color: 'var(--text-mid)', lineHeight: 1.55 }}>Connect Keenable without an API key, or add a provider key, then try a search here. Claude and ChatGPT can connect through OAuth. A local CLI connection is optional and lets you upload browser sessions.</div>
+    <SectionLabel>API and keyless providers</SectionLabel>
+    <div style={{ display: 'grid', gap: 12 }}>{keys.map((p) => <KeyProviderCard key={p.id} p={p} onOpenModal={setModalProv} />)}</div>
+    {accounts.length > 0 && <div style={{ marginTop: 22 }}><TrySearch /></div>}
+    <SectionLabel>optional · local CLI for browser sessions</SectionLabel>
     <Card pad={16} style={{ display: 'grid', gap: 12 }}>
-      <div style={{ color: 'var(--text-lo)', fontSize: 12 }}>The CLI checks the server protocol and schema before every MCP connection.</div>
+      <div style={{ color: 'var(--text-lo)', fontSize: 12 }}>Connect your local CLI before uploading browser sessions. API providers and OAuth connectors work without this step.</div>
       <div className="secret-row"><code>{endpoint}</code><Button variant="secondary" size="sm" onClick={() => copy(endpoint)}>Copy endpoint</Button></div>
-      <div style={{ display: 'grid', gap: 8 }}><div style={{ color: 'var(--text-faint)', font: '600 10px var(--font-mono)', letterSpacing: '.1em' }}>RUN THIS LOCALLY</div><div className="secret-row"><code>{command}</code><Button variant="secondary" size="sm" disabled={!key} onClick={() => copy(command, 'setup')}>{commandCopied ? 'Copied' : 'Copy command'}</Button></div><span style={{ color: 'var(--text-faint)', font: '11px var(--font-mono)' }}>{key ? 'Choose Connect to a server, then enter the endpoint and API key shown here. Setup verifies access before saving.' : 'Generate an API key below to begin setup.'}</span></div>
+      <div style={{ display: 'grid', gap: 8 }}><div style={{ color: 'var(--text-faint)', font: '600 10px var(--font-mono)', letterSpacing: '.1em' }}>RUN THIS LOCALLY</div><div className="secret-row"><code>{command}</code><Button variant="secondary" size="sm" disabled={!key} onClick={() => copy(command, 'setup')}>{commandCopied ? 'Copied' : 'Copy command'}</Button></div><span style={{ color: 'var(--text-faint)', font: '11px var(--font-mono)' }}>{key ? 'Choose Connect to a server, then enter the endpoint and API key shown here. Setup verifies access before saving.' : 'Generate an API key below to connect your local CLI.'}</span></div>
       {commandCopied && <div style={{ display: 'grid', gap: 8, padding: '12px 0 0', borderTop: '1px solid var(--border-faint)' }}><div style={{ color: 'var(--lime-500)', font: '600 10px var(--font-mono)', letterSpacing: '.1em' }}>VERIFY CONNECTION</div><div style={{ color: 'var(--text-mid)', fontSize: 12 }}>After the setup command finishes, copy and paste this command into the same terminal:</div><div className="secret-row"><code>{checkCommand}</code><Button variant="secondary" size="sm" onClick={() => copy(checkCommand)}>Copy check command</Button></div><Button variant="ghost" size="sm" onClick={checkNow} disabled={checkingConnection}>{checkingConnection ? 'Checking…' : connectionReady ? 'Connected ✓' : 'Check connection'}</Button></div>}
       {key && <div className="secret-row"><code>{key}</code><Button variant="secondary" size="sm" onClick={() => copy(key)}>Copy API key</Button></div>}
       {!key && <Button variant="primary" onClick={createKey} disabled={busy}>{busy ? 'Generating…' : 'Generate API key'}</Button>}
       {error && <div role="alert" style={{ color: 'var(--red-500)', font: '12px var(--font-mono)' }}>{error}</div>}
     </Card>
-    {connectionReady ? <><SectionLabel>2 · add providers</SectionLabel><div style={{ display: 'grid', gap: 12 }}>{catalog.filter((p) => p.web).map((p) => <WebProviderCard key={p.id} p={p} onOpenModal={setModalProv} />)}</div>{catalog.filter((p) => !p.web).length > 0 && <><SectionLabel>api-key providers</SectionLabel><div style={{ display: 'grid', gap: 12 }}>{catalog.filter((p) => !p.web).slice(0, 3).map((p) => <KeyProviderCard key={p.id} p={p} onOpenModal={setModalProv} />)}</div></>}</> : <Card pad={16} style={{ marginTop: 22, borderStyle: 'dashed' }}><div style={{ color: 'var(--text-mid)', fontSize: 13 }}>Finish the local setup and run <code>fetchira remote check</code>. Provider login unlocks after this server confirms the connection.</div></Card>}
-    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 28, paddingTop: 16, borderTop: '1px solid var(--border-faint)' }}><span style={{ color: accounts.length ? 'var(--lime-500)' : 'var(--text-faint)', font: '12px var(--font-mono)' }}>{accounts.length ? `${accounts.length} provider${accounts.length === 1 ? '' : 's'} connected` : connectionReady ? 'ready for provider setup' : 'waiting for local connection'}</span><Button variant="primary" onClick={onDone} disabled={!connectionReady}>Open dashboard →</Button></div>
+    {connectionReady ? <><SectionLabel>browser-session providers</SectionLabel><div style={{ display: 'grid', gap: 12 }}>{catalog.filter((p) => p.web).map((p) => <WebProviderCard key={p.id} p={p} onOpenModal={setModalProv} />)}</div></> : <Card pad={16} style={{ marginTop: 22, borderStyle: 'dashed' }}><div style={{ color: 'var(--text-mid)', fontSize: 13 }}>To add browser sessions, finish the local CLI setup and run <code>fetchira remote check</code>. Browser login unlocks after this server confirms the connection.</div></Card>}
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 28, paddingTop: 16, borderTop: '1px solid var(--border-faint)' }}><span style={{ color: accounts.length ? 'var(--lime-500)' : 'var(--text-faint)', font: '12px var(--font-mono)' }}>{accounts.length ? `${accounts.length} provider${accounts.length === 1 ? '' : 's'} connected` : 'add providers now or from the dashboard'}</span><Button variant="primary" onClick={onDone}>Open dashboard →</Button></div>
     {modalProv && <window.AddAccountModal initialProvider={modalProv} onClose={() => { setModalProv(null); if (window.fxRefresh) window.fxRefresh(); }} />}
   </div>;
 }

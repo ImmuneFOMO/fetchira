@@ -2,6 +2,9 @@
 
 [Home](../README.md) · [Local setup](setup.md) · [CLI](cli.md) · [Configuration](configuration.md)
 
+For an API-only deployment with HTTPS and OAuth, use [Self-host with Caddy](self-host.md).
+The full Compose image below also includes Chrome for browser-backed providers.
+
 Hosted mode runs the same router and MCP tools as local stdio, but exposes them at one private HTTPS endpoint. The `/mcp` endpoint is stateless: it issues no `Mcp-Session-Id`, and GET/DELETE return 405. POST responses use SSE with 15-second keep-alives for long calls; disconnecting cancels the call except hosted deep research. rmcp currently ignores stateless cancellation notifications, so close the connection to cancel. Tool-list changes are fetched with `tools/list`.
 
 Hosted `deep_research` waits up to 45 seconds, then returns a `session` job token. Call `deep_research` again with that token to wait for the result. Jobs continue after disconnects and hold their concurrency permits until completion; each key may run at most two jobs (its configured concurrency limit also applies). Polls remain available when that key's slots are occupied. Provider plan/approval sessions still work: a finished job returns the provider's session for the next step. Local stdio and CLI research remain blocking; the local hosted bridge and remote CLI poll jobs internally.
@@ -220,9 +223,10 @@ API-key authentication keeps its existing behavior. In Compose, pass the variabl
 Setting `FETCHIRA_PUBLIC_URL` turns on OAuth. Before exposing the server, pre-seed an
 admin password hash using `FETCHIRA_ADMIN_PASSWORD`, `FETCHIRA_ADMIN_PASSWORD_FILE`, or
 `admin-password` in the Fetchira home. If no password is configured, startup prints a
-one-time setup token to stderr. Supply it as `X-Fetchira-Setup-Token` on `POST /admin/setup`
-with JSON `{"password":"your-new-password"}`. Requests without the token are refused;
-a successful token check consumes it. Restart to get another token if setup was interrupted.
+one-time setup token to stderr. Paste it into the **Setup token** field at `/admin`, or send it
+as `X-Fetchira-Setup-Token` on `POST /admin/setup` with JSON `{"password":"your-new-password"}`.
+Requests without the token are refused. The token is consumed only once the password hash is
+written; if setup fails, retry with the same token. Each restart prints a new token.
 Keep startup logs private. OAuth-off local bootstrap keeps its existing behavior.
 
 Your reverse proxy must pass `/mcp`, `/oauth/*` and `/.well-known/*` unchanged, forward

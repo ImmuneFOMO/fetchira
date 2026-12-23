@@ -87,6 +87,7 @@ with `fetchira remote set URL --key KEY` and use the host's subscriptions and qu
 | Search, research, generate images, or continue a session from a shell | [CLI](docs/cli.md) |
 | Manage accounts, quotas, proxies, or troubleshoot a failure | [Configuration](docs/configuration.md) |
 | Share one private server through CLI or MCP | [Hosted deployment](docs/hosted.md) |
+| Run an API-only server with HTTPS and OAuth | [Self-host with Caddy](docs/self-host.md) |
 | Connect from claude.ai or ChatGPT without a listing | [Web connector guide](docs/claude-and-chatgpt.md) |
 | Build, test, contribute, or release | [Contributing](CONTRIBUTING.md) · [Releasing](docs/releasing.md) |
 
@@ -103,6 +104,7 @@ fetchira remote check
 
 CLI and MCP both use the configured server; generated images and PDFs are saved on your
 computer. Laptop file attachments require local mode through either interface.
-See [hosted deployment](docs/hosted.md) to run your own server.
+Run your own API-only server with [HTTPS and OAuth](docs/self-host.md), or use the
+[full browser-enabled deployment](docs/hosted.md).
 
 [Apache-2.0 license](LICENSE) · [Report a security issue](SECURITY.md)
