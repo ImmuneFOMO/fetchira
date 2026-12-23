@@ -369,6 +369,47 @@ async fn missing_config_runs_on_builtin_accounts() {
 }
 
 #[test]
+fn concurrent_commands_keep_each_others_config_edits() {
+    let home = std::env::temp_dir().join(format!("fetchira_writers_{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let toml = home.join("fetchira.toml");
+    for _ in 0..5 {
+        std::fs::write(
+            &toml,
+            "[priority]\nsearch = [\"exa\"]\nread = [\"jina\"]\nimage = [\"grok_web\"]\n\
+             [[account]]\nprovider = \"jina\"\nlabel = \"one\"\n",
+        )
+        .unwrap();
+        let writers: Vec<_> = [
+            ["priority", "search", "reset"],
+            ["priority", "read", "reset"],
+            ["priority", "image", "reset"],
+            ["proxy", "one", "pool"],
+        ]
+        .iter()
+        .map(|args| {
+            Command::new(env!("CARGO_BIN_EXE_fetchira"))
+                .args(args)
+                .env("FETCHIRA_HOME", &home)
+                .env("HOME", &home)
+                .env("RUST_LOG", "off")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+        for mut writer in writers {
+            assert!(writer.wait().unwrap().success());
+        }
+        let saved = std::fs::read_to_string(&toml).unwrap();
+        assert!(!saved.contains("[priority]"), "{saved}");
+        assert!(saved.contains("proxy = \"pool\""), "{saved}");
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn disable_refuses_a_remote_endpoint() {
     let home = std::env::temp_dir().join(format!(
         "fetchira_remote_off_{}_{}",

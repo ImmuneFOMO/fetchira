@@ -164,7 +164,7 @@ pub fn alive(pid: u32) -> bool {
 pub const UPDATING: &str =
     "Fetchira is updating. Reconnect the Fetchira MCP server in your coding tool and retry.";
 
-fn lock_file(home: &Path, name: &str) -> std::io::Result<std::fs::File> {
+pub(crate) fn lock_file(home: &Path, name: &str) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]

@@ -1028,6 +1028,10 @@ async fn save_provider_key(st: &HostedState, req: ProviderKeyRequest, replace: b
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     if replace {
+        let lock = match cli::lock_config(&st.home) {
+            Ok(lock) => lock,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
         let mut cfg = match config::load_hosted(&st.home.join("fetchira.toml")) {
             Ok(cfg) => cfg,
             Err(_) => {
@@ -1064,6 +1068,7 @@ async fn save_provider_key(st: &HostedState, req: ProviderKeyRequest, replace: b
                 )
                     .into_response();
             }
+            drop(lock);
             if st.store.clear_credential_cooldowns(&label).await.is_err() {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,

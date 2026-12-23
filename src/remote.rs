@@ -116,6 +116,7 @@ pub async fn verify(cfg: &Config) -> anyhow::Result<String> {
 
 pub fn set(home: &Path, endpoint: String, api_key: Option<String>) -> anyhow::Result<()> {
     let path = home.join("fetchira.toml");
+    let _lock = crate::cli::lock_config(home)?;
     let mut cfg = crate::cli::load_or_builtin(home)?;
     apply_connection(&mut cfg, &endpoint, api_key)?;
     config::save(&cfg, &path)?;
@@ -149,6 +150,7 @@ fn apply_connection(
 
 pub fn disconnect(home: &Path) -> anyhow::Result<()> {
     let path = home.join("fetchira.toml");
+    let _lock = crate::cli::lock_config(home)?;
     let mut cfg = config::load(path.to_str().unwrap_or_default())?;
     cfg.remote = Default::default();
     config::save(&cfg, &path)?;

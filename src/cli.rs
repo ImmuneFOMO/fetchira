@@ -104,6 +104,13 @@ pub fn load_or_builtin(home: &Path) -> anyhow::Result<Config> {
     }
 }
 
+/// Held from load to save, so concurrent commands cannot drop each other's edits.
+pub fn lock_config(home: &Path) -> anyhow::Result<std::fs::File> {
+    let lock = crate::instances::lock_file(home, "config.lock").context("lock fetchira.toml")?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 async fn open_store(home: &Path, cfg: &Config) -> anyhow::Result<Store> {
     Ok(Store::open(&config::resolve_db(home, &cfg.db_path)).await?)
 }
@@ -474,6 +481,7 @@ pub fn add_account(
 ) -> anyhow::Result<String> {
     let proxy = proxy.and_then(|p| parse_proxy_arg(&p));
     validate_proxy(&proxy)?;
+    let _lock = lock_config(home)?;
     let mut cfg = load_or_builtin(home)?;
     let label = match label {
         Some(l) if !l.trim().is_empty() => l.trim().to_string(),
@@ -510,6 +518,7 @@ pub async fn remove(home: &Path, label: Option<String>) -> anyhow::Result<()> {
 
 /// Delete an account (config + its DB rows). Shared by the CLI and the web UI.
 pub async fn remove_account(home: &Path, label: &str) -> anyhow::Result<()> {
+    let lock = lock_config(home)?;
     let mut cfg = load_or_builtin(home)?;
     let before = cfg.accounts.len();
     cfg.accounts.retain(|a| a.label != label);
@@ -517,6 +526,7 @@ pub async fn remove_account(home: &Path, label: &str) -> anyhow::Result<()> {
         bail!("no account labelled '{label}'");
     }
     config::save(&cfg, &cfg_path(home))?;
+    drop(lock);
     open_store(home, &cfg).await?.delete_account(label).await?;
     Ok(())
 }
@@ -531,6 +541,7 @@ pub async fn rename_account(home: &Path, old: &str, new: &str) -> anyhow::Result
     if new == old {
         return Ok(());
     }
+    let lock = lock_config(home)?;
     let mut cfg = load_or_builtin(home)?;
     if !cfg.accounts.iter().any(|a| a.label == old) {
         bail!("no account labelled '{old}'");
@@ -542,6 +553,7 @@ pub async fn rename_account(home: &Path, old: &str, new: &str) -> anyhow::Result
         a.label = new.to_string();
     }
     config::save(&cfg, &cfg_path(home))?;
+    drop(lock);
     open_store(home, &cfg)
         .await?
         .rename_account(old, new)
@@ -574,6 +586,7 @@ fn validate_proxy(proxy: &Option<String>) -> anyhow::Result<()> {
 /// the next call. Shared by the CLI and web UI.
 pub async fn set_proxy(home: &Path, label: &str, proxy: Option<String>) -> anyhow::Result<()> {
     validate_proxy(&proxy)?;
+    let lock = lock_config(home)?;
     let mut cfg = load_or_builtin(home)?;
     let acc = cfg
         .accounts
@@ -582,6 +595,7 @@ pub async fn set_proxy(home: &Path, label: &str, proxy: Option<String>) -> anyho
         .with_context(|| format!("no account labelled '{label}'"))?;
     acc.proxy = proxy;
     config::save(&cfg, &cfg_path(home))?;
+    drop(lock);
     open_store(home, &cfg).await?.clear_proxy(label).await?;
     Ok(())
 }
@@ -620,6 +634,7 @@ pub fn set_priority(home: &Path, cap: Capability, list: Vec<ProviderKind>) -> an
     if let Some(p) = list.iter().find(|p| !p.supports(cap)) {
         bail!("{} does not serve {}", p.as_str(), cap.as_str());
     }
+    let _lock = lock_config(home)?;
     let mut cfg = load_or_builtin(home)?;
     cfg.priority.set(cap, list);
     config::save(&cfg, &cfg_path(home))?;
@@ -1006,6 +1021,7 @@ impl std::fmt::Display for SetupMode {
 }
 
 fn use_local_config(home: &Path) -> anyhow::Result<()> {
+    let _lock = lock_config(home)?;
     let mut cfg = load_or_builtin(home)?;
     if cfg.remote.endpoint.is_some() || cfg.remote.api_key.is_some() {
         cfg.remote = Default::default();
@@ -1099,7 +1115,7 @@ async fn print_status(home: &Path) -> anyhow::Result<()> {
 }
 
 async fn add_flow(home: &Path) -> anyhow::Result<()> {
-    let mut cfg = load_or_builtin(home)?;
+    let cfg = load_or_builtin(home)?;
     let choices: Vec<PChoice> = ProviderKind::all().iter().map(|&k| PChoice(k)).collect();
     let kind = match Select::new("Add which provider? (Esc to cancel)", choices).prompt() {
         Ok(c) => c.0,
@@ -1131,21 +1147,13 @@ async fn add_flow(home: &Path) -> anyhow::Result<()> {
         }
     }
     let proxy = choose_proxy(&cfg).await;
-    if let Err(e) = validate_proxy(&proxy) {
-        pause(&format!("✗ {e}"));
-        return Ok(());
-    }
-    cfg.accounts.push(Account {
-        provider: kind,
-        label: label.clone(),
-        api_key,
-        proxy,
-        quota: None,
-        reset: None,
-        dr_quota: None,
-        dr_reset: None,
-    });
-    config::save(&cfg, &cfg_path(home))?;
+    let label = match add_account(home, kind, Some(&label), api_key, proxy) {
+        Ok(label) => label,
+        Err(e) => {
+            pause(&format!("✗ {e}"));
+            return Ok(());
+        }
+    };
     if kind.is_web()
         && Confirm::new(&format!(
             "Open a browser to log into {} now?",
@@ -1155,7 +1163,7 @@ async fn add_flow(home: &Path) -> anyhow::Result<()> {
         .prompt()
         .unwrap_or(false)
     {
-        do_login(home, &cfg, kind, &label, None).await?;
+        do_login(home, &load_or_builtin(home)?, kind, &label, None).await?;
         pause("");
     } else {
         pause(&format!("✓ added '{label}'"));
@@ -1282,7 +1290,7 @@ async fn login_flow(home: &Path) -> anyhow::Result<()> {
 }
 
 async fn remove_flow(home: &Path) -> anyhow::Result<()> {
-    let mut cfg = load_or_builtin(home)?;
+    let cfg = load_or_builtin(home)?;
     if cfg.accounts.is_empty() {
         pause("Nothing to remove.");
         return Ok(());
@@ -1305,9 +1313,7 @@ async fn remove_flow(home: &Path) -> anyhow::Result<()> {
     {
         return Ok(());
     }
-    cfg.accounts.retain(|a| a.label != label);
-    config::save(&cfg, &cfg_path(home))?;
-    open_store(home, &cfg).await?.delete_account(&label).await?;
+    remove_account(home, &label).await?;
     pause(&format!("✓ removed '{label}'"));
     Ok(())
 }
