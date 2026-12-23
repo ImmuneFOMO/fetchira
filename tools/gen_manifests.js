@@ -73,19 +73,94 @@ for (const file of ['LICENSE', 'logo.png', 'skills/fetchira-mcp/SKILL.md',
 }
 put(`${antigravity}/README.md`, `# ${displayName} for Antigravity\n\n${description}\n\nValidate this folder with \`agy plugin validate ./integrations/antigravity --strict\`. The bundled MCP configuration starts \`${server.command} ${server.args.join(' ')}\` on macOS or Linux with Node.js/npm. Consumer web sessions and image generation are disabled. Keyless providers require no setup; provider API keys inherited from the host are optional. Calls may use provider balances. Local loading and partner listing are separate; the owner must submit the plugin for partner review.\n`);
 const raycast = 'integrations/raycast';
-const raycastPackage = { name, version, title: displayName, description, icon: 'icon.png',
+const raycastPackage = { $schema: 'https://www.raycast.com/schemas/extension.json', name, version, title: displayName, description, icon: 'icon.png',
   author: spec.raycast.author, license: 'MIT', categories: ['Productivity'], platforms: ['macOS'],
-  dependencies: { '@raycast/api': spec.raycast.apiVersion }, ai: { mcp: server } };
+  commands: [{ name: 'search', title: 'Search Web', description: 'Search the web with your configured Fetchira providers.', mode: 'view' }],
+  scripts: { build: 'ray build', dev: 'ray develop', lint: 'ray lint', 'fix-lint': 'ray lint --fix',
+    publish: 'npx @raycast/api@latest publish' },
+  dependencies: { '@raycast/api': spec.raycast.apiVersion },
+  devDependencies: spec.raycast.devDependencies, ai: { mcp: server } };
 json(`${raycast}/package.json`, raycastPackage);
 const raycastLock = JSON.parse(read(`${raycast}/package-lock.json`));
 assert.deepEqual(raycastLock.packages[''].dependencies, raycastPackage.dependencies);
 assert.equal(raycastLock.packages['node_modules/@raycast/api'].version, spec.raycast.apiVersion);
+assert.deepEqual(raycastLock.packages[''].devDependencies, raycastPackage.devDependencies);
+for (const [name, version] of Object.entries(raycastPackage.devDependencies)) {
+  assert.equal(raycastLock.packages[`node_modules/${name}`].version, version);
+}
 raycastLock.name = name;
 raycastLock.version = version;
 Object.assign(raycastLock.packages[''], { name, version });
 json(`${raycast}/package-lock.json`, raycastLock);
 put(`${raycast}/assets/icon.png`, read(spec.icon));
-put(`${raycast}/README.md`, `# ${displayName} for Raycast\n\n${description}\n\nThis MIT-licensed adapter starts the Apache-2.0 Fetchira executable through npm. Requires Node.js/npm on macOS. The MCP profile disables consumer web sessions and image generation. Keyless providers need no configuration; host environment API keys are optional. Provider calls may use paid balances.\n\nReplace OWNER_RAYCAST_HANDLE in distribution/fetchira.json with the owner’s real Raycast Store handle and regenerate before submission. The Raycast account handle in package.json must be confirmed by the owner before Store submission. Store review and testing in Raycast remain manual. No npm publication is needed for this adapter.\n`);
+json(`${raycast}/tsconfig.json`, {
+  include: ['src/**/*', 'raycast-env.d.ts'],
+  compilerOptions: { lib: ['ES2023'], types: ['node'], module: 'commonjs', target: 'ES2022',
+    strict: true, isolatedModules: true, esModuleInterop: true, skipLibCheck: true,
+    forceConsistentCasingInFileNames: true, jsx: 'react-jsx', resolveJsonModule: true },
+});
+put(`${raycast}/eslint.config.js`, `const { defineConfig } = require("eslint/config");
+const raycastConfig = require("@raycast/eslint-config");
+
+module.exports = defineConfig([...raycastConfig]);
+`);
+json(`${raycast}/.prettierrc`, { printWidth: 120, singleQuote: false });
+put(`${raycast}/.gitignore`, `/node_modules
+raycast-env.d.ts
+.raycast-swift-build
+.swiftpm
+compiled_raycast_swift
+compiled_raycast_rust
+.DS_Store
+`);
+put(`${raycast}/CHANGELOG.md`, `# ${displayName} Changelog
+
+## [Initial Version] - {PR_MERGE_DATE}
+
+- Search the web, read pages, and run deep research with configured providers.
+`);
+put(`${raycast}/README.md`, `# ${displayName} for Raycast
+
+Search the web, read pages, and run deep research with Fetchira in Raycast.
+
+Requires macOS with [Node.js and npm](https://nodejs.org/) installed. The MCP tools also require Raycast AI.
+
+## Commands
+
+- **Search Web**: Searches the web using your configured Fetchira providers (or keyless providers without setup) and lets you open results in the browser or copy their URLs. Does not require Raycast AI.
+
+## Manual MCP installation
+
+Open **Install MCP Server** in Raycast (or **Manage MCP Servers → Install New Server**).
+Use these fields, following [Raycast's MCP guide](https://manual.raycast.com/ai/model-context-protocol):
+
+| Field | Value |
+| --- | --- |
+| Name | ${displayName} |
+| Transport | Standard Input/Output |
+| Command | \`${server.command}\` |
+| Arguments | \`${JSON.stringify(server.args)}\` |
+| Environment | \`FETCHIRA_DISABLE=${spec.env.FETCHIRA_DISABLE}\` |
+
+If Raycast cannot find npm, use the absolute path from \`command -v npx\` and restart Raycast
+after changing PATH. Install the server, confirm **Running** and its tools in **Manage MCP
+Servers**, then ask \`@fetchira\` to search using a keyless provider. A listed server alone
+does not verify a tool call. Manual installation does not require a Store extension.
+
+Provider API keys are optional. Keyless providers work without configuration. Add any provider API keys to the server's Environment fields or use existing Fetchira accounts on this computer. Requests go to the selected provider and may use its quota or paid balance. Consumer web sessions and image generation are disabled.
+
+## Store bundle status
+
+This folder contains a candidate Store extension, not a published extension.
+With the pinned Raycast CLI, \`npm run lint\`, \`npx tsc --noEmit\`, and \`npm run build\`
+pass headless, including manifest, author, and icon validation. The Search Web command
+and bundled MCP server have not been tested inside the Raycast app yet, so Store
+submission still requires an in-app check.
+
+[Source and setup](${repository})
+
+This adapter is MIT-licensed. The Fetchira executable uses Apache-2.0.
+`);
 put('distribution/docker/server.yaml', `name: ${name}\nimage: mcp/${name}\ntype: server\nmeta:\n  category: search\n  tags: [search, research]\nabout:\n  title: ${displayName}\n  description: ${description}\n  icon: ${repository.replace('github.com', 'raw.githubusercontent.com')}/v${version}/${spec.icon}\nsource:\n  project: ${repository}\n  branch: v${version}\n  dockerfile: Dockerfile.api\nconfig:\n  description: Keyless providers work without configuration.\n  env:\n    - name: FETCHIRA_DISABLE\n      value: ${spec.env.FETCHIRA_DISABLE}\n`);
 put('distribution/docker/readme.md', `# ${displayName}\n\n${description}\n\nBuild the API-only stdio image from the repository root:\n\n\`\`\`sh\ndocker build -f Dockerfile.api -t fetchira-api:${version} .\ndocker run --rm -i -e FETCHIRA_DISABLE=${spec.env.FETCHIRA_DISABLE} fetchira-api:${version}\n\`\`\`\n\nThe catalog recipe resolves release tag v${version}. Before an upstream submission, resolve that tag to a commit and replace source.branch with source.commit. The Dockerfile is supplied separately; do not substitute the browser-enabled Dockerfile. No tools.json is needed because tools/list works without credentials. Run the upstream catalog build and tools discovery before submitting. Docker builds and Store publication require owner action.\n`);
 

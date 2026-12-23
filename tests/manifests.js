@@ -42,6 +42,10 @@ try {
   const raycast = JSON.parse(fs.readFileSync(path.join(temp, 'integrations/raycast/package.json')));
   assert.deepEqual(raycast.ai.mcp, server);
   assert.equal(raycast.license, 'MIT');
+  assert.equal(raycast.author, 'immunefomo');
+  assert.equal(raycast.scripts.publish, 'npx @raycast/api@latest publish');
+  const raycastReadme = fs.readFileSync(path.join(temp, 'integrations/raycast/README.md'), 'utf8');
+  assert(raycastReadme.includes(JSON.stringify(server.args)));
   const refreshed = JSON.parse(fs.readFileSync(lockPath));
   assert.equal(refreshed.name, raycast.name);
   assert.equal(refreshed.version, '9.8.7');
@@ -65,6 +69,14 @@ try {
   fs.writeFileSync(lockPath, JSON.stringify(invalidLock));
   assert.notEqual(run('--check').status, 0);
   invalidLock.packages['node_modules/@raycast/api'].version = raycast.dependencies['@raycast/api'];
+  invalidLock.packages[''].devDependencies.eslint = '0.0.0';
+  fs.writeFileSync(lockPath, JSON.stringify(invalidLock));
+  assert.notEqual(run('--check').status, 0);
+  invalidLock.packages[''].devDependencies = raycast.devDependencies;
+  invalidLock.packages['node_modules/eslint'].version = '0.0.0';
+  fs.writeFileSync(lockPath, JSON.stringify(invalidLock));
+  assert.notEqual(run('--check').status, 0);
+  invalidLock.packages['node_modules/eslint'].version = raycast.devDependencies.eslint;
   fs.writeFileSync(lockPath, JSON.stringify(invalidLock, null, 2) + '\n');
 
   fs.unlinkSync(path.join(temp, 'plugins/fetchira/skills/fetchira-mcp/references.md'));

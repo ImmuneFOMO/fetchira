@@ -1,10 +1,11 @@
 {
+  "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "fetchira",
   "version": "0.1.27",
   "title": "Fetchira",
   "description": "Web search, page reading and deep research across configured providers.",
   "icon": "icon.png",
-  "author": "OWNER_RAYCAST_HANDLE",
+  "author": "immunefomo",
   "license": "MIT",
   "categories": [
     "Productivity"
@@ -12,8 +13,31 @@
   "platforms": [
     "macOS"
   ],
+  "commands": [
+    {
+      "name": "search",
+      "title": "Search Web",
+      "description": "Search the web with your configured Fetchira providers.",
+      "mode": "view"
+    }
+  ],
+  "scripts": {
+    "build": "ray build",
+    "dev": "ray develop",
+    "lint": "ray lint",
+    "fix-lint": "ray lint --fix",
+    "publish": "npx @raycast/api@latest publish"
+  },
   "dependencies": {
     "@raycast/api": "2.14.1"
+  },
+  "devDependencies": {
+    "@raycast/eslint-config": "2.2.0",
+    "@types/node": "26.6.5",
+    "@types/react": "19.3.0",
+    "eslint": "10.12.0",
+    "prettier": "3.9.10",
+    "typescript": "6.0.3"
   },
   "ai": {
     "mcp": {

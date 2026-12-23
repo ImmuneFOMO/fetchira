@@ -34,7 +34,15 @@
     "references.md": "distribution/skills/fetchira-mcp/references.md"
   },
   "raycast": {
-    "author": "OWNER_RAYCAST_HANDLE",
-    "apiVersion": "2.14.1"
+    "author": "immunefomo",
+    "apiVersion": "2.14.1",
+    "devDependencies": {
+      "@raycast/eslint-config": "2.2.0",
+      "@types/node": "26.6.5",
+      "@types/react": "19.3.0",
+      "eslint": "10.12.0",
+      "prettier": "3.9.10",
+      "typescript": "6.0.3"
+    }
   }
 }
