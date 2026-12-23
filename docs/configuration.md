@@ -70,8 +70,8 @@ up together before they reset, best benchmark first, so subscriptions and monthl
 left idle. Free daily searches and reads are not counted there, daily research and image limits
 are. With `domains` or `recency` set, providers that filter natively lead the rest, which otherwise
 follow the built-in benchmark order. Accounts of one provider go free rate-limited first, then the
-soonest reset, then the most left. A plain search that takes over 20 s or a plain read over 30 s
-moves on to the next provider, unless the call names one. A running MCP server re-reads API
+soonest reset, then the most left. A plain search or read that takes over 20 s moves on
+to the next provider, unless the call names one. A running MCP server re-reads API
 balances older than 6 hours in the background, so a spent account comes back after a top-up or
 renewal without a user call waiting on the check. Change the order with:
 

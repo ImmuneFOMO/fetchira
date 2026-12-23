@@ -120,6 +120,9 @@ const REJECTED_KEY_COOLDOWN: Duration = Duration::from_secs(300);
 const FAILED_DEMOTION: Duration = Duration::from_secs(600);
 // A spent one-time grant or a rejected session comes back only with a top-up or a re-login.
 const LONG_DEMOTION: Duration = Duration::from_secs(3600);
+const HUNG_AGAIN: Duration = Duration::from_secs(15);
+// Long enough for the next calls to show whether the page or the provider hung.
+const HUNG_DEMOTION: Duration = Duration::from_secs(60);
 const LIVE_REFRESH: Duration = Duration::from_secs(60);
 // Outlasts the concurrent bounded balance reads plus their writes; also caps a waiter's wait.
 const LIVE_READ: Duration = Duration::from_secs(20);
@@ -467,9 +470,28 @@ impl Router {
         account_label: Option<&str>,
         api_only: bool,
     ) -> Result<Reply> {
+        let mut faults = Vec::new();
+        self.route(cap, input, forced, account_label, api_only, &mut faults)
+            .await
+    }
+
+    /// `faults` collects what the failed attempts say about the page, and who says so.
+    async fn route(
+        &self,
+        cap: Capability,
+        input: &Input,
+        forced: Option<ProviderKind>,
+        account_label: Option<&str>,
+        api_only: bool,
+        faults: &mut Vec<(Fault, &'static str)>,
+    ) -> Result<Reply> {
         let mut last_err: Option<Error> = None;
         // The most recent failed attempt in this call, so a later success records the failover hop.
         let mut prev_fail: Option<(String, i64)> = None;
+        let url = input.url.as_deref().unwrap_or_default();
+        // Benched for long only if someone else reads the page; until then the page may be at fault.
+        let mut stalled: Vec<String> = Vec::new();
+        let mut ask_browsers = cap == Capability::Read && forced.is_none();
         // A research poll only reads a running job, so a spent budget must not strand its report.
         let polling = cap == Capability::DeepResearch
             && input.session.as_deref().is_some_and(|s| {
@@ -596,7 +618,7 @@ impl Router {
                 }
             }
         });
-        for &kind in &order {
+        'order: for &kind in &order {
             let free_poll =
                 polling && matches!(kind, ProviderKind::GeminiWeb | ProviderKind::ChatgptWeb);
             let mut cands: Vec<(usize, Rank, String, i64, String, Option<i64>)> = Vec::new();
@@ -619,24 +641,29 @@ impl Router {
                     .cooldown_remaining(&format!("{}#rejected", b.label))
                     .await?
                 {
-                    last_err = Some(Error::Provider {
-                        provider: kind.as_str(),
-                        status: 401,
-                        body: format!(
-                            "account '{}' has {}; benched for {}",
-                            b.label,
-                            if kind.is_web() {
-                                "a rejected session"
-                            } else {
-                                "a rejected api key"
-                            },
-                            human_wait(wait)
-                        ),
-                    });
+                    // What a reader said about the page matters more than who wasn't asked.
+                    if faults.is_empty() {
+                        last_err = Some(Error::Provider {
+                            provider: kind.as_str(),
+                            status: 401,
+                            body: format!(
+                                "account '{}' has {}; benched for {}",
+                                b.label,
+                                if kind.is_web() {
+                                    "a rejected session"
+                                } else {
+                                    "a rejected api key"
+                                },
+                                human_wait(wait)
+                            ),
+                        });
+                    }
                     continue;
                 }
                 if let Some(wait) = self.store.cooldown_remaining(&blabel).await? {
-                    last_err = Some(cooling(b, wait));
+                    if faults.is_empty() {
+                        last_err = Some(cooling(b, wait));
+                    }
                     // A sibling may be rechecking it right now, and this call can use the outcome.
                     if self.store.quota_exhausted(&blabel, &period).await? {
                         spent.push((i, blabel, bquota, pinned, period, breset, base));
@@ -704,7 +731,9 @@ impl Router {
                 let probe_until = match self.recover_exhaustion(b, cap, &blabel, &period).await {
                     // Someone else is rechecking it: their outcome sets the mark, not this call.
                     Err(e @ Error::RateLimit { .. }) => {
-                        last_err = Some(e);
+                        if faults.is_empty() {
+                            last_err = Some(e);
+                        }
                         continue;
                     }
                     r => r?.and_then(|r| r.probe_until),
@@ -770,7 +799,14 @@ impl Router {
                     Some(r)
                 };
                 let effective = self.effective_input(b, input);
-                let stall_cap = stall_cap(cap, forced, &effective);
+                // The page that hung one reader likely hangs the next.
+                let stall_cap = stall_cap(cap, forced, &effective).map(|cap| {
+                    if times(faults, Fault::Hung) > 0 {
+                        cap.min(HUNG_AGAIN)
+                    } else {
+                        cap
+                    }
+                });
                 let t0 = Instant::now();
                 let mut http_trace = None;
                 let res = match &b.conn {
@@ -831,8 +867,14 @@ impl Router {
                     }
                 }
                 let latency = t0.elapsed().as_millis() as i64;
-                // A special mode's time says nothing about plain calls.
-                if let (Some(_), Ok(mut m)) = (stall_cap, self.latency.lock()) {
+                let fault = res
+                    .as_ref()
+                    .err()
+                    .filter(|_| matches!(cap, Capability::Read | Capability::Browser))
+                    .and_then(|e| page_fault(e, url));
+                let stuck = matches!(fault, Some(Fault::Hung | Fault::Unreachable));
+                // A special mode's or a dead page's time says nothing about plain calls.
+                if let (Some(_), false, Ok(mut m)) = (stall_cap, stuck, self.latency.lock()) {
                     let now = chrono::Utc::now().timestamp_millis();
                     blend(
                         m.entry((cap, kind)).or_insert((latency as f64, now)),
@@ -899,6 +941,7 @@ impl Router {
                             last_err = Some(Error::BadResponse(kind.as_str()));
                             continue;
                         }
+                        self.bench(&stalled, FAILED_DEMOTION).await;
                         // Only the mark seen at routing time: a sibling's newer failure stands.
                         if let Some(&until) = down.get(b.label.as_str()) {
                             let _ = self
@@ -1049,10 +1092,33 @@ impl Router {
                                 }
                                 _ => FAILED_DEMOTION,
                             };
-                            let _ = self
-                                .store
-                                .set_cooldown(&format!("{blabel}#down"), wait)
-                                .await;
+                            let down = format!("{blabel}#down");
+                            if stuck {
+                                // Marked now too: the caller may give up before the end.
+                                let _ = self.store.set_cooldown(&down, HUNG_DEMOTION).await;
+                                stalled.push(down);
+                            } else if fault.is_none() {
+                                let _ = self.store.set_cooldown(&down, wait).await;
+                            }
+                        }
+                        if let Some(f) = fault {
+                            note(faults, f, kind.as_str(), input).await;
+                            // Scripts may fill in a blank 404 page.
+                            let doubtful = strikes(faults) > 3
+                                || times(faults, Fault::Missing) > 1
+                                    && times(faults, Fault::Blank) > 0;
+                            if ask_browsers && doubtful && !settled(faults) {
+                                ask_browsers = false;
+                                if let Some(reply) =
+                                    self.render(input, api_only, &stalled, faults).await
+                                {
+                                    return Ok(reply);
+                                }
+                            }
+                            if settled(faults) {
+                                ask_browsers = false;
+                                break 'order;
+                            }
                         }
                         // An image prompt may already be submitted; fail over only if not.
                         if matches!(cap, Capability::Image)
@@ -1064,10 +1130,11 @@ impl Router {
                                 return Err(err);
                             }
                         }
-                        // Its other accounts would stall or refuse the argument too.
-                        if last_err
-                            .as_ref()
-                            .is_some_and(|e| timed_out(e) || matches!(e, Error::Config(_)))
+                        // Its other accounts would say the same of the page or the argument.
+                        if fault.is_some()
+                            || last_err
+                                .as_ref()
+                                .is_some_and(|e| timed_out(e) || matches!(e, Error::Config(_)))
                         {
                             break;
                         }
@@ -1077,13 +1144,15 @@ impl Router {
         }
 
         // Every read failed or came back empty: the page likely needs a real browser.
-        if cap == Capability::Read && forced.is_none() && last_err.is_some() {
-            if let Ok(reply) =
-                Box::pin(self.call_with_account(Capability::Browser, input, None, None, api_only))
-                    .await
-            {
+        if ask_browsers && last_err.is_some() {
+            if let Some(reply) = self.render(input, api_only, &stalled, faults).await {
                 return Ok(reply);
             }
+        }
+        self.bench(&stalled, HUNG_DEMOTION).await;
+        // What the page did beats another provider's quota.
+        if let Some(e) = dead_page(faults) {
+            return Err(e);
         }
 
         // A real attempt error beats the generic "no account" one.
@@ -1094,6 +1163,41 @@ impl Router {
             return Err(Error::ProviderForced(f.as_str().to_string()));
         }
         Err(unavailable(cap, forced))
+    }
+
+    async fn bench(&self, down: &[String], wait: Duration) {
+        for label in down {
+            let _ = self.store.set_cooldown(label, wait).await;
+        }
+    }
+
+    async fn render(
+        &self,
+        input: &Input,
+        api_only: bool,
+        stalled: &[String],
+        faults: &mut Vec<(Fault, &'static str)>,
+    ) -> Option<Reply> {
+        let mut seen = Vec::new();
+        let browsers = self.route(Capability::Browser, input, None, None, api_only, &mut seen);
+        if let Ok(reply) = Box::pin(browsers).await {
+            self.bench(stalled, FAILED_DEMOTION).await;
+            return Some(reply);
+        }
+        // Together they are one witness, and not a new one if they already failed as readers.
+        seen.retain(|(_, by)| !faults.iter().any(|(_, b)| b == by));
+        let told = [
+            Fault::NoHost,
+            Fault::Missing,
+            Fault::Hung,
+            Fault::Unreachable,
+        ]
+        .into_iter()
+        .find(|&f| times(&seen, f) > 0);
+        if let Some(f) = told {
+            note(faults, f, "browser", input).await;
+        }
+        None
     }
 
     /// The seat's rank with the account's own place: an allowance inside the `surplus` goes first,
@@ -1990,13 +2094,15 @@ fn view_feature(feature: &str, v: &UsageView) -> FeatureLimit {
     }
 }
 
-// Only a plain routed search or read fails over on a stall; uploads, follow-ups and slow
-// modes/models (including an account default model) take their time.
+// Only a plain routed search, read or browser call fails over on a stall; uploads, follow-ups and
+// slow modes/models (including an account default model) take their time.
 fn stall_cap(cap: Capability, forced: Option<ProviderKind>, input: &Input) -> Option<Duration> {
     let limit = match cap {
         Capability::Search => 20,
-        // Healthy page readers answer 99% of pages within 30 s.
-        Capability::Read => 30,
+        // Healthy page readers answer 99% of pages within 17 s.
+        Capability::Read => 20,
+        // Browsers give a page as long to load, but Browserless can then hang for 90 s more.
+        Capability::Browser => 30,
         _ => return None,
     };
     (forced.is_none()
@@ -2488,6 +2594,117 @@ fn blameless(cap: Capability, err: &Error) -> bool {
             !matches!(cap, Capability::Image | Capability::DeepResearch)
         }
         _ => false,
+    }
+}
+
+/// What a failed read says about the page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fault {
+    NoHost,
+    Missing,
+    Hung,
+    Unreachable,
+    Blank,
+}
+
+fn page_fault(err: &Error, url: &str) -> Option<Fault> {
+    let body = match err {
+        // These two return a 404 page's own content.
+        Error::BadResponse("firecrawl" | "scrapingant") => return Some(Fault::Blank),
+        // Some repeat the URL, which can hold any of the words below.
+        Error::Provider { body, .. } => body.replace(url, ""),
+        _ => return timed_out(err).then_some(Fault::Hung),
+    };
+    let says = |marks: &[&str]| marks.iter().any(|m| body.contains(m));
+    if says(&["could not be resolved", "SCRAPE_DNS_RESOLUTION_ERROR", "ERR_NAME_NOT_RESOLVED"])
+        // TinyFish's answer to a well-formed URL whose host has no public address.
+        || body == "invalid_url"
+    {
+        Some(Fault::NoHost)
+    } else if says(&["page_not_found", "RESP002", "FETCH_TARGET_NOT_FOUND"]) {
+        Some(Fault::Missing)
+    } else if says(&[
+        "target_unreachable",
+        "FETCH_TARGET_UNREACHABLE",
+        "SCRAPE_SITE_ERROR",
+        "SCRAPE_ALL_ENGINES_FAILED",
+        "479 Destination Unreachable",
+        "site can’t be reached",
+        "ERR_CONNECTION_",
+        "Chrome error page",
+        "page failed to load",
+        "Timed out",
+    ]) {
+        Some(Fault::Unreachable)
+    } else {
+        None
+    }
+}
+
+async fn note(
+    faults: &mut Vec<(Fault, &'static str)>,
+    fault: Fault,
+    by: &'static str,
+    input: &Input,
+) {
+    faults.push((fault, by));
+    if fault == Fault::NoHost && no_such_host(input).await {
+        faults.push((fault, "DNS"));
+    }
+}
+
+fn times(faults: &[(Fault, &str)], fault: Fault) -> usize {
+    faults.iter().filter(|(f, _)| *f == fault).count()
+}
+
+/// How sure it is that the page won't answer. A quick "unreachable" may be an anti-bot wall, so it
+/// counts half a hang.
+fn strikes(faults: &[(Fault, &str)]) -> usize {
+    2 * times(faults, Fault::Hung) + times(faults, Fault::Unreachable)
+}
+
+/// No other reader is worth the wait.
+fn settled(faults: &[(Fault, &str)]) -> bool {
+    times(faults, Fault::NoHost) > 1 || strikes(faults) > 5
+}
+
+fn dead_page(faults: &[(Fault, &str)]) -> Option<Error> {
+    let (reason, by) = [
+        (
+            &[Fault::NoHost][..],
+            "its host does not exist or has no public address",
+        ),
+        (&[Fault::Missing], "the site says there is no such page"),
+        (
+            &[Fault::Hung, Fault::Unreachable],
+            "the site is down, too slow or blocks readers",
+        ),
+    ]
+    .into_iter()
+    .map(|(says, reason)| {
+        let by = faults.iter().filter(|(f, _)| says.contains(f));
+        (reason, by.map(|(_, by)| *by).collect::<Vec<_>>())
+    })
+    // A single witness may be broken itself.
+    .find(|(_, by)| by.len() > 1)?;
+    Some(Error::DeadPage(format!(
+        "cannot read this page: {reason}, according to {}",
+        by.join(", ")
+    )))
+}
+
+async fn no_such_host(input: &Input) -> bool {
+    // A served user could tell internal names apart by the answer.
+    if crate::usage::HOSTED_REQUEST_ID.try_with(|_| ()).is_ok() {
+        return false;
+    }
+    let url = input
+        .url
+        .as_deref()
+        .and_then(|u| reqwest::Url::parse(u).ok());
+    match url.as_ref().and_then(|u| u.domain()) {
+        Some(host) => crate::outbound::no_such_host(host).await,
+        None => false,
     }
 }
 
@@ -3179,7 +3396,7 @@ mod tests {
             };
             stall_cap(Capability::Read, None, &page)
         };
-        assert_eq!(cap(None), Some(Duration::from_secs(30)));
+        assert_eq!(cap(None), Some(Duration::from_secs(20)));
         assert_eq!(cap(Some("extract")), None);
     }
 
@@ -3225,6 +3442,393 @@ mod tests {
             let res = router.call(Capability::Read, &page(mode), None).await;
             assert!(res.is_err());
             assert_eq!(down().await, [benched; 2], "{status} {mode:?}");
+        }
+    }
+
+    async fn reader(status: u16, body: serde_json::Value) -> wiremock::MockServer {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn read_through(
+        name: &str,
+        readers: &[(ProviderKind, &wiremock::MockServer)],
+        hanging: &[&wiremock::MockServer],
+    ) -> (Result<Reply>, Vec<usize>, Vec<bool>) {
+        let store = rank_store(name).await;
+        let impatient = reqwest::Client::builder()
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let buckets = readers
+            .iter()
+            .map(|(kind, server)| {
+                let mut b = api_bucket(*kind, kind.as_str(), server.uri(), 100);
+                if hanging.iter().any(|h| std::ptr::eq(*h, *server)) {
+                    b.conn = Conn::Api(impatient.clone());
+                }
+                b
+            })
+            .collect();
+        let router = Router::from_parts(buckets, store.clone()).with_priority(Priority {
+            read: readers
+                .iter()
+                .map(|(kind, _)| *kind)
+                .filter(|kind| !kind.supports(Capability::Browser))
+                .collect(),
+            ..Default::default()
+        });
+        let page = Input {
+            url: Some("http://localhost/page".into()),
+            ..Default::default()
+        };
+        let reply = router.call(Capability::Read, &page, None).await;
+        let (mut asked, mut down) = (Vec::new(), Vec::new());
+        for (kind, server) in readers {
+            asked.push(server.received_requests().await.unwrap().len());
+            let label = format!("{}#down", kind.as_str());
+            let until = store.cooldown_until(&label).await.unwrap().unwrap_or(0);
+            let short = HUNG_DEMOTION.as_millis() as i64;
+            down.push(until > chrono::Utc::now().timestamp_millis() + short);
+        }
+        (reply, asked, down)
+    }
+
+    #[tokio::test]
+    async fn a_dead_url_ends_the_read_once_confirmed() {
+        use serde_json::json;
+        use ProviderKind::*;
+        let no_dns = reader(
+            200,
+            json!({"success": false, "code": "SCRAPE_DNS_RESOLUTION_ERROR", "error": "DNS"}),
+        )
+        .await;
+        let no_host = reader(
+            200,
+            json!({"results": [], "errors": [{"error": "invalid_url"}]}),
+        )
+        .await;
+        let page = reader(200, json!({"data": {"content": "the page"}})).await;
+        let browser = reader(200, json!({"content": {"markdown": "rendered"}})).await;
+        let (reply, asked, down) = read_through(
+            "no_host",
+            &[
+                (Firecrawl, &no_dns),
+                (Tinyfish, &no_host),
+                (Jina, &page),
+                (Steel, &browser),
+            ],
+            &[],
+        )
+        .await;
+        let e = reply.unwrap_err();
+        assert!(
+            matches!(&e, Error::DeadPage(m) if m.contains("firecrawl, tinyfish")),
+            "{e}"
+        );
+        assert_eq!((asked, down), (vec![1, 1, 0, 0], vec![false; 4]));
+
+        let missing = reader(410, json!({"code": "RESP002"})).await;
+        let also_missing = reader(
+            200,
+            json!({"errors": [{"error": "page_not_found", "status": 404}]}),
+        )
+        .await;
+        let blank = reader(200, json!({"data": {"markdown": ""}})).await;
+        let failing = reader(500, json!({})).await;
+        for (name, browser, text) in [
+            ("scripted", Some(&browser), "rendered"),
+            ("broken_browser", Some(&failing), "the page"),
+            ("no_browser", None, "the page"),
+        ] {
+            let mut readers = vec![
+                (Zenrows, &missing),
+                (Firecrawl, &blank),
+                (Tinyfish, &also_missing),
+                (Jina, &page),
+            ];
+            readers.extend(browser.map(|b| (Steel, b)));
+            let (reply, ..) = read_through(name, &readers, &[]).await;
+            assert_eq!(reply.unwrap().text, text, "{name}");
+            readers.retain(|(kind, _)| *kind != Jina);
+            if name != "scripted" {
+                let (reply, ..) = read_through(name, &readers, &[]).await;
+                assert!(
+                    matches!(reply, Err(Error::DeadPage(m)) if m.contains("zenrows, tinyfish")),
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_dead_url_still_fails_over() {
+        use serde_json::json;
+        use ProviderKind::*;
+        let page = reader(200, json!({"data": {"content": "the page"}})).await;
+        let no_host = reader(422, json!({"message": "'a.test' could not be resolved"})).await;
+        let missing = reader(404, json!({"code": "RESP002"})).await;
+        let also_missing = reader(400, json!({"code": "FETCH_TARGET_NOT_FOUND"})).await;
+        let refused = reader(502, json!({"code": "target_unreachable"})).await;
+        let unreachable = reader(
+            200,
+            json!({"markdown": "# 479 Destination Unreachable\n\n"}),
+        )
+        .await;
+        for (name, readers) in [
+            ("one_claim", vec![(Zenrows, &no_host), (Jina, &page)]),
+            (
+                "unreachable",
+                vec![
+                    (Scrapingant, &unreachable),
+                    (Keenable, &refused),
+                    (Jina, &page),
+                ],
+            ),
+            (
+                "two_kinds",
+                vec![(Zenrows, &no_host), (Linkup, &missing), (Jina, &page)],
+            ),
+            (
+                "soft_404",
+                vec![(Zenrows, &missing), (Linkup, &also_missing), (Jina, &page)],
+            ),
+        ] {
+            let (reply, ..) = read_through(name, &readers, &[]).await;
+            assert_eq!(reply.unwrap().text, "the page", "{name}");
+        }
+        let agreed = reader(500, json!({"message": "net::ERR_NAME_NOT_RESOLVED"})).await;
+        let (reply, ..) = read_through(
+            "with_browser",
+            &[(Zenrows, &no_host), (Steel, &agreed)],
+            &[],
+        )
+        .await;
+        assert!(matches!(reply, Err(Error::DeadPage(m)) if m.contains("zenrows, browser")));
+        let busy = reader(429, json!({})).await;
+        for claim in [&no_host, &missing] {
+            let (reply, ..) =
+                read_through("one_witness", &[(Zenrows, claim), (Jina, &busy)], &[]).await;
+            assert!(matches!(reply, Err(Error::RateLimit { .. })));
+        }
+
+        let url = "https://a.test/ERR_NAME_NOT_RESOLVED";
+        let echo = Error::Provider {
+            provider: "jina",
+            status: 422,
+            body: format!("{url} took too long"),
+        };
+        assert!(page_fault(&echo, url).is_none());
+        assert!(page_fault(&echo, "").is_some());
+        for body in [
+            "net::ERR_CONNECTION_REFUSED",
+            "Navigation failed: Chrome error page",
+            "page failed to load",
+            "Timed out",
+        ] {
+            let refused = Error::Provider {
+                provider: "browserless",
+                status: 0,
+                body: body.into(),
+            };
+            assert!(
+                page_fault(&refused, url) == Some(Fault::Unreachable),
+                "{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hosted_read_never_tells_what_local_dns_knows() {
+        let claim = reader(422, serde_json::json!({"message": "could not be resolved"})).await;
+        let router = Router::from_parts(
+            vec![api_bucket(
+                ProviderKind::Zenrows,
+                "zenrows-1",
+                claim.uri(),
+                100,
+            )],
+            rank_store("hosted_dns").await,
+        );
+        let page = Input {
+            url: Some("http://intranet.invalid/".into()),
+            ..Default::default()
+        };
+        let reply = crate::usage::HOSTED_REQUEST_ID
+            .scope("test".into(), router.call(Capability::Read, &page, None))
+            .await;
+        assert!(matches!(reply, Err(Error::Provider { status: 422, .. })));
+    }
+
+    #[tokio::test]
+    async fn a_hanging_page_goes_to_the_browser_and_benches_only_with_proof() {
+        use serde_json::json;
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+        use ProviderKind::*;
+        let hang = || async {
+            let server = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+                .mount(&server)
+                .await;
+            server
+        };
+        let (one, two, stuck) = (hang().await, hang().await, hang().await);
+        let hanging = [&one, &two, &stuck];
+        let page = reader(200, json!({"data": {"content": "the page"}})).await;
+        let browser = reader(200, json!({"content": {"markdown": "rendered"}})).await;
+        for (name, browser, benched) in [("rendered", &browser, true), ("dead", &stuck, false)] {
+            let (reply, asked, down) = read_through(
+                name,
+                &[
+                    (Keenable, &one),
+                    (Linkup, &two),
+                    (Jina, &page),
+                    (Steel, browser),
+                ],
+                &hanging,
+            )
+            .await;
+            assert_eq!(asked[2..], [0, 1], "{name}");
+            assert_eq!(down, [benched, benched, false, false], "{name}");
+            match reply {
+                Ok(reply) => assert_eq!(reply.text, "rendered"),
+                Err(e) => assert!(e.to_string().contains("keenable, linkup"), "{e}"),
+            }
+        }
+        let broken = [(Keenable, &one), (Linkup, &two), (Jina, &page)];
+        let (reply, _, down) = read_through("no_browser", &broken, &hanging).await;
+        assert_eq!(reply.unwrap().text, "the page");
+        assert_eq!(down, [true, true, false]);
+        let broken_browser = reader(500, json!({})).await;
+        let (reply, ..) = read_through(
+            "third_hang",
+            &[
+                (Keenable, &one),
+                (Linkup, &two),
+                (Exa, &stuck),
+                (Jina, &page),
+                (Steel, &broken_browser),
+            ],
+            &hanging,
+        )
+        .await;
+        let e = reply.unwrap_err();
+        assert!(
+            matches!(&e, Error::DeadPage(m) if m.contains("keenable, linkup, exa")),
+            "{e}"
+        );
+        let reset = reader(500, json!({"error": "net::ERR_CONNECTION_RESET"})).await;
+        let unloaded = reader(500, json!({"error": "page failed to load"})).await;
+        let refused = [
+            (Keenable, &one),
+            (Linkup, &two),
+            (Jina, &page),
+            (Hyperbrowser, &reset),
+            (Browserless, &unloaded),
+        ];
+        let (reply, ..) = read_through("quick_browsers", &refused, &hanging).await;
+        assert_eq!(reply.unwrap().text, "the page");
+        let hung = [
+            (Keenable, &one),
+            (Hyperbrowser, &stuck),
+            (Steel, &broken_browser),
+        ];
+        let (reply, ..) = read_through("hung_browser", &hung, &hanging).await;
+        assert!(matches!(reply, Err(Error::DeadPage(m)) if m.contains("keenable, browser")));
+        let missing = reader(410, json!({"code": "RESP002"})).await;
+        let also_missing = reader(400, json!({"code": "FETCH_TARGET_NOT_FOUND"})).await;
+        let blank = reader(200, json!({"data": {"markdown": ""}})).await;
+        let readers = [
+            (Zenrows, &missing),
+            (Firecrawl, &blank),
+            (Linkup, &also_missing),
+            (Jina, &page),
+            (Steel, &stuck),
+        ];
+        let (reply, ..) = read_through("stuck_browser", &readers, &hanging).await;
+        assert_eq!(reply.unwrap().text, "the page");
+        let spent = reader(402, json!({"error": "no credits"})).await;
+        let (reply, ..) =
+            read_through("one_hung", &[(Keenable, &one), (Exa, &spent)], &hanging).await;
+        assert!(matches!(reply, Err(Error::QuotaExceeded(_))));
+    }
+
+    #[tokio::test]
+    async fn an_abandoned_read_marks_the_stall_and_a_forced_one_spares_the_reader() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+        use ProviderKind::*;
+        let hang = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(30)))
+            .mount(&hang)
+            .await;
+        let gone = reader(410, serde_json::json!({"code": "RESP002"})).await;
+        let store = rank_store("abandoned").await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(200))
+            .build()
+            .unwrap();
+        let router = Router::from_parts(
+            vec![
+                Bucket {
+                    conn: Conn::Api(client),
+                    ..api_bucket(Keenable, "keenable-1", hang.uri(), 100)
+                },
+                api_bucket(Jina, "jina-1", hang.uri(), 100),
+                api_bucket(Zenrows, "zenrows-1", gone.uri(), 100),
+            ],
+            store.clone(),
+        )
+        .with_priority(Priority {
+            read: vec![Keenable, Jina],
+            ..Default::default()
+        });
+        let page = Input {
+            url: Some("http://localhost/page".into()),
+            ..Default::default()
+        };
+        let read = router.call(Capability::Read, &page, None);
+        let cut = tokio::time::timeout(Duration::from_secs(2), read).await;
+        assert!(cut.is_err());
+        let forced = router.call(Capability::Read, &page, Some(Zenrows)).await;
+        assert!(matches!(forced, Err(Error::Provider { status: 410, .. })));
+        for (label, marked) in [("keenable-1#down", true), ("zenrows-1#down", false)] {
+            let until = store.cooldown_until(label).await.unwrap();
+            assert_eq!(until.is_some(), marked, "{label}");
+        }
+
+        let period = period_key(Reset::Monthly);
+        for (label, spent) in [
+            ("jina-1", false),
+            ("jina-1", true),
+            ("jina-1#rejected", false),
+        ] {
+            store.set_cooldown(label, FAILED_DEMOTION).await.unwrap();
+            if spent {
+                store.mark_exhausted("jina", label, &period).await.unwrap();
+            }
+            let router = Router::from_parts(
+                vec![
+                    api_bucket(Zenrows, "zenrows-1", gone.uri(), 100),
+                    api_bucket(Jina, "jina-1", hang.uri(), 100),
+                ],
+                store.clone(),
+            )
+            .with_priority(Priority {
+                read: vec![Zenrows, Jina],
+                ..Default::default()
+            });
+            let reply = router.call(Capability::Read, &page, None).await;
+            assert!(
+                matches!(reply, Err(Error::Provider { status: 410, .. })),
+                "{label} {spent}"
+            );
         }
     }
 

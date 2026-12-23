@@ -1025,6 +1025,9 @@ fn tool_error(
         crate::error::Error::NoCandidate(_) | crate::error::Error::ProviderForced(_) => {
             "No provider account is currently available."
         }
+        crate::error::Error::DeadPage(_) => {
+            return CallToolResult::error(vec![Content::text(error.to_string())])
+        }
         _ => "The provider request failed. Retry later or use another provider.",
     };
     let providers = ProviderKind::all()
@@ -1948,6 +1951,11 @@ mod tests {
                 .unwrap()
                 .contains("private details"));
         }
+        let gone = crate::error::Error::DeadPage("its host does not exist".into());
+        let http = tool_error(gone, Some(Capability::Read), true, false);
+        assert!(serde_json::to_string(&http)
+            .unwrap()
+            .contains("its host does not exist"));
     }
 
     #[test]

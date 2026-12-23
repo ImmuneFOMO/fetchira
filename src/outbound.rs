@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 const BLOCKED: &str = "outbound target unavailable";
 
@@ -26,6 +27,41 @@ async fn resolve(host: String) -> std::io::Result<Vec<SocketAddr>> {
         .await
         .map_err(|_| std::io::Error::other(BLOCKED))?;
     filter(addrs)
+}
+
+// A hosted worker never looks: the answer would tell internal names apart.
+pub(crate) async fn no_such_host(host: &str) -> bool {
+    !crate::config::hosted_worker()
+        && absent(host, |name| async move {
+            tokio::net::lookup_host((name, 0)).await.map(drop)
+        })
+        .await
+}
+
+// macOS says "no such name" when it is offline too, so a known name has to resolve.
+async fn absent<F>(host: &str, lookup: impl Fn(String) -> F) -> bool
+where
+    F: std::future::Future<Output = std::io::Result<()>>,
+{
+    let check = async {
+        lookup(host.into()).await.is_err_and(|e| no_record(&e))
+            && lookup("example.com".into()).await.is_ok()
+    };
+    tokio::time::timeout(Duration::from_secs(2), check)
+        .await
+        .unwrap_or(false)
+}
+
+// The standard library keeps only the resolver's text: macOS, then glibc.
+fn no_record(e: &std::io::Error) -> bool {
+    let text = e.to_string();
+    [
+        "nodename nor servname provided",
+        "Name or service not known",
+        "No address associated with hostname",
+    ]
+    .iter()
+    .any(|m| text.contains(m))
 }
 
 impl Resolver {
@@ -122,6 +158,29 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn only_a_working_resolver_proves_a_host_absent() {
+        let gone = Some("failed to lookup address information: Name or service not known");
+        let busy =
+            Some("failed to lookup address information: Temporary failure in name resolution");
+        for (host, known, proof) in [
+            (gone, None, true),
+            (gone, gone, false),
+            (busy, None, false),
+            (None, None, false),
+        ] {
+            let out = absent("gone.test", |name| async move {
+                match if name == "gone.test" { host } else { known } {
+                    Some(text) => Err(std::io::Error::other(text)),
+                    None => Ok(()),
+                }
+            })
+            .await;
+            assert_eq!(out, proof, "{host:?} {known:?}");
+        }
+        assert!(!absent("gone.test", |_| std::future::pending()).await);
+    }
+
     #[tokio::test]
     async fn hosted_guards() {
         let worker = crate::config::hosted_worker();
@@ -180,6 +239,7 @@ mod tests {
         }
         assert!(crate::web::detect_browser().is_none());
         assert!(crate::web::require_browser().is_ok());
+        assert!(!no_such_host("gone.invalid").await);
         for target in [
             "http://127.0.0.1/",
             "http://[fd00:ec2::254]/",

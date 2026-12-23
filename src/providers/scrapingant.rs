@@ -27,6 +27,14 @@ pub async fn call(
     if text.trim().is_empty() {
         return Err(Error::BadResponse("scrapingant"));
     }
+    // A host its proxy can't reach still answers 200, with the proxy's error as the page.
+    if text.starts_with("# 479 Destination Unreachable") {
+        return Err(Error::Provider {
+            provider: "scrapingant",
+            status: 0,
+            body: text,
+        });
+    }
     Ok(Outcome::new(text, cost))
 }
 

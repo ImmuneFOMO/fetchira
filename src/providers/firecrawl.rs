@@ -81,6 +81,14 @@ async fn scrape_markdown(
     )
     .await?;
     let v: Value = check("firecrawl", resp).await?.json().await?;
+    // A dead host still answers 200, with the reason under `code` and `error`.
+    if let Some(code) = v["code"].as_str() {
+        return Err(Error::Provider {
+            provider: "firecrawl",
+            status: 0,
+            body: format!("{code}: {}", s(&v, "error")),
+        });
+    }
     let text = v["data"]["markdown"]
         .as_str()
         .filter(|t| !t.is_empty())

@@ -56,6 +56,10 @@ pub enum Error {
     #[error("{0} does not support this capability")]
     Unsupported(&'static str),
 
+    /// Nobody can read this page, whichever account asks.
+    #[error("{0}")]
+    DeadPage(String),
+
     #[error("{0}")]
     NoCandidate(String),
 
