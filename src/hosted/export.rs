@@ -185,13 +185,18 @@ impl Write for Output {
     }
 }
 
-fn archive(output: &mut Output, path: &Path, config: &str) -> io::Result<()> {
+fn archive(output: &mut Output, path: &Path, config: &str, logins_kept: bool) -> io::Result<()> {
     let mut tar = tar::Builder::new(output);
     let mut header = tar::Header::new_gnu();
     header.set_size(config.len() as u64);
     header.set_mode(0o600);
     header.set_cksum();
     tar.append_data(&mut header, "fetchira.toml", config.as_bytes())?;
+    if logins_kept {
+        header.set_size(0);
+        header.set_cksum();
+        tar.append_data(&mut header, crate::cli::PROXY_LOGINS_KEPT, io::empty())?;
+    }
     let mut file = std::fs::File::open(path)?;
     let mut header = tar::Header::new_gnu();
     header.set_size(file.metadata()?.len());
@@ -237,10 +242,11 @@ pub(super) async fn download(st: HostedState, options: Options) -> Response {
     };
     let (sender, receiver) = tokio::sync::mpsc::channel(1);
     let activity = st.activity.enter();
+    let logins_kept = st.home.join(crate::cli::PROXY_LOGINS_KEPT).exists();
     let task = tokio::task::spawn_blocking(move || {
         let _activity = activity;
         let mut output = Output { sender, bytes: 0 };
-        let result = archive(&mut output, &path, &config);
+        let result = archive(&mut output, &path, &config, logins_kept);
         drop(snapshot);
         drop(lock);
         match result {
@@ -446,7 +452,12 @@ mod tests {
         sqlx::query("INSERT INTO api_key (id,name,secret_hash,created_at) VALUES ('key','key','key-hash-secret','')").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO web_session (label,provider,cookies,updated) VALUES ('web','exa','cookie-secret','')").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO research_job(id,api_key_id,provider,status,created_at,result) VALUES ('research','key','exa','completed',0,'stored research result')").execute(&pool).await.unwrap();
+        let mut expected = vec!["fetchira.toml", "usage.db"];
         for include in [false, true] {
+            if include {
+                std::fs::write(home.join("proxy-logins-kept"), "").unwrap();
+                expected.insert(1, "proxy-logins-kept");
+            }
             let response = download(
                 st.clone(),
                 Options {
@@ -481,7 +492,7 @@ mod tests {
                     assert_eq!(text.contains("provider-secret"), include);
                     assert_eq!(text.contains("proxy-secret"), include);
                     assert!(!text.contains("enc:") && !text.contains("gateway-secret"));
-                } else {
+                } else if name == "usage.db" {
                     let restored = home.join("restored.db");
                     std::fs::write(&restored, content).unwrap();
                     let restored_pool =
@@ -518,7 +529,7 @@ mod tests {
                     std::fs::remove_file(restored).unwrap();
                 }
             }
-            assert_eq!(names, ["fetchira.toml", "usage.db"]);
+            assert_eq!(names, expected);
             assert!(!std::fs::read_dir(&home).unwrap().any(|entry| entry
                 .unwrap()
                 .file_name()

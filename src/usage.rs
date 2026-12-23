@@ -1688,6 +1688,15 @@ impl Store {
         Ok(())
     }
 
+    pub async fn replace_proxy(&self, label: &str, proxy: &str) -> Result<()> {
+        sqlx::query("UPDATE proxy_assignment SET proxy = ? WHERE label = ?")
+            .bind(proxy)
+            .bind(label)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn assignment_count(&self) -> Result<i64> {
         let row = sqlx::query("SELECT COUNT(*) AS n FROM proxy_assignment")
             .fetch_one(&self.pool)

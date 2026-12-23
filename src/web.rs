@@ -130,6 +130,7 @@ pub fn build_client(
         b = b.default_headers(hmap);
     }
     if let Some(p) = proxy {
+        crate::proxy::validate(p)?;
         let (url, auth) = split_auth(p);
         let mut px = wreq::Proxy::all(&url)?;
         if let Some((u, pw)) = auth {

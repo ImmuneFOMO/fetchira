@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use crate::config::ProxyPool;
 use crate::error::{Error, Result};
+use crate::providers::chatgpt_browser::percent_decode;
 
 /// Resolve the proxy pool to a list of `http://user:pass@ip:port` URLs.
 /// Explicit `proxies` win; otherwise download the Webshare list.
@@ -33,24 +34,30 @@ fn parse_line(line: &str) -> Option<String> {
 /// `ip:port:user:pass` / `user:pass:ip:port` → proxy URL; URLs and `host:port` pass through.
 pub fn normalize(p: &str) -> String {
     let p = p.trim();
-    if p.contains("://") || p.contains('@') {
+    if let Some((scheme, rest)) = p.split_once("://") {
+        let rest = rest.trim_end_matches('/');
+        return format!("{}://{rest}", scheme.to_ascii_lowercase());
+    }
+    if p.contains('@') {
         return p.to_string();
     }
     let [ip, port, user, pass] = p.splitn(4, ':').collect::<Vec<_>>()[..] else {
         return p.to_string();
     };
+    // `split_auth` decodes the login, and here a % is just a %.
+    let esc = |s: &str| s.replace('%', "%25");
     // reversed order needs a literal ip:port tail — hostname:port is ambiguous with ':' in passwords
     if ip.parse::<IpAddr>().is_err() {
         if let [rport, rip, cred] = p.rsplitn(3, ':').collect::<Vec<_>>()[..] {
             if rip.parse::<IpAddr>().is_ok() && rport.parse::<u16>().is_ok() {
                 if let Some((u, pw)) = cred.split_once(':') {
-                    return format!("http://{u}:{pw}@{rip}:{rport}");
+                    return format!("http://{}:{}@{rip}:{rport}", esc(u), esc(pw));
                 }
             }
         }
     }
     if port.parse::<u16>().is_ok() {
-        return format!("http://{user}:{pass}@{ip}:{port}");
+        return format!("http://{}:{}@{ip}:{port}", esc(user), esc(pass));
     }
     p.to_string()
 }
@@ -66,17 +73,22 @@ pub fn validate(proxy: &str) -> Result<()> {
     };
     let proxy = &normalize(proxy);
     let (scheme, rest) = proxy.split_once("://").unwrap_or(("http", proxy));
-    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h" | "socks4") {
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
         return Err(bad(&format!("unsupported proxy scheme '{scheme}'")));
     }
     let host_port = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
-    let (host, port) = host_port
-        .rsplit_once(':')
-        .ok_or_else(|| bad("missing port"))?;
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if !p.ends_with(']') => (h, p),
+        _ if proxy.starts_with("http://") || proxy.starts_with("https://") => (host_port, "80"),
+        _ => return Err(bad("missing port")),
+    };
     if host.is_empty() || port.parse::<u16>().is_err() {
         return Err(bad("bad host or port"));
     }
-    let (url, _) = split_auth(proxy);
+    let (url, login) = split_auth(proxy);
+    if scheme.starts_with("socks") && login.is_some_and(|(_, pw)| pw.is_empty()) {
+        return Err(bad("a SOCKS login needs a password"));
+    }
     reqwest::Proxy::all(&url)?;
     Ok(())
 }
@@ -92,10 +104,12 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client> {
     let mut b =
         crate::outbound::secure(reqwest::Client::builder()).timeout(Duration::from_secs(60));
     if let Some(p) = proxy {
+        validate(p)?;
         let (url, auth) = split_auth(p);
         let mut px = reqwest::Proxy::all(&url)?;
         if let Some((u, pw)) = auth {
-            px = px.basic_auth(&u, &pw);
+            // reqwest decodes the login once more.
+            px = px.basic_auth(&u.replace('%', "%25"), &pw.replace('%', "%25"));
         }
         b = b.proxy(px);
     }
@@ -103,22 +117,43 @@ pub fn build_client(proxy: Option<&str>) -> Result<reqwest::Client> {
 }
 
 pub(crate) fn split_auth(p: &str) -> (String, Option<(String, String)>) {
-    let p = normalize(p);
+    // Chrome always looks names up at a SOCKS proxy, and reqwest garbles a local IPv6 answer.
+    let p = normalize(p).replacen("socks5://", "socks5h://", 1);
     let (scheme, rest) = p.split_once("://").unwrap_or(("http", &p));
     if let Some((cred, host)) = rest.rsplit_once('@') {
-        if let Some((u, pw)) = cred.split_once(':') {
-            return (
-                format!("{scheme}://{host}"),
-                Some((u.to_string(), pw.to_string())),
-            );
-        }
+        let (u, pw) = cred.split_once(':').unwrap_or((cred, ""));
+        return (
+            format!("{scheme}://{host}"),
+            Some((percent_decode(u), percent_decode(pw))),
+        );
     }
     (p, None)
+}
+
+/// v0.1.27's web client sent a URL's login as written, `%41` and all. Returns such a proxy as
+/// `ip:port:user:pass`, which every version takes as it is, if it can be written so.
+pub(crate) fn keep_login(p: &str) -> Option<String> {
+    let (server, login) = split_auth(p);
+    // Without an `@` it isn't a URL, and v0.1.27 had no SOCKS.
+    if !p.contains('@') || server.starts_with("socks") {
+        return None;
+    }
+    let url = normalize(p);
+    let (cred, host) = url
+        .split_once("://")
+        .map_or(url.as_str(), |(_, rest)| rest)
+        .rsplit_once('@')?;
+    let (user, pass) = cred.split_once(':')?;
+    let sent = Some((user.to_string(), pass.to_string()));
+    let raw = format!("{host}:{user}:{pass}");
+    (login != sent && split_auth(&raw) == (server, sent)).then_some(raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[test]
     fn validate_accepts_and_rejects() {
@@ -127,13 +162,104 @@ mod tests {
             "http://u:p@1.2.3.4:8080",
             "1.2.3.4:3128",
             "socks5://host.example:1080",
+            "HTTP://u:p@host.example:8080/",
+            "http://host.example",
+            "https://[::1]/",
             "216.173.98.240:6242:evwhooua:ev23pxr8vuj6",
         ] {
             assert!(validate(ok).is_ok(), "should accept {ok}");
         }
-        for bad in ["ht!tp://%%%bad", "1.2.3.4", "http://host:notaport", ""] {
+        for bad in [
+            "ht!tp://%%%bad",
+            "socks4://u:p@1.2.3.4:1080",
+            "1.2.3.4",
+            "socks5://host.example",
+            "socks5://token@host.example:1080",
+            "http://",
+            "http://host:notaport",
+            "",
+        ] {
             assert!(validate(bad).is_err(), "should reject {bad}");
         }
+    }
+
+    #[test]
+    fn split_auth_decodes_the_login() {
+        assert_eq!(
+            split_auth("http://user:p%40s%3As@h:80"),
+            ("http://h:80".into(), Some(("user".into(), "p@s:s".into())))
+        );
+        assert_eq!(split_auth("socks5://h:1"), ("socks5h://h:1".into(), None));
+        for raw in ["1.2.3.4:80:user:p%41", "user:p%41:1.2.3.4:80"] {
+            let login = Some(("user".into(), "p%41".into()));
+            assert_eq!(split_auth(raw), ("http://1.2.3.4:80".into(), login));
+        }
+    }
+
+    #[test]
+    fn a_login_saved_by_v0_1_27_keeps_its_percent_signs() {
+        for (saved, kept) in [
+            ("http://user:p%41@1.2.3.4:80", Some("1.2.3.4:80:user:p%41")),
+            ("HTTP://user:p%41@h:80/", Some("h:80:user:p%41")),
+            ("user:p%41@h:80", Some("h:80:user:p%41")),
+            ("https://user:p%41@h:443", None),
+            ("http://user:p@%41@h:80", None),
+            ("http://user:p%41@[::1]:80", None),
+            ("http://user:100%@h:80", None),
+            ("http://token%41@h:80", None),
+            ("socks5://user:p%41@h:80", None),
+            ("1.2.3.4:80:user:p%41", None),
+            ("pool", None),
+        ] {
+            assert_eq!(keep_login(saved).as_deref(), kept, "{saved}");
+            if let Some(kept) = kept {
+                let pass = split_auth(kept).1.unwrap().1;
+                assert!(saved.contains(&format!(":{pass}@")), "{kept}");
+                assert_eq!(keep_login(kept), None, "{kept}");
+            }
+        }
+        assert_eq!(split_auth("http://u:%+1@h:80").1.unwrap().1, "%+1");
+    }
+
+    async fn socks_handshake(sock: &mut TcpStream) -> Option<String> {
+        let mut buf = [0; 512];
+        let _ = sock.read(&mut buf).await;
+        sock.write_all(&[5, 2]).await.ok()?;
+        let n = sock.read(&mut buf).await.ok()?;
+        let known = buf[..n] == *b"\x01\x04user\x05p@%41";
+        sock.write_all(&[1, u8::from(!known)]).await.ok()?;
+        let n = sock.read(&mut buf).await.ok().filter(|_| known)?;
+        assert_eq!(buf[..4], [5, 1, 0, 3]);
+        sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+        Some(String::from_utf8_lossy(&buf[5..n - 2]).into_owned())
+    }
+
+    #[tokio::test]
+    async fn both_clients_speak_socks5() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!(
+            "socks5h://user:p%40%2541@{}",
+            listener.local_addr().unwrap()
+        );
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let host = socks_handshake(&mut sock).await;
+                assert_eq!(host.as_deref(), Some("example.invalid"));
+                let _ = sock.read(&mut [0; 512]).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+        let api = build_client(Some(&proxy)).unwrap();
+        let web = crate::web::build_client(&[], &Default::default(), Some(&proxy)).unwrap();
+        let url = "http://example.invalid/";
+        let text = api.get(url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(text, "ok");
+        let text = web.get(url).send().await.unwrap().text().await.unwrap();
+        assert_eq!(text, "ok");
     }
 
     #[test]

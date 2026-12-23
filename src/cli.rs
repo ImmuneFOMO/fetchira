@@ -111,6 +111,59 @@ pub fn lock_config(home: &Path) -> anyhow::Result<std::fs::File> {
     Ok(lock)
 }
 
+pub const PROXY_LOGINS_KEPT: &str = "proxy-logins-kept";
+
+/// Once per home: a web account's proxy saved by v0.1.27 keeps the login that version sent.
+pub async fn keep_proxy_logins(home: &Path) -> anyhow::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Saved {
+        #[serde(default)]
+        account: Vec<SavedAccount>,
+    }
+    #[derive(serde::Deserialize)]
+    struct SavedAccount {
+        provider: ProviderKind,
+        label: String,
+        proxy: Option<toml::Spanned<String>>,
+    }
+    let done = home.join(PROXY_LOGINS_KEPT);
+    if done.exists() {
+        return Ok(());
+    }
+    let _admission = crate::instances::admit_request(home)?;
+    let _lock = lock_config(home)?;
+    let path = cfg_path(home);
+    let db = config::resolve_db(home, &load_or_builtin(home)?.db_path);
+    // Without a database no older version ran here.
+    if !done.exists() && path.exists() && Path::new(&db).exists() {
+        let old = std::fs::read_to_string(&path)?;
+        let mut text = old.clone();
+        // From the end, so the spans still to come stay valid.
+        for a in toml::from_str::<Saved>(&old)?.account.iter().rev() {
+            let Some(proxy) = a.proxy.as_ref().filter(|_| a.provider.is_web()) else {
+                continue;
+            };
+            if proxy.get_ref() == "pool" {
+                let store = Store::open(&db).await?;
+                let sticky = store.proxy_for(&a.label).await?;
+                if let Some(kept) = sticky.as_deref().and_then(crate::proxy::keep_login) {
+                    store.replace_proxy(&a.label, &kept).await?;
+                }
+            } else if a.provider != ProviderKind::ChatgptWeb {
+                // Not ChatGPT's: v0.1.27's browser used no proxy, so a right URL looked fine there.
+                if let Some(kept) = crate::proxy::keep_login(proxy.get_ref()) {
+                    text.replace_range(proxy.span(), &toml::Value::String(kept).to_string());
+                }
+            }
+        }
+        if text != old {
+            config::write_atomic(&path, &text, true)?;
+        }
+    }
+    config::write_atomic(&done, "", true)?;
+    Ok(())
+}
+
 async fn open_store(home: &Path, cfg: &Config) -> anyhow::Result<Store> {
     Ok(Store::open(&config::resolve_db(home, &cfg.db_path)).await?)
 }
@@ -719,7 +772,7 @@ pub async fn record_identity(
     proxy: Option<&str>,
 ) {
     let session = web::parse_session(raw_session);
-    let proxy = proxy.filter(|p| p.starts_with("http"));
+    let proxy = proxy.filter(|p| *p != "pool");
     if let Ok(client) = web::build_client(&session.cookies, &session.headers, proxy) {
         let p = crate::providers::Provider::new(kind);
         if let Some(id) = p.account_identity(&client).await {
@@ -3537,6 +3590,54 @@ mod tests {
         assert!(local.contains(&"keenable-1".to_string()), "{local:?}");
         assert_eq!(local.last().map(String::as_str), Some("mine"));
         assert_eq!(hosted, ["mine"]);
+    }
+
+    #[tokio::test]
+    async fn proxies_of_an_older_version_keep_their_login_once() {
+        let home = std::env::temp_dir().join(format!("fetchira-logins-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        let (toml, done) = (home.join("fetchira.toml"), home.join(PROXY_LOGINS_KEPT));
+        let url = "http://user:ab%41c@1.2.3.4:80";
+        let account = |provider: &str, label: &str, proxy: &str| {
+            format!(
+                "[[account]]\nprovider = \"{provider}\"\nlabel = \"{label}\"\nproxy = {proxy}\n\n"
+            )
+        };
+        let config = |web: &str| {
+            format!("# mine\n{}", account("grok_web", "grok-1", web))
+                + &account("serper", "serper-1", &format!("\"{url}\""))
+                + &account("chatgpt_web", "chatgpt-1", &format!("\"{url}\""))
+                + &account("chatgpt_web", "chatgpt-2", "\"pool\"")
+                + &account("gemini_web", "gemini-1", "\"pool\"  # sticky")
+        };
+        let old = config(&format!("'{url}'   # home"));
+        std::fs::write(&toml, &old).unwrap();
+        let read = || std::fs::read_to_string(&toml).unwrap();
+
+        keep_proxy_logins(&home).await.unwrap();
+        assert_eq!(read(), old);
+        std::fs::remove_file(&done).unwrap();
+
+        let db = home.join("usage.db");
+        let store = Store::open(db.to_str().unwrap()).await.unwrap();
+        for label in ["gemini-1", "chatgpt-2"] {
+            store.assign_proxy(label, url).await.unwrap();
+        }
+        let kept = "1.2.3.4:80:user:ab%41c";
+        for _ in 0..2 {
+            keep_proxy_logins(&home).await.unwrap();
+            assert_eq!(read(), config(&format!("\"{kept}\"   # home")));
+            for label in ["gemini-1", "chatgpt-2"] {
+                let sticky = store.proxy_for(label).await.unwrap();
+                assert_eq!(sticky.as_deref(), Some(kept));
+            }
+            std::fs::remove_file(&done).unwrap();
+        }
+        keep_proxy_logins(&home).await.unwrap();
+        std::fs::write(&toml, &old).unwrap();
+        keep_proxy_logins(&home).await.unwrap();
+        assert_eq!(read(), old);
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[tokio::test]

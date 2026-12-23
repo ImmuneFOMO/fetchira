@@ -172,8 +172,12 @@ async fn run() -> anyhow::Result<()> {
         .init();
 
     use std::io::IsTerminal;
-    let mut args = std::env::args().skip(1);
-    let cmd = args.next();
+    let raw_args: Vec<_> = std::env::args().skip(1).collect();
+    let cmd = raw_args.first().cloned();
+    let mut args = raw_args.into_iter().skip(1);
+    let help_arg = args
+        .clone()
+        .any(|arg| matches!(arg.as_str(), "-h" | "--help"));
     // Passive "new version available" nudge — stderr + TTY only (self-silences under MCP
     // stdio). Skip the serve path (explicit `serve`, or bare with piped stdin) and `update`.
     let serving = matches!(cmd.as_deref(), Some("serve"))
@@ -230,6 +234,26 @@ async fn run() -> anyhow::Result<()> {
         )
     {
         fetchira::update::finish_upgrade_on_start(&home);
+    }
+    // A parse error quotes the config line, which can hold a key.
+    if !help_arg
+        && !matches!(
+            cmd.as_deref(),
+            Some(
+                "update"
+                    | "upgrade"
+                    | "--finish-upgrade"
+                    | "help"
+                    | "-h"
+                    | "--help"
+                    | "--version"
+                    | "-V"
+                    | "version"
+            )
+        )
+        && cli::keep_proxy_logins(&home).await.is_err()
+    {
+        tracing::warn!("proxies saved by an older version were left as they are");
     }
     match cmd.as_deref() {
         Some("setup") => {

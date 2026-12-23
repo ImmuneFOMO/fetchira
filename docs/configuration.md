@@ -6,7 +6,8 @@
 
 Fetchira uses `$FETCHIRA_HOME`, otherwise `$XDG_CONFIG_HOME/fetchira`, otherwise
 `~/.config/fetchira`. The directory holds `fetchira.toml`, `usage.db`, captured sessions,
-image outputs and update state. A relative `db_path` is resolved inside that directory.
+image outputs and update state. A relative `db_path` is resolved inside that directory. To move
+or copy a setup, take the whole directory, not single files.
 
 Keys come from the process environment or `$FETCHIRA_HOME/.env` (default
 `~/.config/fetchira/.env`); variables already set in the process take precedence. A `.env` in
@@ -109,7 +110,9 @@ fetchira proxy LABEL direct
 ```
 
 `pool` needs `[proxy_pool]` in the config; see the example file. Accounts keep a stable pool
-assignment. Provider availability can depend on the account's region and proxy.
+assignment. Provider availability can depend on the account's region and proxy. A proxy can be
+`http`, `https` or `socks5`, with or without a login. In a URL, percent-encode special characters
+of the login (`%25` for `%`); `ip:port:user:password` is taken as it is.
 
 Logs go to stderr; set `RUST_LOG=fetchira=debug` for diagnostics. The dashboard Debug tab
 uses a bounded request/response log (24-hour retention by default). Disable capture with:

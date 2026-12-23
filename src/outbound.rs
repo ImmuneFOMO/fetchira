@@ -114,6 +114,14 @@ mod tests {
     use super::*;
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
+    #[test]
+    fn a_socks_proxy_stays_out_of_hosted_workers() {
+        assert!(validate_proxy("http://u:p@proxy.example:1080").is_ok());
+        for p in ["socks5://proxy.example:1080", "socks5h://u:p@1.2.3.4:1080"] {
+            assert!(validate_proxy(p).is_err(), "{p}");
+        }
+    }
+
     #[tokio::test]
     async fn hosted_guards() {
         let worker = crate::config::hosted_worker();

@@ -775,6 +775,7 @@ fn mask_proxy(proxy: &str) -> String {
     if proxy == "direct" || proxy == "pool" {
         return proxy.to_string();
     }
+    let proxy = &crate::proxy::normalize(proxy);
     let after_scheme = proxy.split_once("://").map(|(_, r)| r).unwrap_or(proxy);
     let host_port = after_scheme.rsplit('@').next().unwrap_or(after_scheme);
     let (host, port) = match host_port.rsplit_once(':') {
@@ -3913,10 +3914,12 @@ mod tests {
         assert_eq!(window_or_period(None, "2026-08"), "monthly");
         assert_eq!(window_or_period(Some(7200), "2026-08"), "2h");
         assert_eq!(mask_proxy("direct"), "direct");
-        assert_eq!(
-            mask_proxy("http://user:pass@192.0.2.123:6184"),
-            "192.0.2.x:6184"
-        );
+        for proxy in [
+            "http://user:pass@192.0.2.123:6184",
+            "192.0.2.123:6184:user:pass",
+        ] {
+            assert_eq!(mask_proxy(proxy), "192.0.2.x:6184");
+        }
     }
 
     #[tokio::test]

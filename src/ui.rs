@@ -2085,6 +2085,7 @@ fn mask_proxy(proxy: &str) -> String {
     if proxy == "direct" || proxy == "pool" {
         return proxy.to_string();
     }
+    let proxy = &crate::proxy::normalize(proxy);
     let after_scheme = proxy.split_once("://").map(|(_, r)| r).unwrap_or(proxy);
     let host_port = after_scheme.rsplit('@').next().unwrap_or(after_scheme);
     let (host, port) = match host_port.rsplit_once(':') {

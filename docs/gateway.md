@@ -175,7 +175,8 @@ cookie, exact Origin and CSRF token, consuming that settings session. The settin
 page downloads a streamed tar containing `fetchira.toml` and a consistent, sanitized
 `usage.db` retaining only `usage`, `provider_cooldown`, `live_quota` and
 `research_job`, including stored research results; everything else is excluded.
-Extract these into a self-hosted instance home. Provider credentials
+An empty `proxy-logins-kept` says that saved proxy logins already have their current form.
+Extract all files into a self-hosted instance home. Provider credentials
 are excluded unless `include_credentials=true` is explicitly confirmed. Sessions,
 OAuth state, API keys, debug captures and gateway state are always excluded.
 Responses use attachment, no-store and no-referrer headers. Transient snapshots
