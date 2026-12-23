@@ -82,7 +82,7 @@ pub struct SearchArgs {
     /// are documented by usage for that provider; omission uses its default. Ignored by the API providers.
     pub model: Option<String>,
     /// Provider-specific mode. grok: "auto"/"fast"/"expert"/"heavy" (search defaults to fast,
-    /// deep_research to heavy then expert); keenable "realtime"/"pro"; nimble "standard".
+    /// deep_research to expert, or heavy then expert with depth=deep); keenable "realtime"/"pro"; nimble "standard".
     pub mode: Option<String>,
     /// Research niche: "web" (default), "news", or "academic" — steers to a fitting backend.
     pub topic: Option<String>,

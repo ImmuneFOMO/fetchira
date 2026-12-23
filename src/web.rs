@@ -45,8 +45,7 @@ fn slash() -> String {
     "/".into()
 }
 
-/// A captured web session: cookies plus any extra default headers to send with them. (grok's
-/// `x-statsig-id` is not a cookie — it's generated per request in `providers::grok_web`.)
+/// A captured web session: cookies plus any extra default headers to send with them.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct Session {
     #[serde(default)]

@@ -92,7 +92,7 @@ pub async fn token(base: &str, client: &wreq::Client, ctx: &Ctx) -> Result<Strin
 }
 
 // Build id is page-global (not per-account), so one cached value serves every call; dropped on a 403 so
-// the next call re-scrapes a rotated deploy. Mirrors grok_statsig's cache.
+// the next call re-scrapes a rotated deploy.
 static BUILD: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 pub async fn invalidate() {

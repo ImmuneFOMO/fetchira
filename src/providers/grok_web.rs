@@ -2,42 +2,10 @@ use base64::Engine;
 use serde_json::{json, Value};
 
 use super::{
-    grok_statsig, uuid4, with_sources, Capability, FeatureLimit, Input, LiveLimits, LiveQuota,
-    ModelInfo, OutImage, Outcome,
+    uuid4, with_sources, Capability, FeatureLimit, Input, LiveLimits, LiveQuota, ModelInfo,
+    OutImage, Outcome,
 };
 use crate::error::{Error, Result};
-
-/// grok's degraded-mode `x-statsig-id`: base64 of a thrown `TypeError`. Chat submit, rate-limits,
-/// and subscriptions reject it (they need a real signed token — see `grok_statsig`); `/rest/auth/get-user`
-/// still takes it, so the identity poll skips the scrape. A *static* value gets fingerprinted, so
-/// randomize each call.
-fn statsig_id() -> String {
-    let props = [
-        "childNodes",
-        "children",
-        "firstChild",
-        "parentNode",
-        "nextSibling",
-        "classList",
-    ];
-    let kinds = ["null", "undefined"];
-    let msg = format!(
-        "x1:TypeError: Cannot read properties of {} (reading '{}')",
-        kinds[pick(kinds.len())],
-        props[pick(props.len())],
-    );
-    base64::engine::general_purpose::STANDARD.encode(msg)
-}
-
-fn pick(n: usize) -> usize {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static C: AtomicU64 = AtomicU64::new(0);
-    let t = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    ((t ^ C.fetch_add(0x9E37_79B9, Ordering::Relaxed)) as usize) % n
-}
 
 pub async fn call(
     base: &str,
@@ -53,7 +21,7 @@ pub async fn call(
     }
     let query = input.need_query()?;
     let image = matches!(cap, Capability::Image);
-    let mode = select(cap, input);
+    let mut mode = select(cap, input);
 
     let (conversation, parent) = match input.session.as_deref() {
         Some(session) => match session.split_once('|') {
@@ -67,7 +35,6 @@ pub async fn call(
         Some(conv) => format!("{base}/rest/app-chat/conversations/{conv}/responses"),
         None => format!("{base}/rest/app-chat/conversations/new"),
     };
-    let path = url.strip_prefix(base).unwrap_or(&url);
 
     // Optional attachments: upload each, reference by id. grok caps at 4 per turn.
     let mut file_ids = Vec::new();
@@ -85,11 +52,11 @@ pub async fn call(
         "returnImageBytes": false,
         "returnRawGrokInXaiRequest": false,
         "enableImageStreaming": image,
-        "imageGenerationCount": if image { 2 } else { 0 },
+        "imageGenerationCount": if image { 1 } else { 0 },
         "forceConcise": false,
         "enableSideBySide": true,
         "sendFinalMetadata": true,
-        "disableTextFollowUps": false,
+        "disableTextFollowUps": true,
         "responseMetadata": {},
         "disableMemory": true,
         "forceSideBySide": false,
@@ -97,26 +64,40 @@ pub async fn call(
         "disableSelfHarmShortCircuit": false,
         "collectionIds": [],
         "disabledConnectorIds": [],
-        "modeId": mode,
     });
     if let Some(parent) = parent {
         body["parentResponseId"] = json!(parent);
     }
-    let body = body.to_string();
 
-    let mut resp = send(base, client, &url, path, &body).await?;
-    // A 403 is grok's app anti-bot — usually a rotated build/seed. Drop the cached statsig and retry.
-    if resp.status().as_u16() == 403 {
-        grok_statsig::invalidate().await;
-        resp = send(base, client, &url, path, &body).await?;
-    }
-    let status = resp.status().as_u16();
-    let retry_after = crate::error::parse_retry_after(
-        resp.headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok()),
-    );
-    let text = resp.text().await.unwrap_or_default();
+    let (status, retry_after, text) = loop {
+        body["modeId"] = json!(mode);
+        let resp = send(base, client, &url, &body.to_string()).await?;
+        let status = resp.status().as_u16();
+        let retry_after = crate::error::parse_retry_after(
+            resp.headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok()),
+        );
+        let text = match resp.text().await {
+            Err(e) if status == 200 => return Err(e.into()),
+            text => text.unwrap_or_default(),
+        };
+        let no_heavy = status == 429
+            || (status == 403 && text.contains("Model is not found"))
+            || matches!(
+                parse_with_conversation(&text, None),
+                Err(Error::RateLimit { .. })
+            );
+        let forced = input
+            .mode
+            .as_deref()
+            .is_some_and(|m| m.eq_ignore_ascii_case("heavy"));
+        if mode == "heavy" && !forced && no_heavy {
+            mode = "expert";
+            continue;
+        }
+        break (status, retry_after, text);
+    };
     match status {
         401 => {
             return Err(Error::Provider {
@@ -129,8 +110,7 @@ pub async fn call(
             })
         }
         403 => {
-            // Still rejected after a fresh statsig scrape — IP reputation/rate, or a build whose
-            // generator we couldn't follow. Re-login won't help; the router fails over.
+            // grok's app anti-bot (IP reputation/rate). Re-login won't help; the router fails over.
             return Err(Error::Provider {
                 provider: "grok_web",
                 status,
@@ -143,7 +123,14 @@ pub async fn call(
                 retry_after,
             ))
         }
-        _ => {}
+        200 => {}
+        _ => {
+            return Err(Error::Provider {
+                provider: "grok_web",
+                status,
+                body: snippet(&text),
+            })
+        }
     }
     if image {
         return image_out(base, client, &text).await.map_err(|e| match e {
@@ -185,21 +172,32 @@ async fn image_out(base: &str, client: &wreq::Client, ndjson: &str) -> Result<Ou
         // Current build: the image renders async. The send returns only the conversation id; get the
         // response id(s) from /response-node, then poll /load-responses until generatedImageUrls lands.
         None => {
-            let conv = find_str(&json_lines(ndjson), "conversationId")
-                .ok_or(Error::BadResponse("grok_web"))?;
-            let mut got = None;
+            let lines = json_lines(ndjson);
+            if let Some(e) = lines
+                .as_array()
+                .and_then(|a| a.iter().find_map(stream_error))
+            {
+                return Err(e);
+            }
+            let conv = find_str(&lines, "conversationId").ok_or(Error::BadResponse("grok_web"))?;
             // The send returns only the conversation frame; the render is async. Fetch the response
             // ids, then poll load-responses until the image file attachment lands (~a few seconds).
-            for _ in 0..12 {
-                if let Ok(rids) = response_ids(base, client, &conv).await {
-                    if let Some(r) = load_response_image(base, client, &conv, &rids).await? {
-                        got = Some(r);
-                        break;
+            let poll = async {
+                for _ in 0..12 {
+                    if let Ok(rids) = response_ids(base, client, &conv).await {
+                        if let Ok(Some(r)) = load_response_image(base, client, &conv, &rids).await {
+                            return Some(r);
+                        }
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            }
-            got.ok_or(Error::BadResponse("grok_web"))?
+                None
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(60), poll)
+                .await
+                .ok()
+                .flatten()
+                .ok_or(Error::BadResponse("grok_web"))?
         }
     };
     let url = if rel.starts_with("http") {
@@ -213,8 +211,15 @@ async fn image_out(base: &str, client: &wreq::Client, ndjson: &str) -> Result<Ou
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("image/jpeg")
+        .unwrap_or_default()
         .to_string();
+    if !resp.status().is_success() || !mime.starts_with("image/") {
+        return Err(Error::Provider {
+            provider: "grok_web",
+            status: 0,
+            body: format!("image download failed ({})", resp.status()),
+        });
+    }
     let bytes = resp
         .bytes()
         .await
@@ -229,11 +234,9 @@ async fn image_out(base: &str, client: &wreq::Client, ndjson: &str) -> Result<Ou
 /// send doesn't hand these back for an async image turn, so we fetch them separately.
 async fn response_ids(base: &str, client: &wreq::Client, conv: &str) -> Result<Vec<String>> {
     let path = format!("/rest/app-chat/conversations/{conv}/response-node");
-    let statsig = grok_statsig::current(base, client).await?;
     let resp = client
         .get(format!("{base}{path}"))
         .header("origin", base)
-        .header("x-statsig-id", statsig.token("GET", &path))
         .header("x-xai-request-id", uuid4())
         .send()
         .await?;
@@ -267,12 +270,10 @@ async fn load_response_image(
     rids: &[String],
 ) -> Result<Option<String>> {
     let path = format!("/rest/app-chat/conversations/{conv}/load-responses");
-    let statsig = grok_statsig::current(base, client).await?;
     let resp = client
         .post(format!("{base}{path}"))
         .header("content-type", "application/json")
         .header("origin", base)
-        .header("x-statsig-id", statsig.token("POST", &path))
         .header("x-xai-request-id", uuid4())
         .body(json!({ "responseIds": rids }).to_string())
         .send()
@@ -292,6 +293,8 @@ fn generated_image_uri(v: &Value) -> Option<String> {
     v.get("responses")?
         .as_array()?
         .iter()
+        // The user's own turn is listed too, with the uploads of an image edit.
+        .filter(|r| r["sender"] != "human")
         .flat_map(|r| {
             r.get("fileAttachmentsMetadata")
                 .and_then(|m| m.as_array())
@@ -346,15 +349,7 @@ fn find_val<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     }
 }
 
-/// One POST attempt with a freshly minted `x-statsig-id` for the current build.
-async fn send(
-    base: &str,
-    client: &wreq::Client,
-    url: &str,
-    path: &str,
-    body: &str,
-) -> Result<wreq::Response> {
-    let statsig = grok_statsig::current(base, client).await?;
+async fn send(base: &str, client: &wreq::Client, url: &str, body: &str) -> Result<wreq::Response> {
     Ok(client
         .post(url)
         .header("content-type", "application/json")
@@ -363,7 +358,6 @@ async fn send(
             "sentry-public_key=b311e0f2690c81f25e2c4cf6d4f7ce1c",
         )
         .header("origin", base)
-        .header("x-statsig-id", statsig.token("POST", path))
         .header("x-xai-request-id", uuid4())
         .body(body.to_string())
         .send()
@@ -371,7 +365,7 @@ async fn send(
 }
 
 /// Upload a local file to grok and return its `fileMetadataId` for the chat body's `fileAttachments`.
-/// Same JSON+base64 shape and statsig/403 handling as the chat submit.
+/// Same JSON+base64 shape as the chat submit.
 async fn upload(base: &str, client: &wreq::Client, path: &str) -> Result<String> {
     let bytes = tokio::fs::read(path).await?;
     let name = std::path::Path::new(path)
@@ -385,14 +379,19 @@ async fn upload(base: &str, client: &wreq::Client, path: &str) -> Result<String>
     })
     .to_string();
     let url = format!("{base}/rest/app-chat/upload-file");
-    let path = "/rest/app-chat/upload-file";
 
-    let mut resp = send(base, client, &url, path, &body).await?;
-    if resp.status().as_u16() == 403 {
-        grok_statsig::invalidate().await;
-        resp = send(base, client, &url, path, &body).await?;
-    }
+    let resp = send(base, client, &url, &body).await?;
     let status = resp.status().as_u16();
+    if status == 429 {
+        return Err(Error::rate_limit_after(
+            "grok_web: file upload rate limited",
+            crate::error::parse_retry_after(
+                resp.headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok()),
+            ),
+        ));
+    }
     let text = resp.text().await.unwrap_or_default();
     if status != 200 {
         return Err(Error::Provider {
@@ -450,26 +449,12 @@ pub async fn rate_limit(base: &str, client: &wreq::Client, model: &str) -> Resul
 }
 
 async fn grok_get(base: &str, client: &wreq::Client, path: &str) -> Result<(u16, String)> {
-    let url = format!("{base}{path}");
-    let token = grok_statsig::current(base, client)
-        .await
-        .ok()
-        .map(|s| s.token("GET", path));
-    let build = |tok: Option<&str>| {
-        let mut req = client
-            .get(&url)
-            .header("origin", base)
-            .header("x-xai-request-id", uuid4());
-        if let Some(t) = tok {
-            req = req.header("x-statsig-id", t);
-        }
-        req
-    };
-    let mut resp = build(token.as_deref()).send().await?;
-    if resp.status().as_u16() == 403 {
-        grok_statsig::invalidate().await;
-        resp = build(None).send().await?;
-    }
+    let resp = client
+        .get(format!("{base}{path}"))
+        .header("origin", base)
+        .header("x-xai-request-id", uuid4())
+        .send()
+        .await?;
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     Ok((status, text))
@@ -481,34 +466,20 @@ async fn grok_post(
     path: &str,
     body: String,
 ) -> Result<(u16, String)> {
-    let url = format!("{base}{path}");
-    let token = grok_statsig::current(base, client)
-        .await
-        .ok()
-        .map(|s| s.token("POST", path));
-    let build = |tok: Option<&str>| {
-        let mut req = client
-            .post(&url)
-            .header("content-type", "application/json")
-            .header("origin", base)
-            .header("x-xai-request-id", uuid4())
-            .body(body.clone());
-        if let Some(t) = tok {
-            req = req.header("x-statsig-id", t);
-        }
-        req
-    };
-    let mut resp = build(token.as_deref()).send().await?;
-    if resp.status().as_u16() == 403 {
-        grok_statsig::invalidate().await;
-        resp = build(None).send().await?;
-    }
+    let resp = client
+        .post(format!("{base}{path}"))
+        .header("content-type", "application/json")
+        .header("origin", base)
+        .header("x-xai-request-id", uuid4())
+        .body(body)
+        .send()
+        .await?;
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap_or_default();
     Ok((status, text))
 }
 
-pub(crate) fn parse_rate_limit(v: &Value) -> Result<LiveQuota> {
+fn parse_rate_limit(v: &Value) -> Result<LiveQuota> {
     Ok(LiveQuota {
         remaining: v
             .get("remainingQueries")
@@ -531,22 +502,27 @@ pub(crate) fn parse_rate_limit(v: &Value) -> Result<LiveQuota> {
 /// modes. Free/inactive → only Fast is real; Expert/Heavy/deep_research read 0/0. Fast/Auto share
 /// grok-4-auto, Expert = grok-4 (reasoning), Heavy = grok-4-heavy (a Heavy-capable tier only).
 pub(crate) async fn limits(base: &str, client: &wreq::Client) -> Result<LiveLimits> {
-    let sub = subscription(base, client).await;
-    let user_tier = if sub.is_none() {
-        plan_from_user(base, client).await.and_then(|(_, t)| t)
-    } else {
-        None
-    };
-    let fast_q = rate_limit(base, client, "grok-4-auto").await.ok();
-    let expert_q = rate_limit(base, client, "grok-4").await.ok();
-    let heavy_q = rate_limit(base, client, "grok-4-heavy").await.ok();
-    limits_from(sub, user_tier, fast_q, expert_q, heavy_q)
+    let ((sub, user_tier), fast_q, expert_q, heavy_q) = tokio::join!(
+        async {
+            let sub = subscription(base, client).await;
+            let user_tier = if sub.is_none() {
+                plan_from_user(base, client).await.and_then(|(_, t)| t)
+            } else {
+                None
+            };
+            (sub, user_tier)
+        },
+        rate_limit(base, client, "grok-4-auto"),
+        rate_limit(base, client, "grok-4"),
+        rate_limit(base, client, "grok-4-heavy"),
+    );
+    limits_from(sub, user_tier, fast_q.ok(), expert_q.ok(), heavy_q.ok())
 }
 
 /// Build the dashboard catalog from live `/rest/subscriptions` + `/rest/rate-limits` only.
 /// A failed poll is `None`/`Err`, not free/0/0 — those numbers only appear when the endpoint said so.
 /// `user_tier` is a get-user label used only when subscriptions missed; it never locks modes.
-pub(crate) fn limits_from(
+fn limits_from(
     sub: Option<(bool, Option<String>)>,
     user_tier: Option<String>,
     fast_q: Option<LiveQuota>,
@@ -602,7 +578,11 @@ pub(crate) fn limits_from(
     models.extend(mk("heavy", "Heavy", heavy_q, heavy_ok));
 
     let features = if expert_ok {
+        // Research runs on either mode, so the account can take one while any of them has quota.
         expert_q
+            .into_iter()
+            .chain(heavy_q.filter(|_| heavy_ok))
+            .max_by_key(|q| q.remaining)
             .map(|q| FeatureLimit {
                 feature: "deep_research".into(),
                 remaining: q.remaining,
@@ -637,8 +617,7 @@ pub(crate) fn limits_from(
 }
 
 /// Read the account's subscription state: `(is_active, raw_tier)`. Cookie session is enough on
-/// grok.com (the browser sends no statsig). A real signed token is used when the scrape works;
-/// the degraded TypeError token is rejected and would look like free. No ACTIVE row = free.
+/// grok.com. No ACTIVE row = free.
 async fn subscription(base: &str, client: &wreq::Client) -> Option<(bool, Option<String>)> {
     let (status, body) = match grok_get(base, client, "/rest/subscriptions").await {
         Ok(v) => v,
@@ -667,7 +646,6 @@ async fn plan_from_user(base: &str, client: &wreq::Client) -> Option<(bool, Opti
     let resp = client
         .get(format!("{base}/rest/auth/get-user"))
         .header("origin", base)
-        .header("x-statsig-id", statsig_id())
         .header("x-xai-request-id", uuid4())
         .send()
         .await
@@ -701,7 +679,7 @@ fn plan_from_user_json(v: &Value) -> Option<String> {
     }
 }
 
-pub(crate) fn parse_subscriptions(v: &Value) -> (bool, Option<String>) {
+fn parse_subscriptions(v: &Value) -> (bool, Option<String>) {
     let Some(arr) = v["subscriptions"].as_array() else {
         return (false, None);
     };
@@ -764,12 +742,10 @@ fn product_tier(s: &Value) -> Option<String> {
 }
 
 /// The signed-in account's email, for the dashboard's masked display and duplicate-account
-/// detection. `/rest/auth/get-user` takes the degraded statsig like the subscription poll. Prefer
-/// `email`; fall back to `xUsername` (X-login accounts carry no email) then `googleEmail`.
+/// detection. Prefer `email`; fall back to `xUsername` (X-login accounts carry no email) then `googleEmail`.
 pub(crate) async fn identity(base: &str, client: &wreq::Client) -> Result<Option<String>> {
     let resp = client
         .get(format!("{base}/rest/auth/get-user"))
-        .header("x-statsig-id", statsig_id())
         .header("x-xai-request-id", uuid4())
         .send()
         .await?;
@@ -813,7 +789,7 @@ fn friendly_tier(raw: Option<String>, active: bool) -> Option<String> {
 /// for every account, so it's only sent when explicitly requested via `mode`. grok's anti-bot now
 /// rejects the old `modelName`/`deepsearchPreset`/`isReasoning` body fields, so one `modeId` carries
 /// the whole selection. Absent an explicit `mode`, deep_research honours `depth`: `deep` starts on
-/// Heavy (falls back to Expert on quota lock), everything else on Expert.
+/// Heavy (`call` falls back to Expert when the plan lacks it or it's spent), everything else on Expert.
 fn select(cap: Capability, input: &Input) -> &'static str {
     let mode = match cap {
         Capability::DeepResearch => match input.depth.as_deref() {
@@ -835,16 +811,37 @@ fn select(cap: Capability, input: &Input) -> &'static str {
     }
 }
 
-/// Parse newline-delimited JSON. Prefer the terminal `modelResponse.message`; otherwise
-/// concatenate streamed string `token`s. Collect `webSearchResults` as sources and the
-/// `conversationId` as the resume token.
+fn stream_error(line: &Value) -> Option<Error> {
+    let error = line.get("error")?;
+    let code = error["code"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16;
+    let message = error["message"].as_str().unwrap_or("stream error");
+    // Grok sends gRPC codes here, which the router would read as HTTP statuses.
+    let status = match code {
+        8 | 429 => return Some(Error::rate_limit(format!("grok_web: {message}"))),
+        402 => return Some(Error::QuotaExceeded(format!("grok_web: {message}"))),
+        3 => 400,
+        5 => 404,
+        7 => 403,
+        16 => 401,
+        400..=599 => code,
+        _ => 0,
+    };
+    Some(Error::Provider {
+        provider: "grok_web",
+        status,
+        body: message.to_string(),
+    })
+}
+
+/// Parse newline-delimited JSON. The answer is the terminal `modelResponse.message`: a stream
+/// without one was cut, and its `token`s mix in thinking. Collect `webSearchResults` as sources and
+/// the `conversationId` as the resume token.
 #[cfg(test)]
 fn parse(ndjson: &str) -> Result<Outcome> {
     parse_with_conversation(ndjson, None)
 }
 
 fn parse_with_conversation(ndjson: &str, conversation: Option<&str>) -> Result<Outcome> {
-    let mut tokens = String::new();
     let mut final_msg: Option<String> = None;
     let mut sources: Vec<String> = Vec::new();
     let mut conv: Option<String> = conversation.map(str::to_owned);
@@ -859,18 +856,8 @@ fn parse_with_conversation(ndjson: &str, conversation: Option<&str>) -> Result<O
             Ok(v) => v,
             Err(_) => continue,
         };
-        if let Some(error) = v.get("error") {
-            let code = error["code"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16;
-            let message = error["message"].as_str().unwrap_or("stream error");
-            return Err(match code {
-                429 => Error::rate_limit(format!("grok_web: {message}")),
-                402 => Error::QuotaExceeded(format!("grok_web: {message}")),
-                _ => Error::Provider {
-                    provider: "grok_web",
-                    status: code,
-                    body: message.to_string(),
-                },
-            });
+        if let Some(e) = stream_error(&v) {
+            return Err(e);
         }
         if conv.is_none() {
             conv = find_str(&v, "conversationId");
@@ -883,13 +870,6 @@ fn parse_with_conversation(ndjson: &str, conversation: Option<&str>) -> Result<O
         let model = resp.get("modelResponse").unwrap_or(&Value::Null);
         if let Some(id) = model.get("responseId").and_then(Value::as_str) {
             response_id = Some(id.to_string());
-        }
-        if let Some(tok) = resp
-            .get("token")
-            .or_else(|| model.get("token"))
-            .and_then(|t| t.as_str())
-        {
-            tokens.push_str(tok);
         }
         if let Some(m) = resp
             .get("modelResponse")
@@ -914,7 +894,7 @@ fn parse_with_conversation(ndjson: &str, conversation: Option<&str>) -> Result<O
         }
     }
 
-    let answer = final_msg.unwrap_or(tokens);
+    let answer = final_msg.unwrap_or_default();
     if answer.trim().is_empty() {
         return Err(Error::BadResponse("grok_web"));
     }
@@ -989,6 +969,16 @@ mod tests {
     }
 
     #[test]
+    fn stream_without_a_final_message_is_an_error() {
+        let cut = [
+            r#"{"result":{"response":{"token":"Thinking about it","isThinking":true}}}"#,
+            r#"{"result":{"response":{"token":"The answer is","isThinking":false}}}"#,
+        ]
+        .join("\n");
+        assert!(matches!(parse(&cut), Err(Error::BadResponse(_))));
+    }
+
+    #[test]
     fn parses_continuation_without_response_envelope() {
         let lines = [
             r#"{"result":{"userResponse":{"message":"Repeat my answer","sender":"human"}}}"#,
@@ -1031,6 +1021,35 @@ mod tests {
             parse(other),
             Err(Error::Provider { status: 400, .. })
         ));
+        let grpc = |code: u16| json!({"error": {"code": code, "message": "m"}}).to_string();
+        assert!(matches!(parse(&grpc(8)), Err(Error::RateLimit { .. })));
+        for (code, http) in [(3, 400), (5, 404), (7, 403), (16, 401), (13, 0)] {
+            assert!(matches!(
+                parse(&grpc(code)),
+                Err(Error::Provider { status, .. }) if status == http
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn http_status_beats_the_body_code() {
+        use wiremock::{matchers::any, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(
+                ResponseTemplate::new(503).set_body_string(r#"{"error":{"code":5,"message":"m"}}"#),
+            )
+            .mount(&server)
+            .await;
+        let input = Input {
+            query: Some("q".into()),
+            ..Default::default()
+        };
+        let client = wreq::Client::new();
+        for cap in [Capability::Search, Capability::Image] {
+            let res = call(&server.uri(), &client, cap, &input).await;
+            assert!(matches!(res, Err(Error::Provider { status: 503, .. })));
+        }
     }
 
     #[test]
@@ -1079,8 +1098,10 @@ mod tests {
         // Current build: generatedImageUrls empty, the render is a fileAttachmentsMetadata image.
         let v: Value = serde_json::from_str(
             r#"{"responses":[
-                {"generatedImageUrls":[],"fileAttachmentsMetadata":[]},
-                {"generatedImageUrls":[],"fileAttachmentsMetadata":[
+                {"sender":"human","fileAttachmentsMetadata":[
+                    {"fileMimeType":"image/png","fileUri":"users/a/e/content"}
+                ]},
+                {"sender":"ASSISTANT","generatedImageUrls":[],"fileAttachmentsMetadata":[
                     {"fileMimeType":"image/jpeg","fileUri":"users/a/generated/e/image.jpg"}
                 ]}
             ]}"#,
@@ -1249,6 +1270,16 @@ mod tests {
         assert_eq!(h.total, Some(20));
         assert!(!h.locked);
         assert_eq!(ll.feature("deep_research").unwrap().remaining, 130);
+
+        let spent = Some(LiveQuota {
+            remaining: 0,
+            ..expert
+        });
+        for (tier, left) in [("SUPER_GROK_HEAVY", 17), ("SUPER_GROK_PRO", 0)] {
+            let sub = Some((true, Some(format!("SUBSCRIPTION_TIER_{tier}"))));
+            let ll = limits_from(sub, None, Some(fast), spent, Some(heavy)).unwrap();
+            assert_eq!(ll.feature("deep_research").unwrap().remaining, left);
+        }
     }
 
     #[test]
@@ -1279,12 +1310,154 @@ mod tests {
         assert_eq!(q.window_secs, 7200);
     }
 
-    #[test]
-    fn statsig_is_base64_x1() {
-        let raw = base64::engine::general_purpose::STANDARD
-            .decode(statsig_id())
+    #[tokio::test]
+    async fn failed_image_download_is_an_error() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        for (p, status, mime) in [
+            ("/ok", 200, "image/jpeg"),
+            ("/denied", 403, "text/html"),
+            ("/gone", 404, "image/png"),
+            ("/page", 200, "text/html"),
+        ] {
+            Mock::given(path(p))
+                .respond_with(ResponseTemplate::new(status).set_body_raw("x", mime))
+                .mount(&server)
+                .await;
+        }
+        let client = wreq::Client::new();
+        for p in ["ok", "denied", "gone", "page"] {
+            let sent = json!({"generatedImageUrls": [format!("{}/{p}", server.uri())]}).to_string();
+            let out = image_out(&server.uri(), &client, &sent).await;
+            assert_eq!(out.is_ok(), p == "ok", "{p}");
+        }
+    }
+
+    #[tokio::test]
+    async fn image_poll_survives_a_bad_reply() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let conv = "/rest/app-chat/conversations/c";
+        Mock::given(path(format!("{conv}/response-node")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"responseNodes": [{"responseId": "r"}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path(format!("{conv}/load-responses")))
+            .respond_with(ResponseTemplate::new(200).set_body_string("<html>"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        let file =
+            json!({"fileMimeType": "image/jpeg", "fileUri": format!("{}/img", server.uri())});
+        Mock::given(path(format!("{conv}/load-responses")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"responses": [{"fileAttachmentsMetadata": [file]}]})),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(path("/img"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw("x", "image/jpeg"))
+            .mount(&server)
+            .await;
+        let sent = r#"{"result":{"conversation":{"conversationId":"c"}}}"#;
+        let out = image_out(&server.uri(), &wreq::Client::new(), sent).await;
+        assert!(out.unwrap().image.is_some());
+    }
+
+    #[tokio::test]
+    async fn image_and_upload_rate_limits_are_kept() {
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let client = wreq::Client::new();
+        for (code, limited) in [(429, true), (402, false)] {
+            let line = json!({"error": {"code": code, "message": "spent"}}).to_string();
+            let err = image_out(&server.uri(), &client, &line).await.err();
+            assert!(match err {
+                Some(Error::RateLimit { .. }) => limited,
+                Some(Error::QuotaExceeded(_)) => !limited,
+                _ => false,
+            });
+        }
+        Mock::given(path("/rest/app-chat/upload-file"))
+            .respond_with(ResponseTemplate::new(429).insert_header("retry-after", "9"))
+            .mount(&server)
+            .await;
+        assert!(matches!(
+            upload(&server.uri(), &client, "Cargo.toml").await,
+            Err(Error::RateLimit { retry_after: Some(t), .. }) if t.as_secs() == 9
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_timeout_stays_a_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0; 8192]).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 9\r\n\r\n{")
+                .await;
+            std::future::pending::<()>().await;
+        });
+        let client = wreq::Client::builder()
+            .timeout(std::time::Duration::from_millis(500))
+            .build()
             .unwrap();
-        assert!(String::from_utf8(raw).unwrap().starts_with("x1:TypeError"));
+        let input = Input {
+            query: Some("q".into()),
+            ..Default::default()
+        };
+        let cut = call(&base, &client, Capability::DeepResearch, &input).await;
+        assert!(matches!(cut, Err(Error::Web(e)) if e.is_timeout()));
+    }
+
+    #[tokio::test]
+    async fn deep_research_falls_back_from_heavy_to_expert() {
+        use wiremock::{matchers::body_partial_json, Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        let no_model = r#"{"error":{"code":7,"message":"Model is not found","details":[]}}"#;
+        Mock::given(body_partial_json(json!({"modeId": "heavy"})))
+            .respond_with(ResponseTemplate::new(403).set_body_string(no_model))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let done = r#"{"result":{"response":{"modelResponse":{"message":"report"}}}}"#;
+        Mock::given(body_partial_json(json!({"modeId": "expert"})))
+            .respond_with(ResponseTemplate::new(200).set_body_string(done))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = wreq::Client::new();
+        let mut input = Input {
+            query: Some("q".into()),
+            depth: Some("deep".into()),
+            ..Default::default()
+        };
+        let out = call(&server.uri(), &client, Capability::DeepResearch, &input).await;
+        assert_eq!(out.unwrap().text, "report");
+        input.mode = Some("heavy".into());
+        let forced = call(&server.uri(), &client, Capability::DeepResearch, &input).await;
+        assert!(matches!(forced, Err(Error::Provider { status: 403, .. })));
+
+        let spent = MockServer::start().await;
+        let limited = r#"{"error":{"code":8,"message":"Too many requests"}}"#;
+        for (mode, reply) in [("heavy", limited), ("expert", done)] {
+            Mock::given(body_partial_json(json!({"modeId": mode})))
+                .respond_with(ResponseTemplate::new(200).set_body_string(reply))
+                .mount(&spent)
+                .await;
+        }
+        for (mode, falls_back) in [("", true), ("max", true), ("Heavy", false)] {
+            input.mode = Some(mode.into());
+            let out = call(&spent.uri(), &client, Capability::DeepResearch, &input).await;
+            assert_eq!(out.is_ok(), falls_back, "{mode}");
+        }
     }
 
     fn redact_grok_json(raw: &str) -> String {
