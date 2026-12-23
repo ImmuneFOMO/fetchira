@@ -147,12 +147,13 @@ pub async fn balance(base: &str, key: &str, client: &reqwest::Client) -> Result<
 // Every reply reports the day's dollar budget; `x-ratelimit-reset` is seconds to 00:00 UTC.
 fn budget(h: &reqwest::header::HeaderMap) -> Option<LiveBalance> {
     let num = |name: &str| -> Option<f64> { h.get(name)?.to_str().ok()?.parse().ok() };
-    let remaining =
-        num("x-ratelimit-remaining-usd")? + num("x-ratelimit-prepaid-remaining-usd").unwrap_or(0.0);
+    let prepaid = num("x-ratelimit-prepaid-remaining-usd").unwrap_or(0.0);
+    let remaining = num("x-ratelimit-remaining-usd")? + prepaid;
     Some(LiveBalance {
         remaining: (remaining / SEARCH_USD).round() as i64,
         total: (num("x-ratelimit-limit-usd").unwrap_or(remaining) / SEARCH_USD).round() as i64,
         usd: None,
+        paid: (prepaid / SEARCH_USD).round() as i64,
         reset_at: num("x-ratelimit-reset")
             .map(|secs| chrono::Utc::now().timestamp_millis() + (secs * 1000.0) as i64),
     })
@@ -246,6 +247,10 @@ mod tests {
         assert_eq!((b.remaining, b.total), (96, 100));
         let in_an_hour = chrono::Utc::now().timestamp_millis() + 3_600_000;
         assert!(b.reset_at.is_some_and(|r| (in_an_hour - r).abs() < 5000));
+        assert_eq!(b.paid, 0);
+        h.insert("x-ratelimit-prepaid-remaining-usd", "0.2".parse().unwrap());
+        let prepaid = budget(&h).unwrap();
+        assert_eq!((prepaid.remaining, prepaid.paid), (296, 200));
         assert!(budget(&reqwest::header::HeaderMap::new()).is_none());
     }
 

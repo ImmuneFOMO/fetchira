@@ -58,22 +58,56 @@ use `fetchira session LABEL --file session.json`. Remove an account with
 `fetchira remove LABEL` only when its saved configuration and session are no longer needed.
 
 The router tries configured providers in priority order and chooses an account by remaining
-allowance. Unsupported providers are skipped. Change the order with:
+allowance. Unsupported providers are skipped. Without a custom order, each account is ranked:
+accounts that just failed or ran dry wait behind the healthy ones (a failure for 10 minutes, a
+rejected web session or a spent one-time balance for an hour; an unreadable or missing page or a
+bad argument doesn't count as a failure); for `topic=news` or `topic=academic` the niche providers
+come next as a block; then heavy backends go behind the rest (web chats for search, ChatGPT for
+images and deep research, since it drives a browser), and so do providers whose recent searches
+took over 6 s or reads over 10 s (plain calls measured over the last 20 minutes, after which they
+are tried again). Next come the renewing allowances that your call rate over the last day can't use
+up together before they reset, best benchmark first, so subscriptions and monthly credits are not
+left idle. Free daily searches and reads are not counted there, daily research and image limits
+are. With `domains` or `recency` set, providers that filter natively lead the rest, which otherwise
+follow the built-in benchmark order. Accounts of one provider go free rate-limited first, then the
+soonest reset, then the most left. A plain search that takes over 20 s or a plain read over 30 s
+moves on to the next provider, unless the call names one. A running MCP server re-reads API
+balances older than 6 hours in the background, so a spent account comes back after a top-up or
+renewal without a user call waiting on the check. Change the order with:
 
 ```sh
 fetchira priority
 fetchira priority search serper,tavily,exa
 fetchira priority deep_research gemini_web,parallel
 fetchira priority search reset
+fetchira priority reset
+fetchira priority restore
 ```
 
+`fetchira priority reset` saves all your custom orders before it removes them, and so does the
+upgrade to smart routing, except on a server; `fetchira priority restore` brings them back.
+
 Capabilities with configurable priority are `search`, `read`, `deep_research`, and `image`.
-Unlisted providers follow the listed ones in built-in order, which ranks providers by public
-search, research and scraping benchmarks; `topic=academic` adds OpenAlex and `topic=news` adds
-GDELT. Running local MCP servers pick up accounts, logins, priority, proxies and keys in the
-home `.env` within a few seconds. Variables set in the agent's own environment, a `.env`
-created after the server started, `FETCHIRA_*` settings, `db_path` and `[remote]` still need a
-restart. The dashboard and
+A custom order is followed as written; accounts within a provider still go by the allowance
+that would expire first. Unlisted providers follow the listed ones in built-in
+order, which ranks providers by public search, research and scraping benchmarks; `topic=academic` adds OpenAlex and `topic=news` adds
+GDELT.
+
+`fetchira routing spend free` puts one-time grants, dollar balances, pay-as-you-go and top-up
+credits behind rate-limited and renewing allowances, also when `domains` or `recency` is set.
+Accounts that just failed or ran dry, providers outside a `topic` block, and heavy or slow
+providers (such as web chats for search) still come after them. The default `quality` follows the
+benchmark order instead. `fetchira routing` shows the current setting, and
+`fetchira routing spend quality` restores it. It is stored in `fetchira.toml`:
+
+```toml
+[routing]
+spend = "free"
+```
+
+Running local MCP servers pick up accounts, logins, priority, routing, proxies and keys in the
+home `.env` within a few seconds. Variables set in the agent's own environment, `FETCHIRA_*`
+settings, `db_path` and `[remote]` still need a restart. The dashboard and
 `fetchira server` read `.env` only at start; restart `fetchira server` processes after changing
 their configuration through the CLI. Dashboard changes reload its router.
 
@@ -82,7 +116,8 @@ different provider. A returned session also pins the account, so a follow-up can
 continue another conversation. Provider plans, balances and limits are authoritative. Where a
 provider reports its real remaining balance, Fetchira caches it and routes on it, counting its
 own calls down between reads; built-in quotas are only estimates for providers that report
-nothing. An explicit `quota` (or, for deep research, `dr_quota`) caps a live balance, so it can
+nothing. A web account that used up its estimate goes by its live limit, or else waits behind the
+others until the provider itself refuses. An explicit `quota` (or, for deep research, `dr_quota`) caps a live balance, so it can
 hold back a paid one; set `reset`/`dr_reset` to match your plan. A forced provider still obeys
 these limits. An optional `model` on a `chatgpt_web` or `gemini_web` `[[account]]` sets the default
 model (and, for ChatGPT, thinking level such as `"gpt-6.2 high"`) used when a call omits `model`.

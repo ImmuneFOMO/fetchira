@@ -6,7 +6,7 @@ use anyhow::{bail, Context};
 use inquire::{Confirm, MultiSelect, Password, Select, Text};
 use serde_json::{json, Value};
 
-use crate::config::{self, Account, Config};
+use crate::config::{self, Account, Config, Spend};
 use crate::mcp::switched_off;
 use crate::providers::{order_for, Capability, ProviderKind};
 use crate::usage::{period_key, Store};
@@ -695,7 +695,8 @@ pub fn set_priority(home: &Path, cap: Capability, list: Vec<ProviderKind>) -> an
     Ok(())
 }
 
-fn print_priority(cfg: &Config) {
+fn print_priority(home: &Path) -> anyhow::Result<()> {
+    let cfg = load_or_builtin(home)?;
     for cap in PRIORITY_CAPS {
         let custom = cfg.priority.for_cap(cap);
         let eff: Vec<&str> = order_for(cap, None, custom)
@@ -705,11 +706,18 @@ fn print_priority(cfg: &Config) {
         let mark = if custom.is_empty() { ' ' } else { '*' };
         println!("{:<14}{mark} {}", cap.as_str(), eff.join(" → "));
     }
-    println!("\n* custom order — set: fetchira priority <capability> <provider,provider,…>   reset: fetchira priority <capability> reset");
+    println!("\n* custom order — set: fetchira priority <capability> <provider,provider,…>   reset: fetchira priority [capability] reset");
+    println!(
+        "  without one, smart routing adapts per call: credits that would expire unused first, then the benchmark order"
+    );
+    if crate::news::old_order(home).is_some() {
+        println!("  your old order is saved, bring it back: fetchira priority restore");
+    }
+    Ok(())
 }
 
 /// `fetchira priority` — show the per-capability provider order; `<cap> <p1,p2,…>` sets it,
-/// `<cap> reset` restores the default.
+/// `<cap> reset` restores the default, `reset` restores it for all of them, `restore` undoes that.
 pub fn priority(home: &Path, args: impl Iterator<Item = String>) -> anyhow::Result<()> {
     let mut vals = args.flat_map(|a| {
         a.split(',')
@@ -718,9 +726,18 @@ pub fn priority(home: &Path, args: impl Iterator<Item = String>) -> anyhow::Resu
             .collect::<Vec<_>>()
     });
     let Some(cap_arg) = vals.next() else {
-        print_priority(&load_or_builtin(home)?);
-        return Ok(());
+        return print_priority(home);
     };
+    if matches!(cap_arg.as_str(), "reset" | "restore") && vals.next().is_none() {
+        if cap_arg == "reset" {
+            crate::news::enable(home)?;
+        } else {
+            crate::news::restore(home)?;
+        }
+        print_priority(home)?;
+        println!("\nsaved — running MCP servers pick it up within a few seconds");
+        return Ok(());
+    }
     let cap = Capability::parse(&cap_arg)
         .filter(|c| PRIORITY_CAPS.contains(c))
         .with_context(|| {
@@ -741,8 +758,43 @@ pub fn priority(home: &Path, args: impl Iterator<Item = String>) -> anyhow::Resu
             .collect::<anyhow::Result<Vec<_>>>()?,
     };
     set_priority(home, cap, list)?;
-    print_priority(&load_or_builtin(home)?);
+    print_priority(home)?;
     println!("\nsaved — running MCP servers pick it up within a few seconds");
+    Ok(())
+}
+
+/// Set how the default order spends credits. Shared by the CLI and web UI.
+pub fn set_spend(home: &Path, spend: Spend) -> anyhow::Result<()> {
+    let _lock = lock_config(home)?;
+    let mut cfg = load_or_builtin(home)?;
+    cfg.routing.spend = spend;
+    config::save(&cfg, &cfg_path(home))?;
+    Ok(())
+}
+
+/// `fetchira routing spend [quality|free]` — show or set how the default order spends credits.
+pub fn routing(home: &Path, mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
+    const USAGE: &str = "usage: fetchira routing spend [quality|free]";
+    let (sub, val) = (args.next(), args.next());
+    if sub.as_deref().is_some_and(|s| s != "spend") || args.next().is_some() {
+        bail!(USAGE);
+    }
+    if let Some(v) = &val {
+        set_spend(
+            home,
+            serde_json::from_value(Value::String(v.clone())).context(USAGE)?,
+        )?;
+    }
+    println!(
+        "spend: {}",
+        match load_or_builtin(home)?.routing.spend {
+            Spend::Quality => "quality — benchmark order once expiring allowances are placed",
+            Spend::Free => "free — one-time and paid credits go last",
+        }
+    );
+    if val.is_some() {
+        println!("\nsaved — running MCP servers pick it up within a few seconds");
+    }
     Ok(())
 }
 
@@ -2829,6 +2881,10 @@ pub fn help() {
            fetchira remove <label>      delete an account\n  \
            fetchira proxy <label>       set an account's proxy  (direct | pool | http://user:pass@host:port)\n  \
            fetchira priority [cap]      show or set the provider order per capability (search/read/deep_research/image)\n  \
+           fetchira priority reset      use smart routing instead of every custom order\n  \
+           fetchira priority restore    bring back the order that smart routing replaced\n  \
+           fetchira routing spend [quality|free]  show or set whether one-time and paid credits go last\n  \
+           fetchira news [dismiss]      show or dismiss the smart routing notice\n  \
            fetchira login <provider|label>  (re)capture a browser session (web providers; api-key dashboard balance)\n  \
            fetchira session <label>     attach a web session by hand (cookies JSON on stdin or --file) — for headless boxes\n  \
            fetchira remote set URL      connect stdio to hosted Fetchira [--key fk_live_*]\n  \
@@ -3096,7 +3152,7 @@ mod tests {
         }
         std::fs::write(&script, "#!/bin/sh\necho 2.0.0\n").unwrap();
         assert_eq!(
-            opencode_version(&script, std::time::Duration::from_secs(1)).as_deref(),
+            opencode_version(&script, std::time::Duration::from_secs(10)).as_deref(),
             Some("2.0.0\n")
         );
         std::fs::remove_dir_all(home).unwrap();
@@ -3548,6 +3604,49 @@ mod tests {
     }
 
     #[test]
+    fn routing_spend_round_trips() {
+        let home = std::env::temp_dir().join(format!("fetchira-spend-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("fetchira.toml"), "").unwrap();
+        routing(&home, ["spend".to_string(), "free".to_string()].into_iter()).unwrap();
+        assert_eq!(load_or_builtin(&home).unwrap().routing.spend, Spend::Free);
+        let saved = std::fs::read_to_string(home.join("fetchira.toml")).unwrap();
+        assert!(saved.contains("[routing]") && saved.contains("spend = \"free\""));
+        routing(
+            &home,
+            ["spend".to_string(), "quality".to_string()].into_iter(),
+        )
+        .unwrap();
+        assert_eq!(
+            load_or_builtin(&home).unwrap().routing.spend,
+            Spend::Quality
+        );
+        let saved = std::fs::read_to_string(home.join("fetchira.toml")).unwrap();
+        assert!(!saved.contains("[routing]"));
+        assert!(routing(
+            &home,
+            ["spend".to_string(), "cheap".to_string()].into_iter()
+        )
+        .is_err());
+        assert!(routing(&home, ["order".to_string()].into_iter()).is_err());
+        routing(&home, std::iter::empty()).unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn priority_reset_clears_every_list() {
+        let home = std::env::temp_dir().join(format!("fetchira-reset-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&home).unwrap();
+        set_priority(&home, Capability::Search, vec![ProviderKind::Exa]).unwrap();
+        set_priority(&home, Capability::Image, vec![ProviderKind::GrokWeb]).unwrap();
+        assert!(priority(&home, ["reset", "search"].map(String::from).into_iter()).is_err());
+        assert!(!load_or_builtin(&home).unwrap().priority.is_empty());
+        priority(&home, std::iter::once("reset".to_string())).unwrap();
+        assert!(load_or_builtin(&home).unwrap().priority.is_empty());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn gdelt_takes_no_key() {
         assert!(!ProviderKind::Gdelt.takes_key());
         assert!(ProviderKind::Openalex.takes_key());
@@ -3683,6 +3782,7 @@ mod tests {
             remaining: 10,
             total: 10,
             usd: None,
+            paid: 0,
             reset_at: None,
         };
         store

@@ -73,6 +73,7 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
         remaining: (total - v["usage_credits"].as_i64().unwrap_or(0)).max(0),
         total,
         usd: None,
+        paid: 0,
         reset_at: v["period_ends_at"].as_str().and_then(iso_ms),
     })
 }

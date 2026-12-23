@@ -143,6 +143,27 @@ run_npm_shim() {
   grep -F "/releases/download/v9.9.9/" "$log" >/dev/null || fail "npm shim ignored FETCHIRA_VERSION"
 }
 
+run_from_source() {
+  repo="$TMP_ROOT/source"
+  home="$TMP_ROOT/home-source"
+  mkdir -p "$repo/bin" "$home"
+  cp "$ROOT/install.sh" "$ROOT/fetchira.toml.example" "$repo"
+  printf 'name = "fetchira"\n' > "$repo/Cargo.toml"
+  cat > "$repo/bin/cargo" <<'CARGO'
+#!/bin/sh
+mkdir -p target/release
+cat > target/release/fetchira <<'BIN'
+#!/bin/sh
+[ -e "$FETCHIRA_HOME/fetchira.toml" ] || : > "$FETCHIRA_HOME/first-run"
+BIN
+CARGO
+  chmod 0755 "$repo/bin/cargo"
+  env PATH="$repo/bin:$PATH" HOME="$home" BIN_DST="$home/bin" FETCHIRA_HOME="$home/config" \
+    sh "$repo/install.sh" --from-source >/dev/null 2>&1 || fail "source install failed"
+  [ -e "$home/config/fetchira.toml" ] || fail "source install did not seed config"
+  [ -e "$home/config/first-run" ] || fail "source install seeded config before the first run"
+}
+
 sh -n "$ROOT/install.sh"
 run_success binary-only Linux x86_64 x86_64-unknown-linux-gnu 1
 run_success linux-aarch64 Linux aarch64 aarch64-unknown-linux-gnu
@@ -156,5 +177,6 @@ run_failure extract-failure
 run_existing_binary_failure
 run_parallel_install
 run_npm_shim
+run_from_source
 
 echo "installer checks passed"

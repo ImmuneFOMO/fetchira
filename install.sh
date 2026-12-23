@@ -153,6 +153,8 @@ seed_config() {
       cp "$IN_REPO/$f" "$HOME_DIR/$f" && echo "    migrated $f -> $HOME_DIR/"
     fi
   done
+  # Seeded files would make a fresh home look upgraded and show upgrade notices.
+  FETCHIRA_HOME="$HOME_DIR" "$BIN_DST/fetchira" --version >/dev/null 2>&1 || true
   [ -e "$HOME_DIR/fetchira.toml" ] || [ ! -e "$IN_REPO/fetchira.toml.example" ] || { cp "$IN_REPO/fetchira.toml.example" "$HOME_DIR/fetchira.toml"; echo "    seeded fetchira.toml"; }
   [ -e "$HOME_DIR/.env" ] || [ ! -e "$IN_REPO/.env.example" ] || { cp "$IN_REPO/.env.example" "$HOME_DIR/.env"; echo "    seeded .env"; }
 }

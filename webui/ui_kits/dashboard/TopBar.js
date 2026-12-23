@@ -21,6 +21,7 @@ function ProviderLogo({
       src: `${base}${id}.png`,
       alt: "",
       "aria-hidden": "true",
+      draggable: false,
       width: size,
       height: size,
       style: {

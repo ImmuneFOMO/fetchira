@@ -113,6 +113,7 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
         remaining: if ended { 0 } else { remaining },
         total: trial["quota_granted"].as_i64().unwrap_or(remaining),
         usd: None,
+        paid: 0,
         reset_at: None,
     })
 }

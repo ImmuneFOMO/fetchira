@@ -170,12 +170,16 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
     let key_left = k["limit"]
         .as_i64()
         .map(|l| l.saturating_sub(k["usage"].as_i64().unwrap_or(0)));
+    let plan_left = plan.saturating_sub(used).max(0);
+    let remaining = (plan_left + paygo_left)
+        .min(key_left.unwrap_or(i64::MAX))
+        .max(0);
     Ok(LiveBalance {
-        remaining: (plan.saturating_sub(used).max(0) + paygo_left)
-            .min(key_left.unwrap_or(i64::MAX))
-            .max(0),
+        remaining,
         total: plan + paygo,
         usd: None,
+        // Billed per use past the plan, so it is no free allowance to spend before the reset.
+        paid: (remaining - plan_left).max(0),
         reset_at: None,
     })
 }
@@ -289,7 +293,20 @@ mod tests {
             "account": {"plan_usage": 1000, "plan_limit": 1000, "paygo_usage": 25, "paygo_limit": 100},
         }))
         .unwrap();
-        assert_eq!((paygo.remaining, paygo.total), (75, 1100));
+        assert_eq!((paygo.remaining, paygo.total, paygo.paid), (75, 1100, 75));
+        let both = parse_balance(&json!({
+            "key": {"usage": 600},
+            "account": {"plan_usage": 600, "plan_limit": 1000, "paygo_usage": 0, "paygo_limit": 100},
+        }))
+        .unwrap();
+        assert_eq!((both.remaining, both.paid), (500, 100));
+        assert_eq!(capped.paid, 0);
+        let capped_plan = parse_balance(&json!({
+            "key": {"usage": 0, "limit": 300},
+            "account": {"plan_usage": 0, "plan_limit": 1000, "paygo_usage": 0, "paygo_limit": 500},
+        }))
+        .unwrap();
+        assert_eq!((capped_plan.remaining, capped_plan.paid), (300, 0));
         assert!(parse_balance(&json!({"account": {"plan_limit": 1000}})).is_err());
     }
 }

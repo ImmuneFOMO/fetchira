@@ -174,13 +174,29 @@ function BurnRadar() {
 // one save on drop. Providers without an account are dimmed (the router skips them live).
 // Saved to fetchira.toml; running MCP servers pick it up within seconds.
 function RoutingPriority() {
+  var _window$FX$routing, _window$FX$routing2;
   const rows = window.FX.priority || [];
+  const spend = ((_window$FX$routing = window.FX.routing) === null || _window$FX$routing === void 0 ? void 0 : _window$FX$routing.spend) || 'quality';
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState(null);
   // Local order override per capability while dragging / awaiting the save.
   const [draft, setDraft] = React.useState({});
   const drag = React.useRef(null); // { cap, name, moved }
+  const section = React.useRef(null);
+  React.useEffect(() => {
+    const open = () => {
+      setOpen(true);
+      setTimeout(() => {
+        var _section$current;
+        return (_section$current = section.current) === null || _section$current === void 0 ? void 0 : _section$current.scrollIntoView({
+          block: 'start'
+        });
+      }, 0);
+    };
+    window.addEventListener('fetchira-open-routing', open);
+    return () => window.removeEventListener('fetchira-open-routing', open);
+  }, []);
   if (!rows.length) return null;
   const configured = new Set((window.FX.accounts || []).map(a => a.provider));
   const orderOf = row => draft[row.capability] || row.order;
@@ -204,6 +220,22 @@ function RoutingPriority() {
       });
     }
   };
+  const save = async (path, body) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await window.apiPost(path, body);
+      if (window.fxRefresh) await window.fxRefresh();
+    } catch (e) {
+      setErr(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const setRoutingSpend = value => save('/api/routing', {
+    spend: value
+  });
+  const restoreOrder = () => save('/api/news/restore');
 
   // Pointer-based drag: capture on the chip, live-preview the reorder as the pointer crosses
   // sibling chips, save once on release. A press without movement across a sibling is a no-op.
@@ -241,7 +273,9 @@ function RoutingPriority() {
     if (d && d.cap === row.capability && d.moved) post(row.capability, orderOf(row));
   };
   const dragged = (row, p) => drag.current && drag.current.cap === row.capability && drag.current.name === p;
-  return /*#__PURE__*/React.createElement("section", null, /*#__PURE__*/React.createElement("button", {
+  return /*#__PURE__*/React.createElement("section", {
+    ref: section
+  }, /*#__PURE__*/React.createElement("button", {
     onClick: () => setOpen(o => !o),
     style: {
       display: 'flex',
@@ -263,13 +297,13 @@ function RoutingPriority() {
       textTransform: 'uppercase',
       color: 'var(--text-lo)'
     }
-  }, "Routing priority"), /*#__PURE__*/React.createElement("span", {
+  }, "Routing settings"), /*#__PURE__*/React.createElement("span", {
     style: {
       fontFamily: 'var(--font-mono)',
       fontSize: 11,
       color: 'var(--text-faint)'
     }
-  }, rows.some(r => r.custom) ? 'custom' : 'default'), /*#__PURE__*/React.createElement("span", {
+  }, rows.some(r => r.custom) ? 'custom' : 'smart'), /*#__PURE__*/React.createElement("span", {
     style: {
       flex: 1,
       height: 1,
@@ -288,7 +322,45 @@ function RoutingPriority() {
       flexDirection: 'column',
       gap: 13
     }
-  }, err && /*#__PURE__*/React.createElement("div", {
+  }, !window.fxHosted && /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      alignItems: 'center',
+      gap: 8,
+      fontFamily: 'var(--font-mono)',
+      fontSize: 11,
+      color: 'var(--text-lo)'
+    }
+  }, /*#__PURE__*/React.createElement("span", null, "Spend first:"), [['quality', 'best quality'], ['free', 'free allowances']].map(([value, label]) => /*#__PURE__*/React.createElement("button", {
+    key: value,
+    "aria-pressed": spend === value,
+    onClick: () => busy || setRoutingSpend(value),
+    "aria-disabled": busy,
+    style: {
+      border: '1px solid var(--border-faint)',
+      borderRadius: 4,
+      padding: '4px 8px',
+      background: spend === value ? 'var(--lime-dim)' : 'transparent',
+      color: spend === value ? 'var(--lime-500)' : 'var(--text-faint)',
+      cursor: 'pointer',
+      fontFamily: 'var(--font-mono)',
+      fontSize: 11
+    }
+  }, label)), ((_window$FX$routing2 = window.FX.routing) === null || _window$FX$routing2 === void 0 ? void 0 : _window$FX$routing2.restorable) && /*#__PURE__*/React.createElement("button", {
+    onClick: restoreOrder,
+    disabled: busy,
+    style: {
+      background: 'transparent',
+      border: 'none',
+      cursor: 'pointer',
+      padding: 0,
+      marginLeft: 'auto',
+      fontFamily: 'var(--font-mono)',
+      fontSize: 11,
+      color: 'var(--text-faint)',
+      textDecoration: 'underline'
+    }
+  }, "use my old order")), err && /*#__PURE__*/React.createElement("div", {
     style: {
       fontFamily: 'var(--font-mono)',
       fontSize: 11,
@@ -307,15 +379,14 @@ function RoutingPriority() {
       fontFamily: 'var(--font-mono)',
       fontSize: 12,
       color: 'var(--text-mid)',
-      width: 110,
+      width: 160,
       flexShrink: 0
     }
-  }, row.capability, row.custom && /*#__PURE__*/React.createElement("span", {
-    title: "custom order \u2014 reset restores the default",
+  }, row.capability === 'create_image' ? 'image' : row.capability, " \xB7 ", /*#__PURE__*/React.createElement("span", {
     style: {
-      color: 'var(--lime-500)'
+      color: row.custom ? 'var(--lime-500)' : 'var(--text-faint)'
     }
-  }, " *")), /*#__PURE__*/React.createElement("div", {
+  }, row.custom ? 'Custom' : 'Smart')), /*#__PURE__*/React.createElement("div", {
     style: {
       display: 'flex',
       alignItems: 'center',
@@ -416,7 +487,7 @@ function RoutingPriority() {
       fontSize: 10,
       color: 'var(--text-faint)'
     }
-  }, "drag to reorder \u2014 1 is tried first, the rest are failover \xB7 dimmed = no account yet \xB7 agents can force one with provider=\u2026 \xB7 ", window.fxHosted ? 'hosted requests use changes immediately' : 'running MCP servers pick changes up within seconds')));
+  }, "drag to set a custom order \u2014 1 is tried first, the rest are failover \xB7 smart routing adapts per call: credits that would expire unused first, then the benchmark order \xB7 dimmed = no account yet \xB7 agents can force one with provider=\u2026 \xB7 ", window.fxHosted ? 'hosted requests use changes immediately' : 'running MCP servers pick changes up within seconds')));
 }
 
 // Human twin of the agent's usage(provider) drill-in: per-provider niches + call modes.

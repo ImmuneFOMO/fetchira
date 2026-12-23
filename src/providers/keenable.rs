@@ -70,6 +70,7 @@ fn hourly(h: &reqwest::header::HeaderMap) -> Option<LiveBalance> {
         remaining: get("x-ratelimit-remaining")?.parse().ok()?,
         total: get("x-ratelimit-limit")?.parse().ok()?,
         usd: None,
+        paid: 0,
         // A reading must expire, or a spent one would bench the account for good.
         reset_at: Some(
             get("x-ratelimit-reset")
@@ -218,6 +219,7 @@ fn parse_balance(v: &Value, now: chrono::DateTime<chrono::Utc>) -> Result<LiveBa
         remaining: (total - n("charged_spendings")?).max(0.0) as i64,
         total: total as i64,
         usd: None,
+        paid: 0,
         reset_at,
     })
 }

@@ -150,7 +150,7 @@ pub async fn balance(base: &str, key: &str, client: &reqwest::Client) -> Result<
     parse_balance(&check("firecrawl", resp).await?.json().await?)
 }
 
-// remainingCredits includes top-ups; planCredits is only the monthly base, so it can't cap it.
+// remainingCredits includes top-ups, which carry over; planCredits is only the monthly base.
 fn parse_balance(v: &Value) -> Result<LiveBalance> {
     let d = &v["data"];
     // Snake case is the retired v1 payload.
@@ -166,6 +166,11 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
         remaining,
         total: total.max(remaining),
         usd: None,
+        paid: if total > 0 {
+            (remaining - total).max(0)
+        } else {
+            0
+        },
         reset_at: d["billingPeriodEnd"].as_str().and_then(iso_ms),
     })
 }
@@ -264,7 +269,13 @@ mod tests {
         .unwrap();
         assert_eq!(b.remaining, 1357);
         assert_eq!(b.total, 1357);
+        assert_eq!(b.paid, 357);
         assert_eq!(b.reset_at, None);
+        let plan = parse_balance(&json!({"data": {"remainingCredits": 400, "planCredits": 1000}}))
+            .unwrap();
+        assert_eq!((plan.total, plan.paid), (1000, 0));
+        let unknown = parse_balance(&json!({"data": {"remainingCredits": 400}})).unwrap();
+        assert_eq!(unknown.paid, 0);
         assert!(parse_balance(&json!({"success": true, "data": {}})).is_err());
     }
 }

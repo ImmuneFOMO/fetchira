@@ -384,6 +384,7 @@ fn concurrent_commands_keep_each_others_config_edits() {
             ["priority", "search", "reset"],
             ["priority", "read", "reset"],
             ["priority", "image", "reset"],
+            ["routing", "spend", "free"],
             ["proxy", "one", "pool"],
         ]
         .iter()
@@ -404,8 +405,55 @@ fn concurrent_commands_keep_each_others_config_edits() {
         }
         let saved = std::fs::read_to_string(&toml).unwrap();
         assert!(!saved.contains("[priority]"), "{saved}");
+        assert!(saved.contains("spend = \"free\""), "{saved}");
         assert!(saved.contains("proxy = \"pool\""), "{saved}");
     }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn an_unfinished_update_keeps_the_provider_order() {
+    let home = std::env::temp_dir().join(format!("fetchira_recovery_{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let toml = home.join("fetchira.toml");
+    let own = "[priority]\nsearch = [\"exa\"]\n";
+    std::fs::write(&toml, own).unwrap();
+    std::fs::write(home.join("update-recovery.json"), "{}").unwrap();
+    for (done, kept) in [(false, true), (true, false)] {
+        if done {
+            std::fs::remove_file(home.join("update-recovery.json")).unwrap();
+        }
+        Command::new(env!("CARGO_BIN_EXE_fetchira"))
+            .arg("priority")
+            .env("FETCHIRA_HOME", &home)
+            .env("HOME", &home)
+            .env_remove("FETCHIRA_MANAGED_BY")
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&toml).unwrap() == own, kept);
+    }
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn managed_first_run_leaves_no_upgrade_notice() {
+    let home = std::env::temp_dir().join(format!("fetchira_managed_{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let run = |managed: &str, args: &[&str]| -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_fetchira"))
+            .args(args)
+            .env("FETCHIRA_HOME", &home)
+            .env("HOME", &home)
+            .env("FETCHIRA_MANAGED_BY", managed)
+            .env("RUST_LOG", "off")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    run("plugin", &["priority", "search", "exa"]);
+    assert_eq!(run("", &["news"]), "No news.\n");
     std::fs::remove_dir_all(home).unwrap();
 }
 

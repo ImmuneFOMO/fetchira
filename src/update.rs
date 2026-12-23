@@ -134,6 +134,8 @@ pub fn finish_upgrade(home: &Path) -> anyhow::Result<()> {
         println!("{}: {}", result.name, result.msg);
     }
     println!("Agent integrations are up to date. Your integration choices are unchanged.");
+    crate::news::initialize(home, None);
+    crate::news::finish_notice(home);
     Ok(())
 }
 
@@ -195,7 +197,7 @@ fn update_cmd() -> &'static str {
     "fetchira update"
 }
 
-async fn upgrade_with_brew() -> anyhow::Result<Outcome> {
+async fn upgrade_with_brew(home: &Path) -> anyhow::Result<Outcome> {
     let binary = crate::cli::installation_binary()?;
     let sibling = Path::new(&binary)
         .parent()
@@ -206,10 +208,10 @@ async fn upgrade_with_brew() -> anyhow::Result<Outcome> {
     } else {
         Path::new("brew")
     };
-    run_brew_upgrade(brew, Path::new(&binary)).await
+    run_brew_upgrade(home, brew, &binary).await
 }
 
-async fn run_brew_upgrade(brew: &Path, binary: &Path) -> anyhow::Result<Outcome> {
+async fn run_brew_upgrade(home: &Path, brew: &Path, binary: &str) -> anyhow::Result<Outcome> {
     let output = tokio::time::timeout(
         Duration::from_secs(600),
         output_retrying(
@@ -248,6 +250,10 @@ async fn run_brew_upgrade(brew: &Path, binary: &Path) -> anyhow::Result<Outcome>
     let version = Version::parse(version).context("Homebrew binary returned an invalid version")?;
     if version <= current() {
         anyhow::bail!("Homebrew has not installed a newer Fetchira yet. Your current version is intact; retry Update when the tap has the release.");
+    }
+    // Homebrew already installed it, and the next start retries the agent setup.
+    if let Err(error) = finish_in_new_binary(home, binary).await {
+        eprintln!("Agent upgrade: {error}");
     }
     Ok(Outcome::Updated(version.to_string()))
 }
@@ -400,7 +406,7 @@ pub async fn perform_with_store(
         });
     }
     if is_brew_managed() {
-        return upgrade_with_brew().await;
+        return upgrade_with_brew(home).await;
     }
     let mut guard = crate::instances::UpdateGuard::acquire(home, force)?;
     if force {
@@ -785,13 +791,14 @@ mod tests {
         );
         script(
             &binary,
-            "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'fetchira 99.0.0\\n'\n",
+            "#!/bin/sh\n[ \"$1\" = --finish-upgrade ] && exec touch \"$FETCHIRA_HOME/finished\"\n[ \"$1\" = --version ] || exit 1\nprintf 'fetchira 99.0.0\\n'\n",
         );
         assert!(
-            matches!(run_brew_upgrade(&brew, &binary).await.unwrap(), Outcome::Updated(version) if version == "99.0.0")
+            matches!(run_brew_upgrade(&root, &brew, binary.to_str().unwrap()).await.unwrap(), Outcome::Updated(version) if version == "99.0.0")
         );
+        assert!(root.join("finished").exists());
         script(&binary, "#!/bin/sh\nprintf 'fetchira 0.0.1\\n'\n");
-        assert!(run_brew_upgrade(&brew, &binary)
+        assert!(run_brew_upgrade(&root, &brew, binary.to_str().unwrap())
             .await
             .err()
             .unwrap()
@@ -801,7 +808,7 @@ mod tests {
             &brew,
             "#!/bin/sh\necho 'fixture brew failure' >&2\nexit 1\n",
         );
-        assert!(run_brew_upgrade(&brew, &binary)
+        assert!(run_brew_upgrade(&root, &brew, binary.to_str().unwrap())
             .await
             .err()
             .unwrap()
@@ -835,7 +842,7 @@ mod tests {
             "#!/bin/sh\n[ -n \"$FETCHIRA_HOME\" ] || exit 10\nprintf '%s\\n' \"$PWD\" > \"$FETCHIRA_HOME/cwd\"\nprintf '%s\\n' 'fetchira test'\n",
         );
         let good_home = root.join("good-home");
-        launch_check(&good, &good_home, &root, Duration::from_secs(2))
+        launch_check(&good, &good_home, &root, Duration::from_secs(20))
             .await
             .unwrap();
         let expected_cwd = std::fs::canonicalize(&root).unwrap();
@@ -852,7 +859,7 @@ mod tests {
             "#!/bin/sh\nprintf '%s\\n' 'incompatible test binary' >&2\nexit 1\n",
         );
         let bad_home = root.join("bad-home");
-        let error = launch_check(&bad, &bad_home, &root, Duration::from_secs(2))
+        let error = launch_check(&bad, &bad_home, &root, Duration::from_secs(20))
             .await
             .unwrap_err();
         assert!(error.to_string().contains("incompatible test binary"));

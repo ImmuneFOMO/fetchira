@@ -113,6 +113,7 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
         remaining,
         total: remaining,
         usd: None,
+        paid: 0,
         reset_at: None,
     })
 }

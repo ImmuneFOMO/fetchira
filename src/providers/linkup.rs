@@ -220,10 +220,13 @@ pub async fn balance(base: &str, key: &str, client: &reqwest::Client) -> Result<
 
 fn parse_balance(v: &Value) -> Result<LiveBalance> {
     let usd = v["balance"].as_f64().ok_or(Error::BadResponse("linkup"))?;
+    let (remaining, total) = ((usd * 200.0) as i64, ProviderKind::Linkup.default_quota());
     Ok(LiveBalance {
-        remaining: (usd * 200.0) as i64,
-        total: ProviderKind::Linkup.default_quota(),
+        remaining,
+        total,
         usd: Some(usd),
+        // The free monthly top-up only refills to $20; deposits past it stay.
+        paid: (remaining - total).max(0),
         reset_at: None,
     })
 }
@@ -320,6 +323,9 @@ mod tests {
         let b = parse_balance(&json!({"balance": 19.729})).unwrap();
         assert_eq!(b.remaining, 3945);
         assert_eq!(b.usd, Some(19.729));
+        assert_eq!(b.paid, 0);
+        let deposit = parse_balance(&json!({"balance": 50.0})).unwrap();
+        assert_eq!((deposit.remaining, deposit.paid), (10_000, 6000));
         let dust = parse_balance(&json!({"balance": 0.0049})).unwrap();
         assert_eq!(dust.remaining, 0);
         assert!(parse_balance(&json!({})).is_err());

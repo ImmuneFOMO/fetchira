@@ -288,6 +288,7 @@ fn left(used: Option<i64>, cap: i64, reset: DateTime<Utc>) -> Result<LiveBalance
         remaining: (cap - used).max(0),
         total: cap,
         usd: None,
+        paid: 0,
         reset_at: Some(reset.timestamp_millis()),
     })
 }

@@ -199,6 +199,7 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
         remaining: searches,
         total: searches,
         usd: Some(cents as f64 / 100.0),
+        paid: 0,
         reset_at: None,
     })
 }

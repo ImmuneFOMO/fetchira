@@ -36,6 +36,7 @@ fn live(remaining: i64) -> LiveBalance {
         remaining,
         total: 1000,
         usd: None,
+        paid: 0,
         reset_at: None,
     }
 }
@@ -1375,7 +1376,6 @@ async fn a_cancelled_reread_frees_the_account() {
             break;
         }
     }
-    drop(first);
     Mock::given(method("GET"))
         .and(path("/usage"))
         .respond_with(
@@ -1386,11 +1386,11 @@ async fn a_cancelled_reread_frees_the_account() {
         .expect(1)
         .mount(&tav)
         .await;
-    let second = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        router.call(Capability::Search, &q, Some(ProviderKind::Tavily)),
-    )
-    .await;
+    let mut second = Box::pin(router.call(Capability::Search, &q, Some(ProviderKind::Tavily)));
+    let waits = tokio::time::timeout(std::time::Duration::from_millis(200), &mut second).await;
+    assert!(waits.is_err());
+    drop(first);
+    let second = tokio::time::timeout(std::time::Duration::from_secs(3), second).await;
     assert!(second.is_ok_and(|r| r.is_ok()));
 }
 
@@ -1481,6 +1481,33 @@ async fn rate_limited_providers_are_unmetered() {
         [("gdelt-1", true), ("jina-1", true), ("gdelt-2", false)]
     );
     assert!(compact_usage(&views).contains("gdelt ∞ (rate-limited)"));
+}
+
+#[tokio::test]
+async fn an_unusable_proxy_costs_only_its_account() {
+    let account = |label: &str, proxy: Option<&str>| Account {
+        provider: ProviderKind::Jina,
+        label: label.into(),
+        api_key: Some("key".into()),
+        proxy: proxy.map(str::to_string),
+        quota: None,
+        reset: None,
+        dr_quota: None,
+        dr_reset: None,
+        model: None,
+    };
+    let cfg = Config {
+        accounts: vec![
+            account("jina-1", Some("socks4://user:pass@127.0.0.1:1080")),
+            account("jina-2", None),
+        ],
+        ..Default::default()
+    };
+    let router = Router::build(cfg, fresh_store("bad_proxy").await)
+        .await
+        .unwrap();
+    let views = router.usage_snapshot_cached().await.unwrap();
+    assert!(!views.is_empty() && views.iter().all(|v| v.label.starts_with("jina-2")));
 }
 
 #[tokio::test]
@@ -1727,6 +1754,7 @@ async fn research_reading_keeps_runs_from_the_previous_utc_day() {
         remaining: 5,
         total: 5,
         usd: None,
+        paid: 0,
         reset_at,
     };
     store
@@ -2052,6 +2080,7 @@ async fn keyless_keenable_routes_before_keyed_credits() {
     };
     let keyed = Bucket {
         quota: 100_000,
+        reset: Reset::Once,
         ..unpinned(ProviderKind::Keenable, &kn.uri(), "keenable-2")
     };
     let router = Router::from_parts(

@@ -276,8 +276,83 @@ function UpdateBanner({
     disabled: busy
   }, "Force update now"))));
 }
+function NewFeatureBanner({
+  news,
+  onOpen
+}) {
+  var _window$FX$routing;
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState(null);
+  const custom = (window.FX.priority || []).some(row => row.custom);
+  const post = async action => {
+    setBusy(true);
+    setError(null);
+    try {
+      await window.apiPost(`/api/news/${action}`);
+      await window.fxRefresh();
+    } catch (e) {
+      setError(e.message || String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return /*#__PURE__*/React.createElement("div", {
+    style: {
+      margin: '0 auto 16px',
+      padding: 14,
+      border: '1px solid rgba(170,230,90,0.35)',
+      borderRadius: 'var(--r-sm)',
+      background: 'var(--lime-dim)',
+      fontFamily: 'var(--font-ui)',
+      color: 'var(--text-hi)'
+    }
+  }, /*#__PURE__*/React.createElement("div", {
+    style: {
+      fontWeight: 600,
+      marginBottom: 6
+    }
+  }, "New feature: smart routing"), /*#__PURE__*/React.createElement("div", {
+    style: {
+      whiteSpace: 'pre-line',
+      fontSize: 12,
+      color: 'var(--text-mid)',
+      marginBottom: 10
+    }
+  }, news.text), error && /*#__PURE__*/React.createElement("div", {
+    style: {
+      color: 'var(--red-500)',
+      fontSize: 12,
+      marginBottom: 8
+    }
+  }, error), /*#__PURE__*/React.createElement("div", {
+    style: {
+      display: 'flex',
+      flexWrap: 'wrap',
+      gap: 8
+    }
+  }, /*#__PURE__*/React.createElement(Button, {
+    variant: "secondary",
+    size: "sm",
+    onClick: onOpen
+  }, "Open settings"), custom && /*#__PURE__*/React.createElement(Button, {
+    variant: "primary",
+    size: "sm",
+    onClick: () => post('enable'),
+    disabled: busy
+  }, "Use smart routing"), ((_window$FX$routing = window.FX.routing) === null || _window$FX$routing === void 0 ? void 0 : _window$FX$routing.restorable) && /*#__PURE__*/React.createElement(Button, {
+    variant: "secondary",
+    size: "sm",
+    onClick: () => post('restore'),
+    disabled: busy
+  }, "Use my old order"), /*#__PURE__*/React.createElement(Button, {
+    variant: "ghost",
+    size: "sm",
+    onClick: () => post('dismiss'),
+    disabled: busy
+  }, "Dismiss")));
+}
 function App() {
-  var _window$FX$setup3;
+  var _window$FX$setup3, _window$FX$news;
   const [connectionOpen, setConnectionOpen] = React.useState(false);
   const [tab, setTab] = React.useState(new URLSearchParams(location.search).get('tab') || 'overview');
   const [modal, setModal] = React.useState(new URLSearchParams(location.search).get('modal') === 'add');
@@ -414,7 +489,13 @@ function App() {
   }, "CLI and MCP use this server. Accounts and activity below belong to this computer. Run ", /*#__PURE__*/React.createElement("code", null, "fetchira usage"), " for server quotas.")), /*#__PURE__*/React.createElement(Button, {
     variant: "secondary",
     onClick: () => setConnectionOpen(true)
-  }, "Connection settings")), window.FX.update && /*#__PURE__*/React.createElement(UpdateBanner, {
+  }, "Connection settings")), ((_window$FX$news = window.FX.news) === null || _window$FX$news === void 0 ? void 0 : _window$FX$news.pending) && /*#__PURE__*/React.createElement(NewFeatureBanner, {
+    news: window.FX.news,
+    onOpen: () => {
+      setTab('overview');
+      setTimeout(() => window.dispatchEvent(new Event('fetchira-open-routing')), 0);
+    }
+  }), window.FX.update && /*#__PURE__*/React.createElement(UpdateBanner, {
     u: window.FX.update,
     pending: window.FX.update_pending
   }), phase === 'loading' ? /*#__PURE__*/React.createElement(Loading, null) : tab === 'overview' ? /*#__PURE__*/React.createElement(window.OverviewTab, null) : tab === 'accounts' ? /*#__PURE__*/React.createElement(window.AccountsTab, {

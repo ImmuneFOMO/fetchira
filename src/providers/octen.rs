@@ -136,6 +136,7 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
         remaining: (usd * 1000.0) as i64,
         total: ProviderKind::Octen.default_quota(),
         usd: Some(usd),
+        paid: 0,
         reset_at: None,
     })
 }

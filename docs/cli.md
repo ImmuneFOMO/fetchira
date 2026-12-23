@@ -68,6 +68,26 @@ when content is empty.
 `[Truncated: … continue with offset=X.]`; pass `--offset X` to read the next part. MCP takes the
 same `max_chars` and `offset` arguments.
 
+## Routing
+
+```sh
+fetchira priority                    # show the provider order for each capability
+fetchira priority search exa,tavily  # use your own order for search
+fetchira priority search reset       # go back to smart routing for search
+fetchira priority reset              # use smart routing instead of every custom order
+fetchira priority restore            # bring that order back
+fetchira routing                     # show how smart routing spends credits
+fetchira routing spend free          # keep one-time and paid credits for last
+```
+
+[Accounts and routing](configuration.md#accounts-and-routing) explains how providers are ranked.
+
+After an upgrade, Fetchira shows a notice about smart routing once in your terminal, up to three
+times to your agents, and for a week in the dashboard. If you had your own provider order, smart
+routing replaces it and the order is saved: `fetchira priority restore` or the dashboard's
+**Use my old order** button brings it back. `fetchira server` leaves the order as it is.
+`fetchira news` prints the notice again and `fetchira news dismiss` hides it.
+
 ## Sessions and research
 
 Copy only the token inside `⟦session: TOKEN — …⟧` into `--session`, preserving every character.

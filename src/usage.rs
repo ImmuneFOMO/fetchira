@@ -23,6 +23,12 @@ pub fn provider_login_hint(provider: &str) -> String {
     }
 }
 
+fn is_web_provider(provider: &str) -> bool {
+    ProviderKind::all()
+        .iter()
+        .any(|k| k.is_web() && k.as_str() == provider)
+}
+
 #[derive(Clone)]
 pub struct Store {
     pool: SqlitePool,
@@ -65,6 +71,11 @@ impl ProviderReservation {
     pub async fn settle(mut self, cost: Option<i64>) {
         let _ = self.finish(cost.unwrap_or(0), cost.is_some()).await;
     }
+
+    /// Count the reserved unit without releasing a probe lease.
+    pub async fn keep(mut self) {
+        let _ = self.finish(1, false).await;
+    }
 }
 
 impl Drop for ProviderReservation {
@@ -88,6 +99,7 @@ pub struct LiveRow {
     pub remaining: i64,
     pub total: i64,
     pub usd: Option<f64>,
+    pub paid: i64,
     pub reset_at: Option<i64>,
     pub fetched_at: i64,
 }
@@ -128,6 +140,8 @@ pub struct RouteRow {
     pub fail_code: Option<i64>,
     pub niche: String,
     pub debug_id: Option<i64>,
+    /// Counts towards the router's pace and latency.
+    pub plain: bool,
 }
 
 /// What the router hands to `log_route` after each call (success, with optional failover origin).
@@ -178,7 +192,7 @@ pub struct DebugLog<'a> {
 const DEBUG_BODY_CAP: usize = 128 * 1024;
 const DEBUG_MAX_ROWS: i64 = 4000;
 /// Labels an account's rows live under: its own, feature budgets, the key bench, re-read markers.
-const OWNED: [&str; 12] = [
+const OWNED: [&str; 17] = [
     "",
     "#dr",
     "#image",
@@ -191,6 +205,11 @@ const OWNED: [&str; 12] = [
     "#dr#unread",
     "#search#live",
     "#search#unread",
+    "#down",
+    "#dr#down",
+    "#image#down",
+    "#search#down",
+    "#read#down",
 ];
 
 /// Bump only on a breaking schema change; must match the repo-root `schema-version` asset.
@@ -382,7 +401,8 @@ impl Store {
                 fail_from  TEXT,
                 fail_code  INTEGER,
                 niche      TEXT    NOT NULL DEFAULT '',
-                debug_id   INTEGER
+                debug_id   INTEGER,
+                plain      INTEGER NOT NULL DEFAULT 1
             )",
         )
         .execute(&mut *tx)
@@ -392,6 +412,10 @@ impl Store {
             .await
             .ok();
         sqlx::query("ALTER TABLE route_log ADD COLUMN debug_id INTEGER")
+            .execute(&mut *tx)
+            .await
+            .ok();
+        sqlx::query("ALTER TABLE route_log ADD COLUMN plain INTEGER NOT NULL DEFAULT 1")
             .execute(&mut *tx)
             .await
             .ok();
@@ -484,11 +508,15 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS live_quota (
             label TEXT PRIMARY KEY, period TEXT NOT NULL, used_at_fetch INTEGER NOT NULL,
             remaining INTEGER NOT NULL, total INTEGER NOT NULL, usd REAL, reset_at INTEGER,
-            fetched_at INTEGER NOT NULL
+            fetched_at INTEGER NOT NULL, paid INTEGER NOT NULL DEFAULT 0
         )",
         )
         .execute(&mut *tx)
         .await?;
+        sqlx::query("ALTER TABLE live_quota ADD COLUMN paid INTEGER NOT NULL DEFAULT 0")
+            .execute(&mut *tx)
+            .await
+            .ok();
         for ddl in [
             "CREATE TABLE IF NOT EXISTS oauth_client (id TEXT PRIMARY KEY, metadata TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS oauth_pending (id TEXT PRIMARY KEY, request TEXT NOT NULL, browser_hash TEXT NOT NULL, csrf_hash TEXT NOT NULL, session_hash TEXT, attempts INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL)",
@@ -1041,6 +1069,9 @@ impl Store {
         }
         sqlx::query("INSERT INTO web_session(label,provider,cookies,updated) VALUES(?,?,?,?) ON CONFLICT(label) DO UPDATE SET provider=excluded.provider,cookies=excluded.cookies,updated=excluded.updated")
             .bind(label).bind(provider).bind(encrypted).bind(&now).execute(&mut *tx).await?;
+        if is_web_provider(provider) {
+            lift_bench(&mut *tx, label).await?;
+        }
         tx.commit().await?;
         Ok(true)
     }
@@ -1070,6 +1101,17 @@ impl Store {
     }
 
     pub async fn save_session(&self, label: &str, provider: &str, cookies: &str) -> Result<()> {
+        self.update_session(label, provider, cookies).await?;
+        // A fresh web session lifts the logged-out bench; a keyed provider's dashboard session must
+        // not revive a rejected api key.
+        if is_web_provider(provider) {
+            lift_bench(&self.pool, label).await?;
+        }
+        Ok(())
+    }
+
+    /// Rotated cookies of a session in use; its failure marks stand.
+    pub async fn update_session(&self, label: &str, provider: &str, cookies: &str) -> Result<()> {
         let stored = if crate::secrets::configured() {
             crate::secrets::encrypt(cookies).map_err(|e| Error::Config(e.to_string()))?
         } else {
@@ -1132,9 +1174,7 @@ impl Store {
             .into_iter()
             .filter(|r| {
                 let provider: String = r.get("provider");
-                ProviderKind::all()
-                    .iter()
-                    .any(|k| k.is_web() && k.as_str() == provider)
+                is_web_provider(&provider)
             })
             .map(|r| (r.get("label"), r.get("updated")))
             .collect())
@@ -1398,16 +1438,27 @@ impl Store {
     }
 
     pub async fn clear_credential_cooldowns(&self, label: &str) -> Result<()> {
-        sqlx::query("DELETE FROM provider_cooldown WHERE label = ? OR label IN (?, ?, ?, ?, ?)")
-            .bind(label)
-            .bind(format!("{label}#rejected"))
-            .bind(format!("{label}#search"))
-            .bind(format!("{label}#read"))
-            .bind(format!("{label}#dr"))
-            .bind(format!("{label}#image"))
-            .execute(&self.pool)
-            .await?;
+        let mut q = sqlx::query(
+            "DELETE FROM provider_cooldown WHERE label = ? OR label IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(label);
+        for suffix in ["#rejected", "#search", "#read", "#dr", "#image"]
+            .into_iter()
+            .chain(OWNED.into_iter().filter(|s| s.ends_with("#down")))
+        {
+            q = q.bind(format!("{label}{suffix}"));
+        }
+        q.execute(&self.pool).await?;
         Ok(())
+    }
+
+    pub async fn cooldown_until(&self, label: &str) -> Result<Option<i64>> {
+        let until =
+            sqlx::query_scalar::<_, i64>("SELECT until_ms FROM provider_cooldown WHERE label = ?")
+                .bind(label)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(until.filter(|&u| u > Utc::now().timestamp_millis()))
     }
 
     pub async fn cooldown_remaining(&self, label: &str) -> Result<Option<Duration>> {
@@ -1591,13 +1642,13 @@ impl Store {
         // reset_at from a relative header drifts per reply; a minute apart is one window.
         sqlx::query(
             "INSERT INTO live_quota
-             (label, period, used_at_fetch, remaining, total, usd, reset_at, fetched_at)
+             (label, period, used_at_fetch, remaining, total, usd, reset_at, fetched_at, paid)
              VALUES (?, ?, COALESCE((SELECT used FROM usage WHERE label = ? AND period = ?), 0),
-                     ?, ?, ?, ?, ?)
+                     ?, ?, ?, ?, ?, ?)
              ON CONFLICT(label) DO UPDATE SET period = excluded.period,
                 used_at_fetch = excluded.used_at_fetch, remaining = excluded.remaining,
                 total = excluded.total, usd = excluded.usd, reset_at = excluded.reset_at,
-                fetched_at = excluded.fetched_at
+                fetched_at = excluded.fetched_at, paid = excluded.paid
              WHERE NOT ? OR live_quota.period != excluded.period
                 OR ABS(COALESCE(live_quota.reset_at, 0) - COALESCE(excluded.reset_at, 0)) > 60000
                 OR excluded.used_at_fetch + excluded.remaining
@@ -1612,6 +1663,7 @@ impl Store {
         .bind(bal.usd)
         .bind(bal.reset_at)
         .bind(Utc::now().timestamp_millis())
+        .bind(bal.paid)
         .bind(keep_lower)
         .execute(&self.pool)
         .await?;
@@ -1620,15 +1672,23 @@ impl Store {
 
     /// The cached live balance, until the provider's own renewal passes.
     pub async fn load_live(&self, label: &str) -> Result<Option<LiveRow>> {
+        let now = Utc::now().timestamp_millis();
+        Ok(self
+            .last_live(label)
+            .await?
+            .filter(|r| r.reset_at.is_none_or(|t| t > now)))
+    }
+
+    /// The last live reading, even one whose renewal has passed.
+    pub async fn last_live(&self, label: &str) -> Result<Option<LiveRow>> {
         let row = sqlx::query(
-            "SELECT period, used_at_fetch, remaining, total, usd, reset_at, fetched_at,
+            "SELECT period, used_at_fetch, remaining, total, usd, paid, reset_at, fetched_at,
                 COALESCE((SELECT used FROM usage
                           WHERE usage.label = live_quota.label
                             AND usage.period = live_quota.period), 0) AS used_now
-             FROM live_quota WHERE label = ? AND (reset_at IS NULL OR reset_at > ?)",
+             FROM live_quota WHERE label = ?",
         )
         .bind(label)
-        .bind(Utc::now().timestamp_millis())
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|r| LiveRow {
@@ -1638,6 +1698,7 @@ impl Store {
             remaining: r.get("remaining"),
             total: r.get("total"),
             usd: r.get("usd"),
+            paid: r.get("paid"),
             reset_at: r.get("reset_at"),
             fetched_at: r.get("fetched_at"),
         }))
@@ -1713,12 +1774,16 @@ impl Store {
     }
 
     pub async fn log_route(&self, e: &RouteLog<'_>) -> Result<()> {
+        self.log_route_as(e, true).await
+    }
+
+    pub(crate) async fn log_route_as(&self, e: &RouteLog<'_>, plain: bool) -> Result<()> {
         let worker = crate::config::hosted_worker();
         self.expire_worker_logs().await?;
         let res = sqlx::query(
             "INSERT INTO route_log
-                (ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id, plain)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(Utc::now().to_rfc3339())
         .bind(if worker { fixed_capability(e.capability) } else { e.capability })
@@ -1730,6 +1795,7 @@ impl Store {
         .bind(e.fail_code)
         .bind(if worker { "" } else { e.niche })
         .bind(if worker { None } else { e.debug_id })
+        .bind(plain)
         .execute(&self.pool)
         .await?;
         // Keep the table bounded (~last 1000 rows), amortized so it isn't run every call.
@@ -1774,7 +1840,7 @@ impl Store {
 
     pub async fn recent_routes(&self, limit: i64) -> Result<Vec<RouteRow>> {
         let rows = sqlx::query(
-            "SELECT id, ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id
+            "SELECT id, ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id, plain
              FROM route_log ORDER BY id DESC LIMIT ?",
         )
         .bind(limit)
@@ -1787,7 +1853,7 @@ impl Store {
 
     pub async fn routes_since(&self, after_id: i64, limit: i64) -> Result<Vec<RouteRow>> {
         let rows = sqlx::query(
-            "SELECT id, ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id
+            "SELECT id, ts, capability, provider, label, status, latency_ms, fail_from, fail_code, niche, debug_id, plain
              FROM route_log WHERE id > ? ORDER BY id ASC LIMIT ?",
         )
         .bind(after_id)
@@ -1826,7 +1892,8 @@ impl Store {
         if crate::config::hosted_worker() {
             return Err(Error::Config("debug capture unavailable".into()));
         }
-        self.set_debug_retention(retention_hours).await?;
+        self.debug_retention_hours
+            .store(retention_hours.max(0), Ordering::Relaxed);
         let res = sqlx::query(
             "INSERT INTO debug_log
                 (ts, capability, provider, label, status, latency_ms, request, response, error, http_trace)
@@ -1847,6 +1914,7 @@ impl Store {
         // Amortized eviction keeps the row cap independent of the retention window.
         let id = res.last_insert_rowid();
         if id % 50 == 0 {
+            let _ = self.expire_debug().await;
             sqlx::query("DELETE FROM debug_log WHERE id <= ?")
                 .bind(id - DEBUG_MAX_ROWS)
                 .execute(&self.pool)
@@ -1906,6 +1974,20 @@ impl Store {
             .await?;
         Ok(row.get("m"))
     }
+}
+
+async fn lift_bench<'e>(
+    pool: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    label: &str,
+) -> Result<()> {
+    sqlx::query("DELETE FROM provider_cooldown WHERE label IN (?, ?, ?, ?)")
+        .bind(format!("{label}#rejected"))
+        .bind(format!("{label}#down"))
+        .bind(format!("{label}#dr#down"))
+        .bind(format!("{label}#image#down"))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 async fn delete_rows(conn: &mut sqlx::SqliteConnection, label: &str) -> Result<()> {
@@ -1976,6 +2058,7 @@ fn route_row(r: &sqlx::sqlite::SqliteRow) -> RouteRow {
         fail_code: r.get("fail_code"),
         niche: r.get("niche"),
         debug_id: r.get("debug_id"),
+        plain: r.get("plain"),
     }
 }
 
@@ -2179,6 +2262,38 @@ mod tests {
             winners += usize::from(task.await.unwrap());
         }
         assert_eq!(winners, 1);
+        store.pool.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn saved_session_lifts_logged_out_bench() {
+        let path = std::env::temp_dir().join(format!(
+            "fetchira_session_bench_{}_{}.db",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let store = Store::open(path.to_str().unwrap()).await.unwrap();
+        for label in ["gemini-2#rejected", "gemini-2#dr"] {
+            store
+                .set_cooldown(label, Duration::from_secs(300))
+                .await
+                .unwrap();
+        }
+        store
+            .save_session("gemini-2", "gemini_web", "[]")
+            .await
+            .unwrap();
+        assert!(store
+            .cooldown_remaining("gemini-2#rejected")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .cooldown_remaining("gemini-2#dr")
+            .await
+            .unwrap()
+            .is_some());
         store.pool.close().await;
         let _ = std::fs::remove_file(path);
     }
@@ -2462,6 +2577,7 @@ mod tests {
             remaining: 40,
             total: 250,
             usd: None,
+            paid: 0,
             reset_at: None,
         };
         store.save_live("serpapi-1", "m", &bal).await.unwrap();
@@ -2498,6 +2614,7 @@ mod tests {
             remaining: 0,
             total: 1000,
             usd: None,
+            paid: 0,
             reset_at: Some(at),
         };
         store
@@ -2527,6 +2644,7 @@ mod tests {
             remaining: 40,
             total: 250,
             usd: None,
+            paid: 0,
             reset_at: None,
         };
         store.save_live("old", "m", &bal).await.unwrap();

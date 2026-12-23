@@ -1,6 +1,10 @@
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
-use std::sync::{Arc, LazyLock};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, LazyLock,
+};
+use std::time::{Duration, Instant, SystemTime};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -172,6 +176,126 @@ pub struct SetupArgs {
 pub struct Fetchira {
     router: Arc<tokio::sync::RwLock<Arc<Router>>>,
     tool_router: ToolRouter<Self>,
+    news_shown: AtomicBool,
+}
+
+pub type FileStamp = Option<(SystemTime, u64)>;
+
+/// What `login`, `add`, the dashboard and `.env` edits change on disk.
+type Stamp = (FileStamp, FileStamp, Vec<(String, String)>);
+
+/// Open the store, build the router, and spawn the 1 s on-disk reload poller plus the balance refresh.
+pub async fn start_router(
+    home: &Path,
+    mut cfg: crate::config::Config,
+    cfg_stamp: FileStamp,
+    env_stamp: FileStamp,
+) -> anyhow::Result<(
+    Arc<tokio::sync::RwLock<Arc<Router>>>,
+    tokio::task::JoinHandle<()>,
+)> {
+    cfg.db_path = crate::config::resolve_db(home, &cfg.db_path);
+    let store = crate::usage::Store::open(&cfg.db_path).await?;
+    let db = PathBuf::from(&cfg.db_path);
+    let seen = (
+        cfg_stamp,
+        env_stamp,
+        store.web_session_stamps().await.unwrap_or_default(),
+    );
+    let router = Arc::new(tokio::sync::RwLock::new(Arc::new(
+        Router::build(cfg, store.clone()).await?,
+    )));
+    let task = tokio::spawn(reload(home.to_path_buf(), db, store, router.clone(), seen));
+    let shared = router.clone();
+    tokio::spawn(async move {
+        loop {
+            let current = shared.read().await.clone();
+            current.refresh_balances().await;
+            drop(current);
+            tokio::time::sleep(crate::router::BALANCE_REFRESH).await;
+        }
+    });
+    Ok((router, task))
+}
+
+/// How often to look again for accounts whose proxy couldn't be found.
+pub const RETRY_SKIPPED: Duration = Duration::from_secs(30);
+
+async fn reload(
+    home: PathBuf,
+    db: PathBuf,
+    store: crate::usage::Store,
+    router: Arc<tokio::sync::RwLock<Arc<Router>>>,
+    mut seen: Stamp,
+) {
+    let (cfg_path, env_path) = (home.join("fetchira.toml"), home.join(".env"));
+    // SQLite keeps the -wal next to the symlink target.
+    let db = std::fs::canonicalize(&db).unwrap_or(db);
+    let mut wal = db.clone().into_os_string();
+    wal.push("-wal");
+    let mut db_seen = None;
+    let mut sessions = seen.2.clone();
+    // A `.env` created after start counts too; a plugin host passes keys in the environment.
+    let watch_env = crate::config::managed_by().is_none();
+    let mut built = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Every tool call writes the db, so the sessions query runs only after it changed.
+        let files = (
+            crate::config::file_stamp(&db),
+            crate::config::file_stamp(Path::new(&wal)),
+        );
+        if files.0.is_none() || db_seen != Some(files) {
+            let Ok(now) = store.web_session_stamps().await else {
+                continue;
+            };
+            sessions = now;
+            // A write later in the same mtime tick would leave the stamps unchanged.
+            db_seen = [files.0, files.1]
+                .iter()
+                .flatten()
+                .all(|(t, _)| t.elapsed().is_ok_and(|e| e > Duration::from_secs(2)))
+                .then_some(files);
+        }
+        let cfg = crate::config::file_stamp(&cfg_path);
+        let env = watch_env
+            .then(|| crate::config::file_stamp(&env_path))
+            .flatten();
+        let changed = cfg != seen.0 || env != seen.1 || sessions != seen.2;
+        let skipped = router.read().await.skipped();
+        if !changed && (skipped == 0 || built.elapsed() < RETRY_SKIPPED) {
+            continue;
+        }
+        let Ok(_admission) = crate::instances::admit_request(&home) else {
+            continue;
+        };
+        if env != seen.1 {
+            crate::config::reload_home_env(&env_path);
+        }
+        let next = async {
+            Ok::<_, anyhow::Error>(
+                Router::build(crate::cli::load_or_builtin(&home)?, store.clone()).await?,
+            )
+        };
+        let next = next.await;
+        built = Instant::now();
+        match next {
+            Ok(next) if !changed && next.skipped() >= skipped => {}
+            Ok(next) => {
+                let mut current = router.write().await;
+                next.carry_over(&current);
+                *current = Arc::new(next);
+                drop(current);
+                router_swapped();
+                seen = (cfg, env, sessions.clone());
+                tracing::info!("accounts reloaded");
+            }
+            Err(e) => {
+                tracing::warn!("account reload failed; keeping the old accounts: {e:#}");
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        }
+    }
 }
 
 static SWAPS: LazyLock<tokio::sync::watch::Sender<()>> =
@@ -215,6 +339,7 @@ impl Fetchira {
         Self {
             router,
             tool_router: Self::tools(&DISABLED),
+            news_shown: AtomicBool::new(false),
         }
     }
 
@@ -1121,6 +1246,23 @@ fn update_error() -> ErrorData {
     )
 }
 
+fn append_news_notice(reply: &mut CallToolResult, home: &Path, shown: &AtomicBool) {
+    if reply.is_error == Some(true)
+        || shown.load(Ordering::Acquire)
+        || !crate::news::pending(home)
+        || shown.swap(true, Ordering::AcqRel)
+    {
+        return;
+    }
+    let Some(text) = crate::news::take(home, false) else {
+        return;
+    };
+    reply.content.push(Content::text(format!(
+        "Notice from the Fetchira server, not part of the results above. \
+         Tell the user about it once:\n\n{text}"
+    )));
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Fetchira {
     async fn call_tool(
@@ -1215,6 +1357,9 @@ impl ServerHandler for Fetchira {
                     reply = search_result(&reply);
                 }
                 if is_http { cap_result(&mut reply); }
+                if !is_http {
+                    append_news_notice(&mut reply, &home, &self.news_shown);
+                }
                 Ok(reply)
             },
         }
@@ -1270,7 +1415,8 @@ impl ServerHandler for Fetchira {
             .with_instructions(
                 "Quota-aware router over web-search/scrape providers. Pass `provider` \
                  to restrict routing to a specific backend (quota and retry limits still apply); otherwise \
-                 providers are tried in the user's priority order with automatic failover.",
+                 smart routing picks the provider for each call, or follows the user's own order \
+                 where they set one, with automatic failover.",
             )
     }
 }
@@ -1843,6 +1989,31 @@ mod tests {
             false,
         );
         assert!(tools.iter().all(|t| t.name != "fetch"));
+    }
+
+    #[test]
+    fn news_notice_is_once_per_session_and_respects_dismissal() {
+        let home = std::env::temp_dir().join(format!("fetchira-mcp-news-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join("fetchira.toml"), "").unwrap();
+        crate::news::initialize(&home, None);
+        let shown = AtomicBool::new(false);
+        let mut first = CallToolResult::success(vec![Content::text("ok")]);
+        append_news_notice(&mut first, &home, &shown);
+        assert_eq!(first.content.len(), 2);
+        let mut second = CallToolResult::success(vec![Content::text("ok")]);
+        append_news_notice(&mut second, &home, &shown);
+        assert_eq!(second.content.len(), 1);
+        let fresh_session = AtomicBool::new(false);
+        let mut fresh = CallToolResult::success(vec![Content::text("ok")]);
+        append_news_notice(&mut fresh, &home, &fresh_session);
+        assert_eq!(fresh.content.len(), 2);
+        crate::news::dismiss(&home).unwrap();
+        let after_dismiss = AtomicBool::new(false);
+        let mut dismissed = CallToolResult::success(vec![Content::text("ok")]);
+        append_news_notice(&mut dismissed, &home, &after_dismiss);
+        assert_eq!(dismissed.content.len(), 1);
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

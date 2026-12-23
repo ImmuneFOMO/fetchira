@@ -74,6 +74,7 @@ fn parse_balance(v: &Value, me: &Value) -> Result<LiveBalance> {
         remaining,
         total: v["limit"].as_i64().unwrap_or(remaining),
         usd: None,
+        paid: 0,
         reset_at: team["billingEnd"]
             .as_str()
             .filter(|_| team["priceID"].as_str().is_some_and(|p| p != "free"))

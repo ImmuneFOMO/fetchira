@@ -144,6 +144,7 @@ fn parse_balance(d: &Value) -> Result<LiveBalance> {
         remaining: limit.saturating_sub(n("usedTokens")?).max(0) / TOKENS_PER_SEARCH,
         total: limit / TOKENS_PER_SEARCH,
         usd: None,
+        paid: 0,
         reset_at: d["resetAt"].as_str().and_then(iso_ms),
     })
 }

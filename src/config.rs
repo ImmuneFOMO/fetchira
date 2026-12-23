@@ -18,6 +18,8 @@ pub struct Config {
     pub proxy_pool: ProxyPool,
     #[serde(default, skip_serializing_if = "Priority::is_empty")]
     pub priority: Priority,
+    #[serde(default, skip_serializing_if = "Routing::is_default")]
+    pub routing: Routing,
     #[serde(default, rename = "account")]
     pub accounts: Vec<Account>,
     #[serde(default, skip_serializing_if = "RemoteConfig::is_empty")]
@@ -31,6 +33,7 @@ impl Default for Config {
             debug_log: DebugLog::default(),
             proxy_pool: ProxyPool::default(),
             priority: Priority::default(),
+            routing: Routing::default(),
             accounts: Vec::new(),
             remote: RemoteConfig::default(),
         }
@@ -62,6 +65,7 @@ impl std::fmt::Debug for RemoteConfig {
 
 /// User override of the per-capability provider order (`fetchira priority`, UI Routing panel).
 /// Listed providers are tried first, in this order; unlisted ones follow in the built-in order.
+/// Empty: allowances that would expire unused go first, then the benchmark order.
 #[derive(Debug, Default, Clone, Deserialize, Serialize)]
 pub struct Priority {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +105,28 @@ impl Priority {
             Capability::Browser => {}
         }
     }
+}
+
+/// How the default order breaks ties once expiring allowances are placed (`fetchira routing`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct Routing {
+    #[serde(default)]
+    pub spend: Spend,
+}
+
+impl Routing {
+    fn is_default(&self) -> bool {
+        self.spend == Spend::default()
+    }
+}
+
+/// `quality` follows the benchmark order; `free` spends one-time and paid credits last.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Spend {
+    #[default]
+    Quality,
+    Free,
 }
 
 fn default_db() -> String {

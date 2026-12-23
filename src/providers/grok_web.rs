@@ -811,6 +811,14 @@ fn select(cap: Capability, input: &Input) -> &'static str {
     }
 }
 
+/// What this run's own mode has left: the research figure also counts Heavy, which few runs use.
+pub(crate) fn research_left(limits: &LiveLimits, input: &Input) -> Option<i64> {
+    match select(Capability::DeepResearch, input) {
+        "heavy" => limits.remaining("deep_research"),
+        mode => limits.models.iter().find(|m| m.id == mode)?.remaining,
+    }
+}
+
 fn stream_error(line: &Value) -> Option<Error> {
     let error = line.get("error")?;
     let code = error["code"].as_u64().unwrap_or(0).min(u16::MAX as u64) as u16;
@@ -1279,6 +1287,32 @@ mod tests {
             let sub = Some((true, Some(format!("SUBSCRIPTION_TIER_{tier}"))));
             let ll = limits_from(sub, None, Some(fast), spent, Some(heavy)).unwrap();
             assert_eq!(ll.feature("deep_research").unwrap().remaining, left);
+        }
+    }
+
+    #[test]
+    fn only_a_heavy_run_counts_heavy() {
+        let left = |remaining| {
+            Some(LiveQuota {
+                remaining,
+                total: 20,
+                window_secs: 7200,
+            })
+        };
+        let sub = Some((true, Some("SUBSCRIPTION_TIER_SUPER_GROK_HEAVY".into())));
+        let ll = limits_from(sub, None, left(9), left(0), left(17)).unwrap();
+        for (depth, mode, want) in [
+            (None, None, 0),
+            (Some("deep"), None, 17),
+            (None, Some("heavy"), 17),
+            (Some("deep"), Some("expert"), 0),
+        ] {
+            let input = Input {
+                depth: depth.map(str::to_string),
+                mode: mode.map(str::to_string),
+                ..Default::default()
+            };
+            assert_eq!(research_left(&ll, &input), Some(want), "{depth:?} {mode:?}");
         }
     }
 

@@ -16,7 +16,7 @@ const LOGOS = new Set([
 function ProviderLogo({ id, size = 18 }) {
   if (LOGOS.has(id)) {
     const base = window.fxHosted ? '/admin/assets/assets/providers/' : '../../assets/providers/';
-    return <img src={`${base}${id}.png`} alt="" aria-hidden="true" width={size} height={size} style={{ flex: 'none', display: 'block', width: size, height: size }} />;
+    return <img src={`${base}${id}.png`} alt="" aria-hidden="true" draggable={false} width={size} height={size} style={{ flex: 'none', display: 'block', width: size, height: size }} />;
   }
   return (
     <span aria-hidden="true" style={{

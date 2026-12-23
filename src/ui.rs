@@ -48,7 +48,6 @@ struct AcctMeta {
 struct Inner {
     router: Arc<Router>,
     meta: HashMap<String, AcctMeta>,
-    priority: config::Priority,
 }
 
 struct AppState {
@@ -150,6 +149,10 @@ pub async fn run(home: &Path) -> anyhow::Result<()> {
         .route("/api/account/proxy", post(api_proxy))
         .route("/api/account/test", post(api_test))
         .route("/api/priority", post(api_priority))
+        .route("/api/routing", post(api_routing))
+        .route("/api/news/dismiss", post(api_news_dismiss))
+        .route("/api/news/enable", post(api_news_enable))
+        .route("/api/news/restore", post(api_news_restore))
         .route("/api/try", post(api_try))
         .route("/api/setup", get(api_setup).post(api_setup_save))
         .route("/api/install/targets", get(api_install_targets))
@@ -229,18 +232,18 @@ async fn build_inner(home: &Path, store: &Store) -> anyhow::Result<Inner> {
             },
         );
     }
-    let priority = cfg.priority.clone();
     let router = Router::build(cfg, store.clone()).await?;
     Ok(Inner {
         router: Arc::new(router),
         meta,
-        priority,
     })
 }
 
 async fn rebuild(st: &AppState) {
     if let Ok(inner) = build_inner(&st.home, &st.store).await {
-        *st.inner.write().await = inner;
+        let mut current = st.inner.write().await;
+        inner.router.carry_over(&current.router);
+        *current = inner;
     }
 }
 
@@ -367,6 +370,11 @@ async fn api_state(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         Ok(mut v) => {
             if let Ok(cfg) = cli::load_or_builtin(&st.home) {
                 v["setup"] = setup_snapshot(&st.home, &cfg);
+                v["routing"] = json!({
+                    "spend": cfg.routing.spend,
+                    "restorable": crate::news::old_order(&st.home).is_some(),
+                });
+                v["priority"] = priority_rows(&cfg.priority);
             }
             if let Some(u) = crate::update::ui_banner(&st.home).await {
                 v["update"] = u;
@@ -374,6 +382,11 @@ async fn api_state(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Respo
             if let Some(p) = crate::update::pending(&st.home) {
                 v["update_pending"] = p;
             }
+            v["news"] = if crate::news::pending(&st.home) {
+                json!({"pending": true, "text": crate::news::banner(&st.home)})
+            } else {
+                json!({"pending": false})
+            };
             v["instances"] = json!(crate::instances::running(&st.home, &[std::process::id()]));
             Json(v).into_response()
         }
@@ -677,6 +690,63 @@ async fn api_priority(
         kinds.push(k);
     }
     match cli::set_priority(&st.home, cap, kinds) {
+        Ok(()) => {
+            rebuild(&st).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RoutingReq {
+    spend: config::Spend,
+}
+
+async fn api_routing(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RoutingReq>,
+) -> Response {
+    if let Some(r) = guard_mut(&st, &headers) {
+        return r;
+    }
+    match cli::set_spend(&st.home, req.spend) {
+        Ok(()) => {
+            rebuild(&st).await;
+            Json(json!({ "ok": true })).into_response()
+        }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn api_news_dismiss(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    if let Some(r) = guard_mut(&st, &headers) {
+        return r;
+    }
+    if let Err(e) = crate::news::dismiss(&st.home) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn api_news_enable(st: State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    switch_order(st, headers, crate::news::enable).await
+}
+
+async fn api_news_restore(st: State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    switch_order(st, headers, crate::news::restore).await
+}
+
+async fn switch_order(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    switch: fn(&Path) -> anyhow::Result<()>,
+) -> Response {
+    if let Some(r) = guard_mut(&st, &headers) {
+        return r;
+    }
+    match switch(&st.home) {
         Ok(()) => {
             rebuild(&st).await;
             Json(json!({ "ok": true })).into_response()
@@ -1657,27 +1727,6 @@ async fn build_state(inner: &Inner, store: &Store) -> crate::Result<Value> {
         })
         .collect();
 
-    // Routing priority per capability: the effective order (user custom applied) plus the
-    // supported-but-unrouted providers the user could float in.
-    let priority: Vec<Value> = cli::PRIORITY_CAPS
-        .iter()
-        .map(|&cap| {
-            let custom = inner.priority.for_cap(cap);
-            let eff = crate::providers::order_for(cap, None, custom);
-            let avail: Vec<&str> = ProviderKind::all()
-                .iter()
-                .filter(|p| p.supports(cap) && !eff.contains(p))
-                .map(|p| p.as_str())
-                .collect();
-            json!({
-                "capability": cap.as_str(),
-                "order": eff.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
-                "custom": !custom.is_empty(),
-                "available": avail,
-            })
-        })
-        .collect();
-
     // Static per-provider metadata (auth type, blurb, key signup URL, capabilities) so the
     // add-account and onboarding screens don't hardcode the provider list.
     let catalog: Vec<Value> = ProviderKind::all()
@@ -1715,8 +1764,30 @@ async fn build_state(inner: &Inner, store: &Store) -> crate::Result<Value> {
         "deadEnds": { "routed": routes.len(), "ranOut": ran_out },
         "burn": burn,
         "capabilities": capabilities,
-        "priority": priority,
     }))
+}
+
+/// Routing priority per capability: the effective order (user custom applied) plus the
+/// supported-but-unrouted providers the user could float in.
+fn priority_rows(priority: &config::Priority) -> Value {
+    cli::PRIORITY_CAPS
+        .iter()
+        .map(|&cap| {
+            let custom = priority.for_cap(cap);
+            let eff = crate::providers::order_for(cap, None, custom);
+            let avail: Vec<&str> = ProviderKind::all()
+                .iter()
+                .filter(|p| p.supports(cap) && !eff.contains(p))
+                .map(|p| p.as_str())
+                .collect();
+            json!({
+                "capability": cap.as_str(),
+                "order": eff.iter().map(|p| p.as_str()).collect::<Vec<_>>(),
+                "custom": !custom.is_empty(),
+                "available": avail,
+            })
+        })
+        .collect()
 }
 
 /// Provider tiles, aggregated across each provider's accounts, grouped by capability.
@@ -2203,6 +2274,27 @@ mod tests {
             Some(crate::skills::SkillVariant::Cli)
         );
         assert!(parse_install_skill(Some("unknown")).is_err());
+    }
+
+    #[test]
+    fn routing_request_rejects_invalid_spend() {
+        assert!(serde_json::from_str::<RoutingReq>(r#"{"spend":"quality"}"#).is_ok());
+        assert!(serde_json::from_str::<RoutingReq>(r#"{"spend":"invalid"}"#).is_err());
+    }
+
+    #[test]
+    fn enabling_smart_routing_clears_custom_lists() {
+        let home = std::env::temp_dir().join(format!("fetchira-ui-news-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cfg = Config::default();
+        cfg.priority.search = vec![ProviderKind::Exa];
+        config::save(&cfg, &home.join("fetchira.toml")).unwrap();
+        crate::news::initialize(&home, Some("server"));
+        crate::news::enable(&home).unwrap();
+        let saved = cli::load_or_builtin(&home).unwrap();
+        assert!(saved.priority.is_empty());
+        assert!(!crate::news::pending(&home));
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

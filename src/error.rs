@@ -91,6 +91,7 @@ impl Error {
             Self::RateLimit { .. }
                 | Self::Outbound
                 | Self::Transport(_)
+                | Self::Timeout(_)
                 | Self::Provider { status: 500.., .. }
         )
     }
@@ -120,10 +121,18 @@ impl From<tokio_tungstenite::tungstenite::Error> for Error {
     }
 }
 
+fn hidden(timeout: bool) -> Error {
+    if timeout {
+        Error::Timeout("outbound request")
+    } else {
+        Error::Outbound
+    }
+}
+
 impl From<reqwest::Error> for Error {
     fn from(error: reqwest::Error) -> Self {
         if crate::config::hosted_worker() {
-            Self::Outbound
+            hidden(error.is_timeout())
         } else {
             Self::Transport(error)
         }
@@ -133,7 +142,7 @@ impl From<reqwest::Error> for Error {
 impl From<wreq::Error> for Error {
     fn from(error: wreq::Error) -> Self {
         if crate::config::hosted_worker() {
-            Self::Outbound
+            hidden(error.is_timeout())
         } else {
             Self::Web(error)
         }

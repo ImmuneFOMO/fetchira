@@ -591,6 +591,7 @@ pub async fn run(
         return Ok(());
     }
     let req = parse(command, args.into_iter())?;
+    crate::news::show_cli_once(home);
     let cfg = crate::cli::load_or_builtin(home)?;
     if cfg.remote.endpoint.is_some() {
         anyhow::ensure!(

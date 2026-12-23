@@ -65,14 +65,23 @@ function BurnRadar() {
 // Saved to fetchira.toml; running MCP servers pick it up within seconds.
 function RoutingPriority() {
   const rows = window.FX.priority || [];
+  const spend = window.FX.routing?.spend || 'quality';
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState(null);
   // Local order override per capability while dragging / awaiting the save.
   const [draft, setDraft] = React.useState({});
   const drag = React.useRef(null); // { cap, name, moved }
+  const section = React.useRef(null);
+  React.useEffect(() => {
+    const open = () => {
+      setOpen(true);
+      setTimeout(() => section.current?.scrollIntoView({ block: 'start' }), 0);
+    };
+    window.addEventListener('fetchira-open-routing', open);
+    return () => window.removeEventListener('fetchira-open-routing', open);
+  }, []);
   if (!rows.length) return null;
-
   const configured = new Set((window.FX.accounts || []).map((a) => a.provider));
   const orderOf = (row) => draft[row.capability] || row.order;
 
@@ -87,6 +96,16 @@ function RoutingPriority() {
       setDraft((d) => { const n = { ...d }; delete n[capability]; return n; });
     }
   };
+  const save = async (path, body) => {
+    setBusy(true); setErr(null);
+    try {
+      await window.apiPost(path, body);
+      if (window.fxRefresh) await window.fxRefresh();
+    } catch (e) { setErr(e.message); }
+    finally { setBusy(false); }
+  };
+  const setRoutingSpend = (value) => save('/api/routing', { spend: value });
+  const restoreOrder = () => save('/api/news/restore');
 
   // Pointer-based drag: capture on the chip, live-preview the reorder as the pointer crosses
   // sibling chips, save once on release. A press without movement across a sibling is a no-op.
@@ -121,21 +140,33 @@ function RoutingPriority() {
   const dragged = (row, p) => drag.current && drag.current.cap === row.capability && drag.current.name === p;
 
   return (
-    <section>
+    <section ref={section}>
       <button onClick={() => setOpen((o) => !o)}
         style={{ display: 'flex', alignItems: 'center', gap: 10, width: '100%', background: 'transparent', border: 'none', cursor: 'pointer', padding: 0, marginBottom: open ? 12 : 0 }}>
-        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, fontWeight: 600, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--text-lo)' }}>Routing priority</span>
-        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-faint)' }}>{rows.some((r) => r.custom) ? 'custom' : 'default'}</span>
+        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, fontWeight: 600, letterSpacing: '0.12em', textTransform: 'uppercase', color: 'var(--text-lo)' }}>Routing settings</span>
+        <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-faint)' }}>{rows.some((r) => r.custom) ? 'custom' : 'smart'}</span>
         <span style={{ flex: 1, height: 1, background: 'var(--border-faint)' }} />
         <span style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-faint)' }}>{open ? '− hide' : '+ show'}</span>
       </button>
       {open && (
         <Card pad={14} style={{ display: 'flex', flexDirection: 'column', gap: 13 }}>
+          {!window.fxHosted && (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-lo)' }}>
+              <span>Spend first:</span>
+              {[['quality', 'best quality'], ['free', 'free allowances']].map(([value, label]) => <button key={value} aria-pressed={spend === value} onClick={() => busy || setRoutingSpend(value)} aria-disabled={busy} style={{ border: '1px solid var(--border-faint)', borderRadius: 4, padding: '4px 8px', background: spend === value ? 'var(--lime-dim)' : 'transparent', color: spend === value ? 'var(--lime-500)' : 'var(--text-faint)', cursor: 'pointer', fontFamily: 'var(--font-mono)', fontSize: 11 }}>{label}</button>)}
+              {window.FX.routing?.restorable && (
+                <button onClick={restoreOrder} disabled={busy}
+                  style={{ background: 'transparent', border: 'none', cursor: 'pointer', padding: 0, marginLeft: 'auto', fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--text-faint)', textDecoration: 'underline' }}>
+                  use my old order
+                </button>
+              )}
+            </div>
+          )}
           {err && <div style={{ fontFamily: 'var(--font-mono)', fontSize: 11, color: 'var(--red-500)' }}>{err}</div>}
           {rows.map((row) => (
             <div key={row.capability} style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-mid)', width: 110, flexShrink: 0 }}>
-                {row.capability}{row.custom && <span title="custom order — reset restores the default" style={{ color: 'var(--lime-500)' }}> *</span>}
+              <span style={{ fontFamily: 'var(--font-mono)', fontSize: 12, color: 'var(--text-mid)', width: 160, flexShrink: 0 }}>
+                {(row.capability === 'create_image' ? 'image' : row.capability)} · <span style={{ color: row.custom ? 'var(--lime-500)' : 'var(--text-faint)' }}>{row.custom ? 'Custom' : 'Smart'}</span>
               </span>
               <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap', rowGap: 7 }}>
                 {orderOf(row).map((p, i) => {
@@ -186,7 +217,7 @@ function RoutingPriority() {
             </div>
           ))}
           <span style={{ fontFamily: 'var(--font-mono)', fontSize: 10, color: 'var(--text-faint)' }}>
-            drag to reorder — 1 is tried first, the rest are failover · dimmed = no account yet · agents can force one with provider=… · {window.fxHosted ? 'hosted requests use changes immediately' : 'running MCP servers pick changes up within seconds'}
+            drag to set a custom order — 1 is tried first, the rest are failover · smart routing adapts per call: credits that would expire unused first, then the benchmark order · dimmed = no account yet · agents can force one with provider=… · {window.fxHosted ? 'hosted requests use changes immediately' : 'running MCP servers pick changes up within seconds'}
           </span>
         </Card>
       )}

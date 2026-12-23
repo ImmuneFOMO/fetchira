@@ -17,6 +17,7 @@ pub mod httptrace;
 pub mod instances;
 pub mod invoke;
 pub mod mcp;
+pub mod news;
 pub mod node;
 mod outbound;
 pub mod providers;

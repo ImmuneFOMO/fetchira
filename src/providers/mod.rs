@@ -13,7 +13,7 @@ mod exa;
 mod firecrawl;
 mod gdelt;
 pub(crate) mod gemini_web;
-mod grok_web;
+pub(crate) mod grok_web;
 mod hyperbrowser;
 mod jina;
 pub(crate) mod keenable;
@@ -62,7 +62,7 @@ pub enum ProviderKind {
     ChatgptWeb,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Capability {
     Search,
     Read,
@@ -564,12 +564,7 @@ pub fn order_for(
     topic: Option<&str>,
     custom: &[ProviderKind],
 ) -> Vec<ProviderKind> {
-    use ProviderKind::*;
-    let front: &[ProviderKind] = match topic {
-        Some("academic") => &[Openalex, Exa, Tinyfish, Serper, Serpapi],
-        Some("news") => &[Serper, Exa, Octen, Tavily, Tinyfish, Serpapi, Gdelt],
-        _ => &[],
-    };
+    let front = niche_front(topic);
     if !custom.is_empty() {
         let mut list: Vec<ProviderKind> = Vec::with_capacity(custom.len());
         for &p in custom.iter().chain(order(cap)).chain(front) {
@@ -585,6 +580,16 @@ pub fn order_for(
         list.insert(0, p);
     }
     list
+}
+
+/// The providers a topic niche puts in front.
+pub fn niche_front(topic: Option<&str>) -> &'static [ProviderKind] {
+    use ProviderKind::*;
+    match topic {
+        Some("academic") => &[Openalex, Exa, Tinyfish, Serper, Serpapi],
+        Some("news") => &[Serper, Exa, Octen, Tavily, Tinyfish, Serpapi, Gdelt],
+        _ => &[],
+    }
 }
 
 /// Whether every niche knob set on this request is served *natively* by `kind`, vs. baked into the
@@ -911,6 +916,8 @@ pub struct LiveBalance {
     pub total: i64,
     /// Real dollar balance for top-up $ providers; None for credit providers.
     pub usd: Option<f64>,
+    /// Part of `remaining` that never expires (pay-as-you-go, top-ups); spent after the rest.
+    pub paid: i64,
     /// Unix ms when the provider renews this balance, when it says.
     pub reset_at: Option<i64>,
 }
@@ -1275,7 +1282,10 @@ fn value_to_text(v: &serde_json::Value) -> String {
 fn fmt_hits(hits: &[Hit]) -> String {
     hits.iter()
         .enumerate()
-        .map(|(i, h)| format!("{}. {}\n   {}\n   {}", i + 1, h.title, h.url, h.snippet))
+        .map(|(i, h)| {
+            let title = h.title.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("{}. {title}\n   {}\n   {}", i + 1, h.url, h.snippet)
+        })
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -1415,6 +1425,19 @@ async fn check(provider: &'static str, resp: reqwest::Response) -> Result<reqwes
 mod tests {
     use super::*;
     use ProviderKind::*;
+
+    #[test]
+    fn fmt_hits_keeps_titles_on_one_line() {
+        let hits = [Hit {
+            title: " Two\n\n lines ".into(),
+            url: "https://example.com".into(),
+            snippet: "text".into(),
+        }];
+        assert_eq!(
+            fmt_hits(&hits),
+            "1. Two lines\n   https://example.com\n   text"
+        );
+    }
 
     #[test]
     fn nimble_free_allowance_resets_monthly() {

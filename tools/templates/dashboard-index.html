@@ -146,6 +146,28 @@ function UpdateBanner({ u }) {
   );
 }
 
+function NewFeatureBanner({ news, onOpen }) {
+  const [busy, setBusy] = React.useState(false);
+  const [error, setError] = React.useState(null);
+  const custom = (window.FX.priority || []).some((row) => row.custom);
+  const post = async (action) => {
+    setBusy(true); setError(null);
+    try { await window.apiPost(`/api/news/${action}`); await window.fxRefresh(); }
+    catch (e) { setError(e.message || String(e)); }
+    finally { setBusy(false); }
+  };
+  return <div style={{ margin: '0 auto 16px', padding: 14, border: '1px solid rgba(170,230,90,0.35)', borderRadius: 'var(--r-sm)', background: 'var(--lime-dim)', fontFamily: 'var(--font-ui)', color: 'var(--text-hi)' }}>
+    <div style={{ fontWeight: 600, marginBottom: 6 }}>New feature: smart routing</div>
+    <div style={{ whiteSpace: 'pre-line', fontSize: 12, color: 'var(--text-mid)', marginBottom: 10 }}>{news.text}</div>
+    {error && <div style={{ color: 'var(--red-500)', fontSize: 12, marginBottom: 8 }}>{error}</div>}
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+      <Button variant="secondary" size="sm" onClick={onOpen}>Open settings</Button>
+      {custom && <Button variant="primary" size="sm" onClick={() => post('enable')} disabled={busy}>Use smart routing</Button>}
+      {window.FX.routing?.restorable && <Button variant="secondary" size="sm" onClick={() => post('restore')} disabled={busy}>Use my old order</Button>}
+      <Button variant="ghost" size="sm" onClick={() => post('dismiss')} disabled={busy}>Dismiss</Button>
+    </div>
+  </div>;
+}
 function App() {
   const [connectionOpen, setConnectionOpen] = React.useState(false);
   const [tab, setTab] = React.useState(new URLSearchParams(location.search).get('tab') || 'overview');
@@ -225,6 +247,7 @@ function App() {
           </div>
           <Button variant="secondary" onClick={() => setConnectionOpen(true)}>Connection settings</Button>
         </div>}
+        {window.FX.news?.pending && <NewFeatureBanner news={window.FX.news} onOpen={() => { setTab('overview'); setTimeout(() => window.dispatchEvent(new Event('fetchira-open-routing')), 0); }} />}
         {window.FX.update && <UpdateBanner u={window.FX.update} pending={window.FX.update_pending} />}
         {phase === 'loading' ? <Loading />
           : tab === 'overview' ? <window.OverviewTab />

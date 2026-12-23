@@ -195,6 +195,11 @@ def main():
                         assert (custom / 'skills/fetchira-cli/SKILL.md').is_file()
                 assert not (custom_home / '.claude.json').exists()
                 assert not (custom_home / '.claude').exists()
+                for order, custom in (('exa', True), ('reset', False)):
+                    subprocess.run([str(binary), 'priority', 'search', order], env=env, cwd=temp,
+                                   capture_output=True, check=True, timeout=15)
+                    row = next(r for r in request('/api/state')[1]['priority'] if r['capability'] == 'search')
+                    assert row['custom'] is custom and (row['order'][0] == 'exa') is custom, row
                 print('install API passed: auth, validation, compatibility, refresh, opt-in conversion, preservation, detection')
             finally:
                 process.terminate()

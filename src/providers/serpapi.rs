@@ -124,6 +124,7 @@ fn parse_balance(v: &Value) -> Result<LiveBalance> {
             .unwrap_or_default()
             .max(left),
         usd: None,
+        paid: 0,
         reset_at: v["plan_renewal_date"].as_str().and_then(iso_ms),
     })
 }

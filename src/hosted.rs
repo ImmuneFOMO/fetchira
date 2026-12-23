@@ -367,6 +367,8 @@ async fn run_inner(
         spawn_background(&state, async move {
             cli::backfill_identities(&home, &store).await;
         });
+        tokio::spawn(refresh_balances(state.clone()));
+        tokio::spawn(retry_skipped(state.clone()));
     }
 
     if !config::export_worker() {
@@ -501,17 +503,53 @@ fn spawn_background(
     });
 }
 
+async fn refresh_balances(st: HostedState) {
+    loop {
+        background_work(&st, async {
+            current_router(&st).await.refresh_balances().await;
+        })
+        .await;
+        tokio::time::sleep(crate::router::BALANCE_REFRESH).await;
+    }
+}
+
+async fn retry_skipped(st: HostedState) {
+    loop {
+        tokio::time::sleep(crate::mcp::RETRY_SKIPPED).await;
+        let skipped = current_router(&st).await.skipped();
+        if skipped == 0 {
+            continue;
+        }
+        background_work(&st, async {
+            let Ok(cfg) = config::load_hosted(&st.home.join("fetchira.toml")) else {
+                return;
+            };
+            let next = Router::build(cfg, st.store.clone()).await;
+            if next.is_ok_and(|r| r.skipped() < skipped) {
+                rebuild_router(&st).await;
+            }
+        })
+        .await;
+    }
+}
+
 async fn current_router(st: &HostedState) -> Arc<Router> {
     st.router.read().await.clone()
 }
 
 async fn rebuild_router(st: &HostedState) {
+    // Overlapping builds could put an older config back.
+    static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _gate = GATE.lock().await;
     let Ok(cfg) = config::load_hosted(&st.home.join("fetchira.toml")) else {
         return;
     };
     if let Ok(router) = Router::build(cfg, st.store.clone()).await {
         let router = Arc::new(router);
-        *st.router.write().await = router.clone();
+        let mut current = st.router.write().await;
+        router.carry_over(&current);
+        *current = router.clone();
+        drop(current);
         crate::mcp::router_swapped();
         spawn_background(st, async move {
             router.warm().await;
@@ -3125,12 +3163,8 @@ mod tests {
 
     pub(super) async fn fresh_store(name: &str) -> Store {
         let path = std::env::temp_dir().join(format!(
-            "fetchira_hosted_{name}_{}_{}.db",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
+            "fetchira_hosted_{name}_{}.db",
+            rand::random::<u64>()
         ));
         let _ = std::fs::remove_file(&path);
         Store::open(path.to_str().expect("temp path"))
@@ -3186,6 +3220,48 @@ mod tests {
         assert!(next > first);
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(*st.last_warm.lock().await, Some(next));
+    }
+
+    #[tokio::test]
+    async fn balances_refresh_without_a_call() {
+        use crate::config::Reset;
+        use crate::providers::{Provider, ProviderKind};
+        use crate::router::{Bucket, Conn};
+        use wiremock::{matchers::path, Mock, MockServer, ResponseTemplate};
+        let provider = MockServer::start().await;
+        Mock::given(path("/usage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "account": {"plan_usage": 0, "plan_limit": 1000}
+            })))
+            .mount(&provider)
+            .await;
+        let store = fresh_store("balance_refresh").await;
+        let st = test_state(store.clone());
+        *st.router.write().await = Arc::new(Router::from_parts(
+            vec![Bucket {
+                provider: Provider::with_base(ProviderKind::Tavily, provider.uri()),
+                conn: Conn::Api(reqwest::Client::new()),
+                key: "test".into(),
+                label: "tavily-1".into(),
+                quota: 100,
+                reset: Reset::Monthly,
+                dr_quota: 100,
+                dr_reset: Reset::Monthly,
+                pinned: false,
+                dr_pinned: false,
+                proxy: None,
+            }],
+            store.clone(),
+        ));
+        let task = tokio::spawn(refresh_balances(st));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.load_live("tavily-1").await.unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        task.abort();
     }
 
     fn test_app_with_state(store: Store) -> axum::Router {
