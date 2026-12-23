@@ -368,7 +368,7 @@ async fn legacy_firecrawl_429_recovers_once_from_live_balance() {
         .mount(&firecrawl)
         .await;
     Mock::given(method("POST"))
-        .and(path("/v1/scrape"))
+        .and(path("/v2/scrape"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "data": {"markdown": "FIRECRAWL_OK", "metadata": {"creditsUsed": 1}}
         })))

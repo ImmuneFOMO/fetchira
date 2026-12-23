@@ -24,13 +24,13 @@ async fn search(base: &str, key: &str, client: &reqwest::Client, input: &Input) 
     }
     let resp = crate::httptrace::send_traced(
         client
-            .post(format!("{base}/v1/search"))
+            .post(format!("{base}/v2/search"))
             .bearer_auth(key)
             .json(&body),
     )
     .await?;
     let v: Value = check("firecrawl", resp).await?.json().await?;
-    let hits = v["data"]
+    let hits = v["data"]["web"]
         .as_array()
         .map(|a| {
             a.iter()
@@ -75,7 +75,7 @@ async fn scrape_markdown(
 ) -> Result<Outcome> {
     let resp = crate::httptrace::send_traced(
         client
-            .post(format!("{base}/v1/scrape"))
+            .post(format!("{base}/v2/scrape"))
             .bearer_auth(key)
             .json(&json!({ "url": input.need_url()?, "formats": ["markdown"] })),
     )
@@ -127,7 +127,7 @@ fn extract_body(input: &Input) -> Result<Value> {
 async fn crawl(base: &str, key: &str, client: &reqwest::Client, input: &Input) -> Result<Outcome> {
     let resp = crate::httptrace::send_traced(
         client
-            .post(format!("{base}/v1/crawl"))
+            .post(format!("{base}/v2/crawl"))
             .bearer_auth(key)
             .json(&json!({ "url": input.need_url()? })),
     )
