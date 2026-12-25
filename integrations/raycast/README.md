@@ -18,7 +18,7 @@ Use these fields, following [Raycast's MCP guide](https://manual.raycast.com/ai/
 | Name | Fetchira |
 | Transport | Standard Input/Output |
 | Command | `npx` |
-| Arguments | `["-y","fetchira@0.1.28","serve"]` |
+| Arguments | `["-y","fetchira@0.1.29","serve"]` |
 | Environment | `FETCHIRA_DISABLE=chatgpt_web,gemini_web,grok_web,create_image` |
 
 If Raycast cannot find npm, use the absolute path from `command -v npx` and restart Raycast
