@@ -1,7 +1,7 @@
 {
   "$schema": "https://www.raycast.com/schemas/extension.json",
   "name": "fetchira",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "title": "Fetchira",
   "description": "Web search, page reading and deep research across configured providers.",
   "icon": "icon.png",
@@ -45,7 +45,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "fetchira@0.1.27",
+        "fetchira@0.1.28",
         "serve"
       ],
       "env": {

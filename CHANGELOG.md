@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.28](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.27...v0.1.28) - 2026-12-24
+
+### Added
+
+- *(mcp)* share one server between agents on the same machine
+- *(router)* use expiring allowances first, then the best providers
+- *(chatgpt)* steadier browser chats and a default model per account
+- *(self-host)* set up a server from the browser
+- *(raycast)* add the Search Web command
+
+### Fixed
+
+- *(read)* stop early on dead and hanging pages
+- *(proxy)* support socks5 and escaped logins
+- *(config)* keep edits from concurrent commands
+- *(gemini)* make chat, images and deep research work again
+- *(grok)* follow the current site in chat, images and research
+- *(firecrawl)* move to the v2 API
+
 ## [0.1.27](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.26...v0.1.27) - 2026-12-01
 
 ### Added

@@ -1,6 +1,6 @@
 {
   "name": "fetchira",
-  "version": "0.1.27",
+  "version": "0.1.28",
   "description": "Web search, page reading and deep research across configured providers.",
   "mcpServers": {
     "fetchira": {
@@ -8,7 +8,7 @@
       "command": "npx",
       "args": [
         "-y",
-        "fetchira@0.1.27",
+        "fetchira@0.1.28",
         "serve"
       ],
       "env": {
