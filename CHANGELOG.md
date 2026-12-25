@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.29](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.28...v0.1.29) - 2026-12-25
+
+### Other
+
+- *(gateway)* keep tests at the end of the module
+
 ## [0.1.28](https://github.com/ImmuneFOMO/fetchira/compare/v0.1.27...v0.1.28) - 2026-12-24
 
 ### Added
